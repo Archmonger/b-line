@@ -168,6 +168,144 @@ sycl::event launch(sycl::queue &q, const Args &A) {
   });
 }
 
+// ---- the pipelined split-K body (int8 weights, bf16 activations, short calls) -------------------------------------
+// slm_body's work-group (16 items x 16 rows, NT tiles, one k part; the tiles' widened weights shared in SLM,
+// double-buffered, one barrier per 128-k group) with its load latencies overlapped. A split-K call of <= 512 rows has
+// few work-groups and each item walks a long k chain (qwen38's HC down: n 336, k 10,240, 4 parts: 160 calls of 16 k);
+// slm_body waits a full load latency in every call there. Here an item's A is loaded kPipeAhead calls ahead, two calls
+// per 2D load, in a register ring that runs across group boundaries; the next call's SLM operand is loaded before this
+// call's DPAS; the next group's int8 blocks are fetched a whole group ahead by the staging items and widened into the
+// other buffer at the group's end. Items past the call's rows only stage and meet the barriers. The same DPAS calls in
+// the same order per output as slm_body: the same bits. Full 128-k groups only (no k tail).
+constexpr int kPipeAhead = 4;  // calls of A in flight per item (2 loads of 2 calls)
+constexpr int kPipePair = 2;  // calls per A load (16 k x 2 blocks of 16 x 16 rows: one 64-byte-wide 2D load)
+
+template <int NT>
+inline void slm_pipe_split(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
+  constexpr int MB = 16;
+  constexpr int kCallA = MB * 16;  // u16 of one call's A block
+  constexpr int kBufB = NT * kDenseCalls * kCall * 2;  // bytes of one group's widened blocks
+  constexpr int kU = (NT * kDenseCalls + kWg - 1) / kWg;  // staging units per item
+  constexpr int kR = kPipeAhead / kPipePair;  // ring slots
+  static_assert(kDenseCalls % kPipeAhead == 0 && kPipeAhead % kPipePair == 0, "slm_pipe_split ring");
+  const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
+  const int part = gid % a.ks, rest = gid / a.ks, rb = rest % rgs, cb = rest / rgs;
+  const int m0 = (rb * kWg + lid) * MB;
+  const int g_begin = part * a.full / a.ks, g_end = (part + 1) * a.full / a.ks, G = g_end - g_begin;
+  const uint16_t *a16 = reinterpret_cast<const uint16_t *>(a.a);
+  const unsigned sw = static_cast<unsigned>(a.lda * 2 - 1), sh = static_cast<unsigned>(a.m - 1);
+  const int8_t *wb = static_cast<const int8_t *>(a.w);
+  // staging unit u of this item: x = lid + 16 u = (tile x / 8 of the work-group, call x % 8), when the tile exists
+  auto unit_ok = [&](int u) SYCL_ESIMD_FUNCTION {
+    const int x = lid + kWg * u;
+    return x < NT * kDenseCalls && cb * NT + x / kDenseCalls < a.tiles;
+  };
+  auto wsrc = [&](int g, int u) SYCL_ESIMD_FUNCTION {
+    const int x = lid + kWg * u;
+    return wb + (static_cast<size_t>(g) * a.tiles + cb * NT + x / kDenseCalls) * (kDenseCalls * kCall) + (x % kDenseCalls) * kCall;
+  };
+  auto stage = [&](const esimd::simd<int8_t, kCall> &raw, int buf, int u) SYCL_ESIMD_FUNCTION {
+    const esimd::simd<float, kCall> f = raw;  // exact
+    const esimd::simd<bf16, kCall> b = f;  // exact (|q| <= 127)
+    esimd::slm_block_store<bf16, kCall>(static_cast<uint32_t>(buf * kBufB + (lid + kWg * u) * kCall * 2), b);
+  };
+  auto load_a = [&](int g, int j) SYCL_ESIMD_FUNCTION {
+    return esimd::load_2d<uint16_t, 16, MB, kPipePair>(a16, sw, sh, sw, g * kGroup + j * 16, m0);
+  };
+  esimd::simd<float, NT * MB * kW> acc(0.f);
+  esimd::simd<int8_t, kCall> wn[kU];
+#pragma unroll
+  for (int u = 0; u < kU; ++u)
+    if (unit_ok(u)) {
+      stage(esimd::block_load<int8_t, kCall>(wsrc(g_begin, u)), 0, u);
+      if (G > 1) wn[u] = esimd::block_load<int8_t, kCall>(wsrc(g_begin + 1, u));
+    }
+  const bool rows = m0 < a.m;
+  esimd::simd<uint16_t, kCallA * kPipePair> ring[kR];
+  if (rows) {
+#pragma unroll
+    for (int d = 0; d < kR; ++d) ring[d] = load_a(g_begin, d * kPipePair);
+  }
+  for (int gi = 0; gi < G; ++gi) {
+    const int g = g_begin + gi, buf = gi & 1;
+    const bool next = gi + 1 < G;
+    esimd::barrier();
+    if (rows) {
+      esimd::simd<bf16, kCall> bnext[NT];
+#pragma unroll
+      for (int t = 0; t < NT; ++t) bnext[t] = esimd::slm_block_load<bf16, kCall>(static_cast<uint32_t>(buf * kBufB + t * kDenseCalls * kCall * 2));
+#pragma unroll
+      for (int j = 0; j < kDenseCalls; ++j) {
+        const int slot = (j / kPipePair) % kR;
+        esimd::simd<uint16_t, kCallA> au = ring[slot].template select<kCallA, 1>((j % kPipePair) * kCallA);
+        if (j % kPipePair == kPipePair - 1) {  // the slot's last call: refill it kPipeAhead calls ahead
+          const int c = j - (kPipePair - 1) + kPipeAhead;
+          if (c < kDenseCalls) {
+            ring[slot] = load_a(g, c);
+          } else if (next) {
+            ring[slot] = load_a(g + 1, c - kDenseCalls);
+          }
+        }
+        esimd::simd<bf16, kCall> bcur[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+          bcur[t] = bnext[t];
+          if (j + 1 < kDenseCalls)
+            bnext[t] = esimd::slm_block_load<bf16, kCall>(static_cast<uint32_t>(buf * kBufB + (t * kDenseCalls + j + 1) * kCall * 2));
+        }
+        esimd::simd<bf16, kCallA> av = au.template bit_cast_view<bf16>();
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+          for (int r = 0; r < MB / 8; ++r) {
+            auto cv = acc.template select<128, 1>((t * MB + r * 8) * kW);
+            esimd::simd<float, 128> c = cv;
+            esimd::simd<bf16, 128> ar = av.template select<128, 1>(r * 128);
+            cv = xmx::dpas<8, 8, float, float, bf16, bf16>(c, bcur[t], ar);
+          }
+        }
+      }
+    }
+    // the next group's blocks into the other buffer (every item left it at this group's barrier)
+#pragma unroll
+    for (int u = 0; u < kU; ++u)
+      if (next && unit_ok(u)) {
+        stage(wn[u], buf ^ 1, u);
+        if (gi + 2 < G) wn[u] = esimd::block_load<int8_t, kCall>(wsrc(g + 2, u));
+      }
+  }
+  if (!rows) return;
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    const int tt = cb * NT + t;
+    if (tt < a.tiles) {
+#pragma unroll
+      for (int r = 0; r < MB; ++r) {
+        const int row = m0 + r;
+        if (row < a.m) {
+          esimd::simd<float, kW> v = acc.template select<kW, 1>((t * MB + r) * kW);
+          v.copy_to(a.f32 + part * a.part_stride + static_cast<size_t>(row) * a.ld + static_cast<size_t>(tt) * kW);
+        }
+      }
+    }
+  }
+}
+
+template <int NT>
+class PfPipeSplit;
+
+template <int NT>
+sycl::event launch_pipe_split(sycl::queue &q, const Args &A) {
+  const size_t wgs = slm_wgs<16, NT, DenseKind::i8, kSplit>(A);
+  const Args a = A;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<PfPipeSplit<NT>>(sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * NT * kDenseCalls * kCall * 2>();
+      slm_pipe_split<NT>(a, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)));
+    });
+  });
+}
+
 // ---- W8A8, int8 activations on s8 x s8 DPAS ----------------------------------------------------------------
 // The weights are the same int8 codes in their bf16 VNNI blocks; the activations are int8 per (row, 128-k
 // group; the k % 128 tail is its own group) with one fp32 scale each (row_quant.hpp). An s8 DPAS call
@@ -979,6 +1117,15 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
     if (c == -16) return launch_direct_a8<EPI>(q, A);
     if (c >= 2) return launch_a8<MB, 2, EPI>(q, A);
     return launch_a8<MB, 1, EPI>(q, A);
+  }
+  if constexpr (EPI == kSplit) {
+    // a split-K call of int8 weights in one or two row groups (<= 512 rows, full 128-k groups), auto tiles: the
+    // pipelined body with 1 / 2 tiles (the same bits; measured faster than slm_body at 8-512 rows, slower above)
+    if (nt == 0 && c > 0 && kind == DenseKind::i8 && A.tail == 0) {
+      const int rgs = (A.m + kWg * MB - 1) / (kWg * MB);
+      if (rgs == 1) return launch_pipe_split<1>(q, A);
+      if (rgs == 2) return launch_pipe_split<2>(q, A);
+    }
   }
   if (c == -16) return dispatch_direct<16, EPI>(q, A, kind);
   if (c == -32) return dispatch_direct<32, EPI>(q, A, kind);

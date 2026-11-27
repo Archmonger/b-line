@@ -637,6 +637,58 @@ void test_pf_dense(xenithium::Device &dev) {
   }
 }
 
+// pf_dense_splitk's pipelined body (int8 weights, <= 512 rows, full 128-k groups: one or two row groups) == slm_body
+// (forced one tile per work-group) word for word, on real-valued data with poisoned outputs: the HC down's shape (21
+// tiles: the two-tile body's last column block holds one) at 4 parts, and k 2,560 at 3 parts (6 / 7 / 7 groups); rows
+// from 1 to 512 across the row-group boundary and ragged 16-row blocks.
+void test_pf_dense_splitk_pipe(xenithium::Device &dev) {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  struct Shape { int n, k, ks; };
+  const Shape shapes[] = {{336, 10240, 4}, {80, 2560, 3}};
+  const int rows[] = {1, 13, 100, 256, 257, 300, 512};
+  auto &q = dev.compute();
+  for (const Shape s : shapes) {
+    const int lda = s.k + 8, mmax = 512;
+    std::mt19937 rng(4100 + s.n + s.k);
+    std::uniform_real_distribution<float> uni(-1.f, 1.f);
+    std::vector<bf16> x(static_cast<size_t>(mmax) * lda);
+    for (auto &v : x) v = bf16(uni(rng));
+    std::vector<int8_t> codes(static_cast<size_t>(s.n) * s.k), packed(codes.size());
+    for (auto &c : codes) c = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+    kernels::pack_dense_i8(codes.data(), s.n, s.k, packed.data());
+    std::vector<float> scale(s.n);
+    for (auto &v : scale) v = 0.001f * (1 + rng() % 100);
+    auto *dx = dev.alloc<bf16>(x.size(), xenithium::l0::MemKind::Device);
+    auto *dw = dev.alloc<int8_t>(packed.size(), xenithium::l0::MemKind::Device);
+    auto *ds = dev.alloc<float>(scale.size(), xenithium::l0::MemKind::Device);
+    const size_t outs = static_cast<size_t>(s.ks) * mmax * s.n;
+    auto *dy = dev.alloc<float>(outs, xenithium::l0::MemKind::Device);
+    q.memcpy(dx, x.data(), x.size() * sizeof(bf16));
+    q.memcpy(dw, packed.data(), packed.size());
+    q.memcpy(ds, scale.data(), scale.size() * 4).wait();
+    kernels::DenseWeights w;
+    w.kind = kernels::DenseKind::i8, w.w = dw, w.scale = ds, w.n = s.n, w.k = s.k;
+    std::vector<float> ref(outs), got(outs);
+    for (const int m : rows) {
+      const size_t used = static_cast<size_t>(s.ks) * m * s.n;
+      q.fill(dy, -12345.f, outs).wait();
+      kernels::pf_dense_splitk(q, m, w, dx, lda, dy, 0, s.ks, 1).wait_and_throw();  // slm_body, one tile
+      q.memcpy(ref.data(), dy, used * 4).wait();
+      q.fill(dy, 777.f, outs).wait();
+      kernels::pf_dense_splitk(q, m, w, dx, lda, dy, 0, s.ks).wait_and_throw();  // auto: the pipelined body
+      q.memcpy(got.data(), dy, used * 4).wait();
+      char what[128];
+      std::snprintf(what, sizeof what, "pf_dense_splitk int8 N=%d K=%d ks=%d M=%d: the pipelined body == slm_body bit for bit", s.n, s.k,
+                    s.ks, m);
+      expect(std::memcmp(ref.data(), got.data(), used * 4) == 0, what);
+    }
+    dev.release(dx);
+    dev.release(dw);
+    dev.release(ds);
+    dev.release(dy);
+  }
+}
+
 // pf_dense_pair == the two pf_dense calls, bit for bit, on real-valued data. The pairs the
 // model runs: MoE router (bf16, 33 tiles) + shared gate|up (int8), QSA qkv (int8, direct at m <= 32) +
 // idx (int8); m from one row to two row groups (where the pair falls back to two launches). The outputs
@@ -2578,6 +2630,7 @@ int run_pass() {
     test_w4a8(dev);
     test_w4a8_norm_codes(dev);
     test_pf_dense(dev);
+    test_pf_dense_splitk_pipe(dev);
     test_pf_dense_pair(dev);
     test_pf_dense_a8(dev);
     test_pf_dense_a8_row(dev);
