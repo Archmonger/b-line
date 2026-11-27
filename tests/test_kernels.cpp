@@ -849,7 +849,10 @@ void test_pf_dense_a8_row(xenithium::Device &dev) {
   const Shape shapes[] = {{8192, 2560, 512}, {2560, 3072, 300}, {6144, 2560, 1031}, {1280, 2560, 13}, {2560, 640, 30},
                           {16, 64, 7},       {48, 96, 20},      {10240, 320, 256},  {5120, 320, 300}, {2560, 3072, 1},
                           {2560, 3072, 20},  {2560, 3072, 32},  {336, 10240, 17},  // the split direct body (m <= 32, few tiles)
-                          {2560, 1536, 9}};  // four cards' GDN / QSA out projection at <= 16 rows (the split direct body)
+                          {2560, 1536, 9},  // four cards' GDN / QSA out projection at <= 16 rows (the split direct body)
+                          // the pipelined body (whole 128-k groups): two tiles at one / four row groups, a work-group's last
+                          // column block holding one tile, 33 rows; four tiles at two row groups is {8192, 2560, 512} above
+                          {2560, 1536, 256}, {1024, 1536, 1024}, {80, 2560, 100}, {320, 2560, 33}};
   auto &q = dev.compute();
   char what[200];
   for (const Shape s : shapes) {

@@ -662,6 +662,131 @@ sycl::event launch_a8r(sycl::queue &q, const Args &A) {
   });
 }
 
+// ---- the pipelined W8A8 per-row body (full 128-k groups) ------------------------------------------------------------
+// slm_body_a8r's work-group (16 items x 16 rows, NT tiles, the tiles' s8 operands shared in SLM) with its load latencies
+// overlapped: slm_body_a8r waits a full A load and an SLM load before every DPAS call (the trunk's calls at 64-1,024 rows
+// sit at 32-53 % of the int8 rate). Here an item's A is loaded kAhead 32-k operands ahead in a register ring of loads of
+// kPer operands each, running across group boundaries; the next (operand, tile)'s SLM block is loaded before this one's
+// DPAS; the next group's raw blocks are fetched a whole group ahead by the staging items and written as s8 operands to
+// the other buffer at the group's end (one barrier per group: every item left that buffer at this group's barrier).
+// Items past the call's rows only stage and meet the barriers. The int32 sums are exact, so the bits are slm_body_a8r's.
+template <int NT, int kAhead, int kPer>
+inline void slm_pipe_a8r(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
+  constexpr int MB = 16;
+  constexpr int kOpA = MB * 8;  // u32 of one operand's A block (16 rows x 32 int8)
+  constexpr int kBufB = NT * kOps8 * kOp8;  // bytes of one group's s8 operands
+  constexpr int kU = (NT * kOps8 + kWg - 1) / kWg;  // staging units per item
+  constexpr int kSlots = kAhead / kPer;
+  static_assert(kAhead % kPer == 0 && kOps8 % kAhead == 0, "slm_pipe_a8r: the ring's slots repeat every group");
+  const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
+  const int rb = gid % rgs, cb = gid / rgs;
+  const int m0 = (rb * kWg + lid) * MB;
+  const int groups = a.full, ops = groups * kOps8;
+  const uint32_t *a32 = reinterpret_cast<const uint32_t *>(a.aq);
+  const unsigned sw = static_cast<unsigned>(groups * kGroup - 1), sh = static_cast<unsigned>(a.m - 1);
+  const uint8_t *wb = static_cast<const uint8_t *>(a.w);
+  // staging unit u of this item: x = lid + 16 u = (tile x / 4 of the work-group, operand x % 4), when the tile exists
+  auto unit_ok = [&](int u) SYCL_ESIMD_FUNCTION {
+    const int x = lid + kWg * u;
+    return x < NT * kOps8 && cb * NT + x / kOps8 < a.tiles;
+  };
+  auto load_raw = [&](int g, int u) SYCL_ESIMD_FUNCTION {
+    const int x = lid + kWg * u;
+    const uint8_t *src = wb + (static_cast<size_t>(g) * a.tiles + cb * NT + x / kOps8) * (kDenseCalls * kCall) + static_cast<size_t>(x % kOps8) * kOp8;
+    return esimd::block_load<uint16_t, kOp8 / 2>(reinterpret_cast<const uint16_t *>(src));
+  };
+  auto stage = [&](esimd::simd<uint16_t, kOp8 / 2> raw, int buf, int u) SYCL_ESIMD_FUNCTION {
+    esimd::slm_block_store<uint16_t, kOp8 / 2>(static_cast<uint32_t>(buf * kBufB + (lid + kWg * u) * kOp8), to_s8_operand_dw(raw));
+  };
+  auto load_a = [&](int op) SYCL_ESIMD_FUNCTION { return esimd::load_2d<uint32_t, 8, MB, kPer>(a32, sw, sh, sw, op * 8, m0); };
+  auto operand_at = [&](int buf, int t, int j) SYCL_ESIMD_FUNCTION {
+    return esimd::slm_block_load<int8_t, kOp8>(static_cast<uint32_t>(buf * kBufB + (t * kOps8 + j) * kOp8));
+  };
+  esimd::simd<int32_t, NT * MB * kW> ai(0);
+  esimd::simd<uint16_t, kOp8 / 2> raw_next[kU];
+#pragma unroll
+  for (int u = 0; u < kU; ++u)
+    if (unit_ok(u)) {
+      stage(load_raw(0, u), 0, u);
+      if (groups > 1) raw_next[u] = load_raw(1, u);
+    }
+  const bool rows = m0 < a.m;
+  esimd::simd<uint32_t, kOpA * kPer> ring[kSlots];
+  if (rows) {
+#pragma unroll
+    for (int s = 0; s < kSlots; ++s) ring[s] = load_a(s * kPer);
+  }
+  for (int g = 0; g < groups; ++g) {
+    const int buf = g & 1;
+    esimd::barrier();
+    if (rows) {
+      esimd::simd<int8_t, kOp8> b_next = operand_at(buf, 0, 0);
+#pragma unroll
+      for (int j = 0; j < kOps8; ++j) {
+        const int slot = (j / kPer) % kSlots;
+        esimd::simd<uint32_t, kOpA> au = ring[slot].template select<kOpA, 1>((j % kPer) * kOpA);
+        if (j % kPer == kPer - 1) {  // the slot's last operand: refill it kAhead operands ahead
+          const int op = g * kOps8 + j - (kPer - 1) + kAhead;
+          if (op < ops) ring[slot] = load_a(op);
+        }
+        esimd::simd<int8_t, MB * 32> av = au.template bit_cast_view<int8_t>();
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+          const esimd::simd<int8_t, kOp8> b = b_next;
+          if (t + 1 < NT) {
+            b_next = operand_at(buf, t + 1, j);
+          } else if (j + 1 < kOps8) {
+            b_next = operand_at(buf, 0, j + 1);
+          }
+          if (cb * NT + t >= a.tiles) continue;
+#pragma unroll
+          for (int rr = 0; rr < MB / 8; ++rr) {
+            auto cv = ai.template select<128, 1>((t * MB + rr * 8) * kW);
+            const esimd::simd<int32_t, 128> c = cv;
+            const esimd::simd<int8_t, 256> ar = av.template select<256, 1>(rr * 256);
+            cv = dpas::accumulate<8>(c, b, ar);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < kU; ++u)
+      if (g + 1 < groups && unit_ok(u)) {
+        stage(raw_next[u], buf ^ 1, u);
+        if (g + 2 < groups) raw_next[u] = load_raw(g + 2, u);
+      }
+  }
+  if (!rows) return;
+  const esimd::simd<float, MB> sr = esimd::block_load<float, MB>(a.as + m0);
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    const int tt = cb * NT + t;
+    if (tt < a.tiles) store_a8r<MB, NT>(a, m0, tt, t, ai, sr);
+  }
+}
+
+template <int NT, int kAhead, int kPer>
+class PfPipeA8R;
+
+template <int NT, int kAhead, int kPer>
+sycl::event launch_pipe_a8r(sycl::queue &q, const Args &A) {
+  const size_t wgs = static_cast<size_t>((A.tiles + NT - 1) / NT) * ((A.m + kWg * 16 - 1) / (kWg * 16));
+  const Args a = A;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<PfPipeA8R<NT, kAhead, kPer>>(sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * NT * kOps8 * kOp8>();
+      slm_pipe_a8r<NT, kAhead, kPer>(a, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)));
+    });
+  });
+}
+
+// The pipelined per-row body at the tile count the waves rule picked, as its micro measured fastest (64-1,024 rows: GDN
+// out / QSA o, GDN qkvz, the shared expert's gate|up): two tiles with A two operands ahead in one load, four tiles with A
+// one operand ahead (four ahead spills at four tiles).
+sycl::event launch_pipe_a8r_tiles(sycl::queue &q, const Args &A, int nt) {
+  return nt == 4 ? launch_pipe_a8r<4, 1, 1>(q, A) : launch_pipe_a8r<2, 2, 2>(q, A);
+}
+
 // The direct per-row body (m <= 32 as two 16-row blocks): direct_body_a8's item (16 rows x one tile, the group's block in
 // registers, the next group prefetched) with one int32 accumulator over the whole k.
 inline void direct_body_a8r(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
@@ -1106,7 +1231,9 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
         const int rgs = (A.m + kWg * MB - 1) / (kWg * MB);
         const long wave = a8r_wave_wgs(q);
         auto waves = [&](int t) { return (static_cast<long>((A.tiles + t - 1) / t) * rgs + wave - 1) / wave; };
-        return 8 * waves(4) < 5 * waves(2) ? launch_a8r<MB, 4, 1>(q, A) : launch_a8r<MB, 2, 2>(q, A);
+        const bool four = 8 * waves(4) < 5 * waves(2);
+        if (A.tail == 0) return launch_pipe_a8r_tiles(q, A, four ? 4 : 2);  // whole groups: the pipelined body (same bits)
+        return four ? launch_a8r<MB, 4, 1>(q, A) : launch_a8r<MB, 2, 2>(q, A);
       }
       if (c == 4) return launch_a8r<MB, 4, 1>(q, A);
       if (c == 2) return launch_a8r<MB, 2, 2>(q, A);
