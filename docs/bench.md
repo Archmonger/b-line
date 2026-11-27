@@ -38,7 +38,7 @@ same binary against the server it started ([launcher.md](launcher.md)).
 |---|---|---|
 | `--url URL` | `http://127.0.0.1:8000/v1` | The API base. `http://host:port` gets `/v1`; a URL with a path keeps it (`https://host/openai/v1`). `https` is supported. |
 | `--model ID` | the endpoint's first model | The model name sent with every request. |
-| `--api-key KEY` | `$XEN_BENCH_API_KEY`, else `$OPENAI_API_KEY` | Sent as `Authorization: Bearer KEY`. Prefer the variable: an argument is visible in the process list. |
+| `--api-key KEY` | `$XEN_BENCH_API_KEY`, else `$OPENAI_API_KEY` | Sent as `Authorization: Bearer KEY`. Prefer the variable: an argument is visible in the process list. The run file never holds the key: a key from the variables is not recorded at all, one given as `--api-key` is recorded as `(hidden)` and left out of the page's "Run this yourself" command. |
 | `--suite ID` | `standard` | The scenarios to run and their parameters (below). |
 | `--scenario a,b` | | Run these scenarios with their defaults instead of a suite. |
 | `--set scenario.key=value` | | Change one parameter of one scenario of the run. Repeatable. An unknown scenario or key is refused before anything is sent. |
@@ -77,7 +77,7 @@ requests to find out which of these the endpoint takes, uses the ones it does an
 | `max_model_len` in `/v1/models` | skipping depths past the context | pass `--context` |
 | `devices`, `tensor_parallel` in `/v1/models` | the GPU and TP in the page's facts | pass `--gpu`, `--tp` |
 | `machine` in `/v1/models` (OS, kernel, CPU and its threads, host memory) | the page's machine row | the bench's own machine when it measured the cards here (power sampling: the same machine); else no row |
-| `build`, `oneapi`, `drafter` in `/v1/models` | the engine row (revision, oneAPI version), the speculation row (DSpine, DFlash 2, MTP or off) and the build step of "Run this yourself" | the launcher's `engine_rev` note; the drafter as the settings name it |
+| `build`, `oneapi`, `drafter` in `/v1/models` | the engine row (revision, oneAPI version), the speculation row (DSpine, DFlash 2, MTP or off) and the build step of "Run this yourself" | the launcher's `engine_rev` note; the drafter as the settings name it. A `build` of `unknown` (no checkout: a Docker image built without `XEN_BUILD_REV`, or git refusing the folder) shows as "did not record its revision", and the clone step cannot pin one |
 | `launch` (`args`, `env`) in `/v1/models`: xenithium-server with `--report-launch` (`XEN_REPORT_LAUNCH=1`) | the server step of "Run this yourself": its command line with its `XEN_` variables, exact | a launcher run: `scripts/start-server.sh` with its settings; else `--note server_cmd="..."`; else the page says the server was not recorded |
 
 Prompt lengths are given in tokens, but the tool has no tokenizer (the endpoint's is unknown). On first use of a text
