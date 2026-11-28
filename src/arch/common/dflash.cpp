@@ -854,7 +854,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   // sequences. Sampled segments draft the same tree (their noise unused: the engine walks the tree with the sampler's
   // draws). The tree holds at most the step's depth (block_rows - 1 drafts): a best-first tree of that budget, not the
   // preorder prefix of a larger one (several sequences draft shallower blocks).
-  const int tree = opt_.tree > 0 && std::max(ns, step_seqs) <= std::max(1, opt_.tree_seqs) && block_rows >= 2
+  const int tree = drafts_trees_at(std::max(ns, step_seqs)) && block_rows >= 2
                        ? std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1})
                        : 0;
   tree_par_.assign(static_cast<size_t>(ns), {});

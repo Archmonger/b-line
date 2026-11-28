@@ -29,6 +29,7 @@
 // copy in the card loop would hold card 1's submission until card 0's 1 s mailbox wait times out).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -182,6 +183,9 @@ class DFlash {
   }
   int tree_seqs() const { return opt_.tree_seqs; }
   int tree_budget() const { return opt_.tree; }
+  // Whether pass() drafts trees for a step of step_seqs sequences (kChainsOnly: never). A step of more sequences than
+  // DFlashOptions::tree_seqs verifies chains only.
+  bool drafts_trees_at(int step_seqs) const { return opt_.tree > 0 && step_seqs <= std::max(1, opt_.tree_seqs); }
   // Coupled drafts for a sampled request. The slot's later passes pick each draft j (0-based) as argmax over the
   // selector's candidates of score x inv_t + util::gumbel(key, pos + j, token), the noise of the target's draw at that
   // output position (core::Sampler::draft_noise); inv_t 0 = the argmax pick (greedy requests, bit for bit).

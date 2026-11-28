@@ -1557,11 +1557,14 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept
   // word <= 1 (the core stages one previous row instead of 4: bit-identical)
-  // with draft trees on, every multi-row step runs the tree instances (a chain segment in them computes
-  // the chain's bits: test-qsa / test-ple / test-gdn), so a step's graph key is the chain's and the warm-up records
-  // what the trees replay (else each row count's tree / replay variant records on first use while serving)
-  // (a lone sequence drafts chains, tree_step_seqs: its steps keep the chain kernels)
-  const bool tree_kind = drafts_trees() && sr >= 2 && tree_step_seqs(ns) != arch::DFlash::kChainsOnly;
+  // with draft trees on, every multi-row step of as many sequences as the drafter drafts trees for runs the tree
+  // instances (a chain segment in them computes the chain's bits: test-qsa / test-ple / test-gdn), so a step's graph
+  // key is the chain's and the warm-up records what the trees replay (else each row count's tree / replay variant
+  // records on first use while serving). A step of more sequences holds chains only (DFlash::drafts_trees_at; a lone
+  // sequence too: tree_step_seqs) and keeps the chain kernels: the GDN tree core is a 256-GRF launch between 128-GRF
+  // ones, ~46 us a GDN layer over the chain core at 16 x 4. A segment that replays a path accepted while the step
+  // drafted trees still keys the GDN tree core (replay).
+  const bool tree_kind = drafts_trees() && sr >= 2 && dflash_->drafts_trees_at(tree_step_seqs(ns));
   const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
   if (t_.replayed)
     run_graph(rows, sk, need);
