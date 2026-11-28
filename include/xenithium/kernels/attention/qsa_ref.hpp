@@ -22,7 +22,6 @@ inline constexpr int kQsaPageBlocks = kQsaPage / kQsaCompress;  // 16 compressed
 inline constexpr int kQsaRing = 16;         // raw index keys kept per sequence (by position % 16)
 inline constexpr int kQsaChunk = 16384;     // most blocks per select work-group
 inline constexpr int kQsaPfTiles = 8;  // attention tiles per prefill work-group (online softmax)
-inline constexpr int kQsaPfChunk = 32768;  // the prefill's select chunk (one launch to 131,072 tokens; nch <= 8 lists)
 inline constexpr int kQsaMinChunk = 4096;   // fewest blocks per chunk (one launch up to here)
 inline constexpr int kQsaMaxChunks = 16;    // chunk work-groups per row (candidate lists of the merge)
 inline constexpr int kQsaMaxBlocks = 262144;               // 1,048,576 tokens

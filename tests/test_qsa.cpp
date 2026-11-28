@@ -104,14 +104,16 @@ void test_select(xenithium::Fabric &f) {
   std::mt19937 rng(9);
   struct Case {
     int n[4];
-    int kind;  // 0 random floats, 1 few distinct values (ties), 2 all equal, 3 one binade, 4 zeros + few
+    int kind;  // 0 random floats, 1 few distinct values (ties), 2 all equal, 3 one binade, 4 zeros + few, 5 relu-like
   };
   const std::vector<Case> cases = {{{100, 512, 513, 1}, 0},           {{2048, 3000, 777, 600}, 1},       {{5000, 4096, 1000, 513}, 2},
                                    {{16384, 9000, 16000, 12000}, 3},  {{16384, 16384, 16384, 16384}, 0}, {{16385, 20000, 513, 30000}, 1},
                                    {{65536, 40000, 65000, 1}, 3},      {{131072, 100000, 2, 70000}, 4},  {{262144, 262144, 200000, 262143}, 0},
                                    {{262144, 150000, 262144, 9000}, 1},
                                    // chunks of max(4,096, bound / 16) around the one-launch edge, early stops
-                                   {{4096, 4097, 8192, 2049}, 0},      {{4097, 32768, 12000, 8191}, 1},  {{65536, 65535, 4100, 50000}, 0}};
+                                   {{4096, 4097, 8192, 2049}, 0},      {{4097, 32768, 12000, 8191}, 1},  {{65536, 65535, 4100, 50000}, 0},
+                                   // the prefill select's candidates (one key per item from 1,024 keys) and its fallback
+                                   {{1023, 1024, 1025, 40000}, 5},     {{16000, 31504, 63008, 262144}, 5}, {{70000, 33000, 1024, 2000}, 4}};
   bool ok = true;
   for (const auto &cs : cases) {
     const int bound = *std::max_element(cs.n, cs.n + 4);
@@ -124,16 +126,14 @@ void test_select(xenithium::Fabric &f) {
           case 1: v = static_cast<float>(rng() % 7); break;
           case 2: v = 3.5f; break;
           case 3: v = 8.f + std::uniform_real_distribution<float>(0.f, 1e-3f)(rng); break;
-          default: v = (rng() % 1000 == 0) ? 1.f + (rng() % 3) : 0.f; break;
+          case 4: v = (rng() % 1000 == 0) ? 1.f + (rng() % 3) : 0.f; break;
+          default: v = rng() % 50 == 0 ? 0.f : std::exponential_distribution<float>(0.5f)(rng); break;
         }
         std::memcpy(&keys[static_cast<size_t>(r) * cap + i], &v, 4);
       }
     q.memcpy(sc.score, keys.data(), keys.size() * 4).wait();
     q.memcpy(nb, cs.n, 16).wait();
-    for (const int chunk : {0, k::kQsaChunk}) {  // decode's chunks and prefill's 16,384
-      q.memset(sc.sel, 0xA5, 4ull * 512 * 4).wait();
-      k::qsa_select(q, 4, sc.score, cap, nb, bound, sc, nullptr, chunk).wait_and_throw();
-      q.wait_and_throw();
+    auto check = [&](const char *form, int chunk) {
       const auto sel = rd(q, sc.sel, 4ull * 512);
       const auto seln = rd(q, sc.sel_n, 4);
       bool c_ok = true;
@@ -141,12 +141,21 @@ void test_select(xenithium::Fabric &f) {
         const auto want = k::qsa_ref_select(&keys[static_cast<size_t>(r) * cap], cs.n[r], 512);
         c_ok &= seln[r] == static_cast<int>(want.size()) && std::equal(want.begin(), want.end(), sel.begin() + r * 512);
       }
-      if (!c_ok) std::printf("  select mismatch: n = %d %d %d %d kind %d chunk %d\n", cs.n[0], cs.n[1], cs.n[2], cs.n[3], cs.kind, chunk);
+      if (!c_ok) std::printf("  select mismatch (%s): n = %d %d %d %d kind %d chunk %d\n", form, cs.n[0], cs.n[1], cs.n[2], cs.n[3], cs.kind, chunk);
       ok &= c_ok;
+    };
+    for (const int chunk : {0, k::kQsaChunk}) {  // decode's chunks and 16,384
+      q.memset(sc.sel, 0xA5, 4ull * 512 * 4).wait();
+      k::qsa_select(q, 4, sc.score, cap, nb, bound, sc, nullptr, chunk).wait_and_throw();
+      q.wait_and_throw();
+      check("qsa_select", chunk);
     }
+    q.memset(sc.sel, 0xA5, 4ull * 512 * 4).wait();
+    k::qsa_select_rows(q, 4, sc.score, cap, nb, bound, sc).wait_and_throw();
+    check("qsa_select_rows", 0);
   }
   expect(ok, "select: top-512 == reference (ties to the lowest block, ascending) for 1 .. 262,144 blocks: random, 7 values, all equal, one binade, "
-             "mostly zero; one launch and chunked + merge");
+             "mostly zero, relu-like; one launch, chunked + merge, and the prefill's work-group per row");
   for (void *p : {(void *)sc.score, (void *)sc.cand_key, (void *)sc.cand_id, (void *)sc.cand_n, (void *)sc.sel, (void *)sc.sel_n, (void *)nb})
     f.release(p);
 }
@@ -954,9 +963,6 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   rs.sel = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 512 * 4));
   rs.sel_n = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
   rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
-  rs.cand_key = static_cast<uint32_t *>(dev(static_cast<size_t>(B) * 16 * 512 * 4));
-  rs.cand_id = static_cast<int32_t *>(dev(static_cast<size_t>(B) * 16 * 512 * 4));
-  rs.cand_n = static_cast<int32_t *>(dev(static_cast<size_t>(B) * 16 * 4));
   rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
   auto *xc = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
   auto *out = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
@@ -1097,9 +1103,6 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
     rs.sel = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 512 * 4));
     rs.sel_n = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
     rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
-    rs.cand_key = static_cast<uint32_t *>(dev(static_cast<size_t>(B) * 16 * 512 * 4));
-    rs.cand_id = static_cast<int32_t *>(dev(static_cast<size_t>(B) * 16 * 512 * 4));
-    rs.cand_n = static_cast<int32_t *>(dev(static_cast<size_t>(B) * 16 * 4));
     rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
     r.xc = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
     r.out = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));

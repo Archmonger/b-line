@@ -361,12 +361,19 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
       });
 }
 
+using topk::SelCand;
 using topk::SelSlm;
+using topk::topk_long_wg;
 using topk::topk_wg;
+
+// the prefill select's candidates per row in SLM (topk_long_wg): the keys at or above the floor; rows of the served
+// long prompts hold ~700-950 of them, more (heavy ties) take the slower exact fallback
+constexpr int kSelCand = 4096;
 
 template <bool FILT>
 class QsaSelChunkK;
 class QsaSelMergeK;
+class QsaSelRowsK;
 class QsaSelNK;
 }  // namespace
 
@@ -523,7 +530,7 @@ sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stri
   if (rows<1 || bound<1 || bound>kQsaMaxBlocks || stride<bound || !score || !nblk || !sc.sel || !sc.sel_n)
     throw std::invalid_argument("qsa_select: invalid rows, score bounds or output buffers");
   if (chunk <= 0) chunk = qsa_select_chunk(bound);
-  if (chunk < kQsaMinChunk || chunk > kQsaPfChunk) throw std::invalid_argument("qsa_select: chunk out of range");
+  if (chunk < kQsaMinChunk || chunk > kQsaChunk) throw std::invalid_argument("qsa_select: chunk out of range");
   const int nch = std::max(1, (bound + chunk - 1) / chunk);
   if (nch > kQsaMaxBlocks / kQsaChunk) throw std::invalid_argument("qsa_select: more blocks than the kernel supports");
   const bool direct = nch == 1;
@@ -625,6 +632,26 @@ sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stri
   });
   if (merge) *merge = e2;
   return e;
+}
+
+sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc) {
+  if (rows < 1 || bound < 1 || bound > kQsaMaxBlocks || stride < bound || !score || !nblk || !sc.sel || !sc.sel_n)
+    throw std::invalid_argument("qsa_select_rows: invalid rows, score bounds or output buffers");
+  int32_t *sel = sc.sel, *sel_n = sc.sel_n;
+  constexpr int K = kQsaTopBlocks;
+  return q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
+    sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
+    sycl::local_accessor<uint32_t, 1> ckey(sycl::range<1>(kSelCand), h);
+    sycl::local_accessor<int32_t, 1> cidx(sycl::range<1>(kSelCand), h);
+    h.parallel_for<QsaSelRowsK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
+      const int r = static_cast<int>(it.get_group(0));
+      const uint32_t *keys = score + static_cast<size_t>(r) * stride;
+      topk_long_wg(
+          it, SelSlm{&hist[0], &sh[0]}, SelCand{&ckey[0], &cidx[0], kSelCand}, sycl::clamp(nblk[r], 0, bound), [=](int i) { return keys[i]; },
+          [](int i) { return i; }, K, sel + r * K, sel_n + r);
+    });
+  });
 }
 
 namespace {
@@ -1530,7 +1557,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("qsa_rows: the split sum is two- or four-card");
   if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
     throw std::invalid_argument("qsa_rows: the split's cards differ from the shape's");
-  if (!rs.q || !rs.iq || !rs.nblk || !rs.sel || !rs.sel_n || !rs.score || !rs.cand_key || !rs.cand_id || !rs.cand_n || !rs.part)
+  if (!rs.q || !rs.iq || !rs.nblk || !rs.sel || !rs.sel_n || !rs.score || !rs.part)
     throw std::invalid_argument("qsa_rows: the stage-B scratch is not allocated");
   static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
@@ -1571,9 +1598,6 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     u.sel_n = rs.sel_n + b;
     u.attn = rs.attn + static_cast<size_t>(b) * s.o_k();
     u.score = rs.score;
-    u.cand_key = rs.cand_key;
-    u.cand_id = rs.cand_id;
-    u.cand_n = rs.cand_n;
     u.part = rs.part;
     return u;
   };
@@ -1585,11 +1609,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);  // >= the batch's largest nblk
     if (blk_bound <= kQsaTopBlocks) return false;
     e.score = traced(QsaStage::score, score<false>(q, rows, c, pos, blk_bound, u, stride));
-    // prefill batches: one select launch up to kQsaPfChunk blocks (no merge launch); past it kQsaChunk-block chunks.
-    // An exact top-k: the same bits either way.
-    const int pf_chunk = blk_bound <= kQsaPfChunk ? kQsaPfChunk : kQsaChunk;
-    e.select = traced(QsaStage::select, qsa_select(q, rows, u.score, stride, u.nblk, blk_bound, u, &e.merge_sel, pf_chunk));
-    if (e.merge_sel != e.select) traced(QsaStage::select, e.merge_sel);  // the chunked select's merge (direct: the same launch)
+    // one select launch at any depth, a work-group per row (an exact top-k: the same bits as qsa_select)
+    e.select = traced(QsaStage::select, qsa_select_rows(q, rows, u.score, stride, u.nblk, blk_bound, u));
+    e.merge_sel = e.select;
     return true;
   };
   // the selects of this card's rows first, then the caller's share, then every row's attention

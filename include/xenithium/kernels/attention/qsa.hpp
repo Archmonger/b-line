@@ -308,9 +308,6 @@ struct QsaRowsScratch {
   int32_t *sel_n = nullptr;  // [rows_max + 4]
   // per batch (reused):
   uint32_t *score = nullptr;     // [kQsaRowsBatch][qsa_score_words(cap) / 4]
-  uint32_t *cand_key = nullptr;  // [kQsaRowsBatch][16][512]
-  int32_t *cand_id = nullptr;    // [kQsaRowsBatch][16][512]
-  int32_t *cand_n = nullptr;     // [kQsaRowsBatch][16]
   float *part = nullptr;         // qsa_part_floats(s) / 4 x kQsaRowsBatch
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none
@@ -349,7 +346,11 @@ sycl::event qsa_trained_xmx_score(sycl::queue &q, const qsa_bf16 *query, const q
 sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
                        sycl::event *merge = nullptr, int chunk = 0);
 // Blocks per select chunk for a bound: max(4,096, bound / 16) up to 16,384; one launch
-// (no merge) while bound <= the chunk. qsa_select's chunk 0 = this (decode); qsa_rows passes 16,384.
+// (no merge) while bound <= the chunk. qsa_select's chunk 0 = this (decode).
 int qsa_select_chunk(int bound);
+// The prefill's select (qsa_rows' batches): the same selection as qsa_select (sel / sel_n only, no candidate buffers),
+// one launch of a work-group per row at any bound: a provable floor of each row's 512th largest key from its items'
+// maxima, the keys at or above it compacted to SLM, the exact top-k on those (topk_wg.hpp, topk_long_wg).
+sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc);
 
 }  // namespace xenithium::kernels
