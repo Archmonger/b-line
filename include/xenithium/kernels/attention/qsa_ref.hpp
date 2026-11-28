@@ -21,8 +21,12 @@ inline constexpr int kQsaPage = 64;         // tokens per KV page
 inline constexpr int kQsaPageBlocks = kQsaPage / kQsaCompress;  // 16 compressed keys per page
 inline constexpr int kQsaRing = 16;         // raw index keys kept per sequence (by position % 16)
 inline constexpr int kQsaChunk = 16384;     // most blocks per select work-group
+// The decode select (qsa_select) takes a row in one work-group up to this many blocks, deeper rows in chunks of
+// kQsaChunk + a merge launch: on recorded decode rows one work-group selects 33K blocks in ~21 us and 66K in ~40, the
+// chunked form ~30 at any depth past 32K (the merge launch costs ~13 us whatever it merges).
+inline constexpr int kQsaSelWholeMax = 49152;
 inline constexpr int kQsaPfTiles = 8;  // attention tiles per prefill work-group (online softmax)
-inline constexpr int kQsaMinChunk = 4096;   // fewest blocks per chunk (one launch up to here)
+inline constexpr int kQsaMinChunk = 4096;   // fewest blocks per chunk a caller may ask qsa_select for
 inline constexpr int kQsaMaxChunks = 16;    // chunk work-groups per row (candidate lists of the merge)
 inline constexpr int kQsaMaxBlocks = 262144;               // 1,048,576 tokens
 inline constexpr int kQsaMaxTokens = kQsaMaxBlocks * kQsaCompress;

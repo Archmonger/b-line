@@ -1928,9 +1928,10 @@ void Model::submit_step(int rows, int seg_key, int bound) {
 // step's start, and the QSA grid bound (score work-groups, select chunks). The bound is a bucket >=
 // every segment's pos + rows: the kernels read the true positions from the device and skip the
 // rest, and the select is exact either way (direct or chunked), so a bucket changes no result.
-// One bucket up to 65,536 tokens (the direct select's range): the extra score work-groups return
+// One bucket up to 65,536 tokens: the extra score work-groups return
 // at once, so the powers of two below it would only cost graph recordings (and their VRAM). Past
-// 65,536 the bucket is a 64K multiple (chunked select: a larger bound means more work-groups).
+// 65,536 the bucket is a 64K multiple (a larger bound means more score work-groups, and select chunks past
+// kQsaSelWholeMax blocks).
 
 int64_t Model::bound_bucket(int64_t need) const {
   // A first bucket at the selection's size (kDecEveryBound = 2,048 tokens = 512 blocks). A step whose rows all sit below

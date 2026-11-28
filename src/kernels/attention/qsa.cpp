@@ -28,7 +28,6 @@ using bf16 = qsa_bf16;
 constexpr int kD = kQsaDim, kID = kQsaIdxDim, kM = kQsaRows, kT = kQsaTiles, kTile = kQsaTile;
 constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned rows)
 constexpr int kSelItems = 1024;       // select work-group
-constexpr int kSelStride = 8, kSelFiltMin = 8192, kSelFiltMax = 8192;  // the select's pre-filter
 constexpr int kScoreItems = 16, kScoreBlocks = 64;  // blocks per score work-item (8 DPAS groups of 8)
 // Up to 4,096 blocks (16K tokens) an item takes 16 blocks; above it 64.
 constexpr int kScoreBlocksShort = 16, kScoreShortBound = 4096;
@@ -364,13 +363,26 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
 using topk::SelCand;
 using topk::SelSlm;
 using topk::topk_long_wg;
-using topk::topk_wg;
 
-// the prefill select's candidates per row in SLM (topk_long_wg): the keys at or above the floor; rows of the served
-// long prompts hold ~700-950 of them, more (heavy ties) take the slower exact fallback
+// the select's candidates per row (or chunk) in SLM (topk_long_wg): the keys at or above the floor; recorded prefill
+// and decode rows hold ~500-1,700 of them a work-group, more (heavy ties) take the slower exact fallback
 constexpr int kSelCand = 4096;
 
-template <bool FILT>
+// The select kernels' SLM: topk_wg's histograms and the floor's candidates (topk_long_wg).
+struct SelLocal {
+  sycl::local_accessor<uint32_t, 1> hist, ckey;
+  sycl::local_accessor<int32_t, 1> sh, cidx;
+  explicit SelLocal(sycl::handler &h)
+      : hist(sycl::range<1>(512), h), ckey(sycl::range<1>(kSelCand), h), sh(sycl::range<1>(8), h), cidx(sycl::range<1>(kSelCand), h) {}
+  SelSlm slm() const { return {&hist[0], &sh[0]}; }
+  SelCand cand() const { return {&ckey[0], &cidx[0], kSelCand}; }
+};
+
+// The chunked select's candidate lists (QsaScratch::cand_*): row r's chunk c keeps its top-512 at [r][c][0 .. count).
+constexpr int kSelLists = kQsaMaxChunks;
+static_assert(kQsaMinChunk >= kQsaTopBlocks && kQsaMaxBlocks <= kSelLists * kQsaChunk,
+              "every chunk before a row's last nonempty one fills its list; the widest row fits the lists");
+
 class QsaSelChunkK;
 class QsaSelMergeK;
 class QsaSelRowsK;
@@ -518,116 +530,56 @@ sycl::event qsa_trained_dec_xmx_score(sycl::queue &q, const float *query, const 
   });
 }
 
-int qsa_select_chunk(int bound) {
-  // Up to 16 chunk work-groups per row (one per 4,096 blocks at least), as wide as the cap
-  // of 16 candidate lists allows.
-  const int c = ((bound + kQsaMaxChunks - 1) / kQsaMaxChunks + 63) / 64 * 64;
-  return std::min(kQsaChunk, std::max(kQsaMinChunk, c));
-}
+int qsa_select_chunk(int bound) { return bound <= kQsaSelWholeMax ? bound : kQsaChunk; }
 
 sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
                        sycl::event *merge, int chunk) {
   if (rows<1 || bound<1 || bound>kQsaMaxBlocks || stride<bound || !score || !nblk || !sc.sel || !sc.sel_n)
     throw std::invalid_argument("qsa_select: invalid rows, score bounds or output buffers");
   if (chunk <= 0) chunk = qsa_select_chunk(bound);
-  if (chunk < kQsaMinChunk || chunk > kQsaChunk) throw std::invalid_argument("qsa_select: chunk out of range");
-  const int nch = std::max(1, (bound + chunk - 1) / chunk);
-  if (nch > kQsaMaxBlocks / kQsaChunk) throw std::invalid_argument("qsa_select: more blocks than the kernel supports");
-  const bool direct = nch == 1;
-  if (!direct && (!sc.cand_id || !sc.cand_key || !sc.cand_n))
-    throw std::invalid_argument("qsa_select: missing multi-chunk candidate buffers");
-  int32_t *sel = sc.sel, *sel_n = sc.sel_n, *cid = sc.cand_id, *cn = sc.cand_n;
-  uint32_t *ckey = sc.cand_key;
-  constexpr int K = kQsaTopBlocks, kCh = kQsaMaxBlocks / kQsaChunk;
-  auto launch = [&](auto filt_t) {
-    constexpr bool FILT = decltype(filt_t)::value;
-    return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
-    sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
-    sycl::local_accessor<uint32_t, 1> fkey(sycl::range<1>(FILT ? kSelFiltMax : 1), h);  // the pre-filter's candidates
-    sycl::local_accessor<int32_t, 1> fidx(sycl::range<1>(FILT ? kSelFiltMax : 1), h);
-    sycl::local_accessor<uint32_t, 1> fsh(sycl::range<1>(4), h);
-    h.parallel_for<QsaSelChunkK<FILT>>(sycl::nd_range<1>(static_cast<size_t>(rows) * nch * kSelItems, kSelItems),
-                                 [=](sycl::nd_item<1> it) {
-      const int g = static_cast<int>(it.get_group(0)), r = g / nch, ch = g % nch;
-      const int c0 = ch * chunk;
-      const int n = sycl::clamp(nblk[r] - c0, 0, chunk);
-      const uint32_t *keys = score + static_cast<size_t>(r) * stride + c0;
-      SelSlm m{&hist[0], &sh[0]};
-      int32_t *o = direct ? sel + r * K : cid + (r * kCh + ch) * K;
-      int32_t *on = direct ? sel_n + r : cn + r * kCh + ch;
-      const auto grp = it.get_group();
-      const int li = static_cast<int>(it.get_local_id(0));
-      // A provable pre-filter. The K-th largest key of every kSelStride-th key is <= the
-      // K-th largest of all, so every key of the exact top-K (ties included) is >= it. The keys >= it go to SLM in index
-      // order and the exact top-K runs on them only: the same set, ties to the lowest index, the same bits. Too many
-      // candidates (heavy ties) fall back to the full select.
-      bool filt = false;
-      int nc = 0;
-      if (FILT && n >= kSelFiltMin) {
-        const int ns = n / kSelStride;
-        topk_wg(
-            it, m, ns, [](int) { return true; }, [&](int i) { return keys[i * kSelStride]; }, [&](int i) { return i; }, K, o, on);
-        sycl::group_barrier(grp, sycl::memory_scope::device);
-        uint32_t tmin = 0xFFFFFFFFu;
-        for (int j = li; j < K; j += kSelItems) {
-          const uint32_t kk = keys[o[j] * kSelStride];
-          tmin = kk < tmin ? kk : tmin;
-        }
-        const uint32_t Ts = sycl::reduce_over_group(grp, tmin, sycl::minimum<uint32_t>());
-        const int per = (n + kSelItems - 1) / kSelItems, i0 = sycl::min(n, li * per), i1 = sycl::min(n, i0 + per);
-        int cnt = 0;
-        for (int i = i0; i < i1; ++i) cnt += keys[i] >= Ts;
-        int at = sycl::exclusive_scan_over_group(grp, cnt, sycl::plus<int>());
-        nc = sycl::reduce_over_group(grp, cnt, sycl::plus<int>());
-        filt = nc <= kSelFiltMax;
-        if (filt)
-          for (int i = i0; i < i1; ++i)
-            if (keys[i] >= Ts) fkey[at] = keys[i], fidx[at] = i, ++at;
-        sycl::group_barrier(grp, sycl::memory_scope::device);  // o's sample ids read, the candidates stored
-      }
-      auto kf = [&](int i) { return filt ? fkey[i] : keys[i]; };
-      auto xf = [&](int i) { return filt ? fidx[i] : i; };
-      const int nn = filt ? nc : n;
-      if (!direct) {  // keep the candidates' keys too
-        uint32_t *ok = ckey + (r * kCh + ch) * K;
-        topk_wg(
-            it, m, nn, [](int) { return true; }, kf, xf, K, o, on);
-        sycl::group_barrier(grp);
-        const int cnt = *on;
-        for (int i = li; i < cnt; i += kSelItems) {
-          const int b = o[i];
-          ok[i] = keys[b];
-          o[i] = c0 + b;
-        }
-      } else {
-        topk_wg(
-            it, m, nn, [](int) { return true; }, kf, [&](int i) { return c0 + xf(i); }, K, o, on);
-      }
-    });
-    });
-  };
-  // the pre-filter runs in the chunked selects only (chunks of kSelFiltMin blocks or more); a one-chunk select is the
-  // plain select
-  const bool filt = nch > 1 && chunk >= kSelFiltMin;
-  sycl::event e = filt ? launch(std::true_type{}) : launch(std::false_type{});
-  if (direct) {
+  if (chunk >= bound) {  // one work-group per row
+    const sycl::event e = qsa_select_rows(q, rows, score, stride, nblk, bound, sc);
     if (merge) *merge = e;
     return e;
   }
-  sycl::event e2 = q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
-    sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
-    h.parallel_for<QsaSelMergeK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems),
-                                 [=](sycl::nd_item<1> it) {
+  if (chunk < kQsaMinChunk || chunk > kQsaChunk) throw std::invalid_argument("qsa_select: chunk out of range");
+  const int nch = (bound + chunk - 1) / chunk;
+  if (nch > kSelLists) throw std::invalid_argument("qsa_select: more chunks than candidate lists");
+  if (!sc.cand_id || !sc.cand_key || !sc.cand_n) throw std::invalid_argument("qsa_select: missing multi-chunk candidate buffers");
+  int32_t *sel = sc.sel, *sel_n = sc.sel_n, *cid = sc.cand_id, *cn = sc.cand_n;
+  uint32_t *ckey = sc.cand_key;
+  constexpr int K = kQsaTopBlocks;
+  // each chunk's exact top-512 in block order (its keys and blocks), by the floor form of the work-group top-k
+  const sycl::event e = q.submit([&](sycl::handler &h) {
+    const SelLocal loc(h);
+    h.parallel_for<QsaSelChunkK>(sycl::nd_range<1>(static_cast<size_t>(rows) * nch * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
+      const int g = static_cast<int>(it.get_group(0)), r = g / nch, ch = g % nch, c0 = ch * chunk;
+      const int n = sycl::clamp(nblk[r] - c0, 0, chunk);
+      const uint32_t *keys = score + static_cast<size_t>(r) * stride + c0;
+      int32_t *o = cid + (r * kSelLists + ch) * K, *on = cn + r * kSelLists + ch;
+      uint32_t *ok = ckey + (r * kSelLists + ch) * K;
+      topk_long_wg(it, loc.slm(), loc.cand(), n, [=](int i) { return keys[i]; }, [](int i) { return i; }, K, o, on);
+      sycl::group_barrier(it.get_group());
+      const int cnt = *on;
+      for (int i = static_cast<int>(it.get_local_id(0)); i < cnt; i += kSelItems) {
+        const int b = o[i];
+        ok[i] = keys[b];
+        o[i] = c0 + b;
+      }
+    });
+  });
+  // the merge: the exact top-512 of a row's candidates. They are a prefix of its lists (a chunk inside the row holds
+  // kQsaMinChunk+ keys, so a full list; only the last nonempty chunk's may be shorter), in block order, so ties go to the
+  // lowest block as in a select over the whole row.
+  const sycl::event e2 = q.submit([&](sycl::handler &h) {
+    const SelLocal loc(h);
+    h.parallel_for<QsaSelMergeK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
       const int r = static_cast<int>(it.get_group(0));
-      const int32_t *cnr = cn + r * kCh;
-      const uint32_t *kr = ckey + r * kCh * K;
-      const int32_t *ir = cid + r * kCh * K;
-      SelSlm m{&hist[0], &sh[0]};
-      topk_wg(
-          it, m, nch * K, [&](int i) { return (i % K) < cnr[i / K]; }, [&](int i) { return kr[i]; }, [&](int i) { return ir[i]; }, K, sel + r * K,
-          sel_n + r);
+      int n = 0;
+      for (int c = 0; c < nch; ++c) n += cn[r * kSelLists + c];
+      const uint32_t *kr = ckey + r * kSelLists * K;
+      const int32_t *ir = cid + r * kSelLists * K;
+      topk_long_wg(it, loc.slm(), loc.cand(), n, [=](int i) { return kr[i]; }, [=](int i) { return ir[i]; }, K, sel + r * K, sel_n + r);
     });
   });
   if (merge) *merge = e2;
@@ -640,16 +592,13 @@ sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int
   int32_t *sel = sc.sel, *sel_n = sc.sel_n;
   constexpr int K = kQsaTopBlocks;
   return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
-    sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
-    sycl::local_accessor<uint32_t, 1> ckey(sycl::range<1>(kSelCand), h);
-    sycl::local_accessor<int32_t, 1> cidx(sycl::range<1>(kSelCand), h);
+    const SelLocal loc(h);
     h.parallel_for<QsaSelRowsK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
       const int r = static_cast<int>(it.get_group(0));
       const uint32_t *keys = score + static_cast<size_t>(r) * stride;
       topk_long_wg(
-          it, SelSlm{&hist[0], &sh[0]}, SelCand{&ckey[0], &cidx[0], kSelCand}, sycl::clamp(nblk[r], 0, bound), [=](int i) { return keys[i]; },
-          [](int i) { return i; }, K, sel + r * K, sel_n + r);
+          it, loc.slm(), loc.cand(), sycl::clamp(nblk[r], 0, bound), [=](int i) { return keys[i]; }, [](int i) { return i; }, K, sel + r * K,
+          sel_n + r);
     });
   });
 }

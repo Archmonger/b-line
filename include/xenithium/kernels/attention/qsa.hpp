@@ -63,8 +63,8 @@
 // without tree words in a tree step run as chains; QsaStep::tree false runs the chain kernels.
 //
 // Launches: qkv GEMM (int8), idx GEMM (bf16, replicated), prep (norms, rope, cache writes, block
-// compression), score (DPAS, every complete block), select (radix top-k; above 4,096
-// blocks in chunks of max(4,096, bound / 16) + one merge), attn (64-token tiles), merge (LSE over tiles, gate), o GEMM (int8, fp32
+// compression), score (DPAS, every complete block), select (radix top-k on a floor's candidates; a work-group per row up
+// to kQsaSelWholeMax blocks, deeper rows in kQsaChunk-block chunks + one merge), attn (64-token tiles), merge (LSE over tiles, gate), o GEMM (int8, fp32
 // partial), pair_reduce.
 #pragma once
 
@@ -341,12 +341,15 @@ sycl::event qsa_trained_dec_xmx_score(sycl::queue &q, const float *query, const 
 sycl::event qsa_trained_xmx_score(sycl::queue &q, const qsa_bf16 *query, const qsa_bf16 *keys, int rows, int pos, int nkeys,
                                  uint32_t *score, int pitch, int32_t *eligible);
 
-// The select stage alone (tests): rows' keys in score [rows][stride], nblk[r] keys per row (device
-// words), top-512 -> sel / sel_n (candidate buffers sized for `rows`). bound = the largest nblk (grid size).
+// The select stage alone (decode steps, tests): rows' keys in score [rows][stride], nblk[r] keys per row (device
+// words), top-512 -> sel / sel_n (candidate buffers sized for `rows`). bound = the largest nblk (grid size). The exact
+// top-k of topk_wg.hpp's floor form (topk_long_wg): one launch of a work-group per row while bound <= the chunk (as
+// qsa_select_rows), else a work-group per (row, chunk) keeps the chunk's top-512 and a merge launch takes the row's
+// top-512 of those. `merge` gets the last launch's event.
 sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
                        sycl::event *merge = nullptr, int chunk = 0);
-// Blocks per select chunk for a bound: max(4,096, bound / 16) up to 16,384; one launch
-// (no merge) while bound <= the chunk. qsa_select's chunk 0 = this (decode).
+// Blocks per select work-group for a bound: the whole row up to kQsaSelWholeMax (one launch, no merge), else kQsaChunk.
+// qsa_select's chunk 0 = this; a caller may ask for chunks of kQsaMinChunk .. kQsaChunk (at most kQsaMaxChunks a row).
 int qsa_select_chunk(int bound);
 // The prefill's select (qsa_rows' batches): the same selection as qsa_select (sel / sel_n only, no candidate buffers),
 // one launch of a work-group per row at any bound: a provable floor of each row's 512th largest key from its items'

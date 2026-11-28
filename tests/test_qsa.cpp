@@ -110,8 +110,9 @@ void test_select(xenithium::Fabric &f) {
                                    {{16384, 9000, 16000, 12000}, 3},  {{16384, 16384, 16384, 16384}, 0}, {{16385, 20000, 513, 30000}, 1},
                                    {{65536, 40000, 65000, 1}, 3},      {{131072, 100000, 2, 70000}, 4},  {{262144, 262144, 200000, 262143}, 0},
                                    {{262144, 150000, 262144, 9000}, 1},
-                                   // chunks of max(4,096, bound / 16) around the one-launch edge, early stops
+                                   // around the decode's one-launch edge (kQsaSelWholeMax) and forced chunks, early stops
                                    {{4096, 4097, 8192, 2049}, 0},      {{4097, 32768, 12000, 8191}, 1},  {{65536, 65535, 4100, 50000}, 0},
+                                   {{49152, 49153, 30000, 512}, 5},    {{49153, 65856, 16384, 16385}, 5},
                                    // the prefill select's candidates (one key per item from 1,024 keys) and its fallback
                                    {{1023, 1024, 1025, 40000}, 5},     {{16000, 31504, 63008, 262144}, 5}, {{70000, 33000, 1024, 2000}, 4}};
   bool ok = true;
@@ -144,7 +145,8 @@ void test_select(xenithium::Fabric &f) {
       if (!c_ok) std::printf("  select mismatch (%s): n = %d %d %d %d kind %d chunk %d\n", form, cs.n[0], cs.n[1], cs.n[2], cs.n[3], cs.kind, chunk);
       ok &= c_ok;
     };
-    for (const int chunk : {0, k::kQsaChunk}) {  // decode's chunks and 16,384
+    for (const int chunk : {0, k::kQsaMinChunk, k::kQsaChunk}) {  // the decode's form, then forced chunks (<= 16 a row)
+      if (chunk > 0 && chunk < bound && (bound + chunk - 1) / chunk > k::kQsaMaxChunks) continue;
       q.memset(sc.sel, 0xA5, 4ull * 512 * 4).wait();
       k::qsa_select(q, 4, sc.score, cap, nb, bound, sc, nullptr, chunk).wait_and_throw();
       q.wait_and_throw();
@@ -1460,10 +1462,10 @@ void test_segments(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char
 // p0 + n - 1, their ring entries and the compressed keys of the blocks to p0 + n equal; then the next 1-row
 // and 4-row steps' out and attn equal
 // mixed tree segments beside chain segments (seg_rows / seg_het layouts, own slots): the chain rows == alone
-// Contexts: no selection (< 2,048 tokens), selection (3K, 9K), chunked select (> 16,384 tokens); p0 % 4 = 0..3 (blocks
+// Contexts: no selection (< 2,048 tokens), selection (3K, 9K, past 16,384 tokens); p0 % 4 = 0..3 (blocks
 // straddling p0; depth 7 closes 2 blocks); trees of 8, 9 and 13 (kQsaTreeRows) rows. The kernels need parents only
 // (par[j] < j), so the shapes need not be in the GDN core's preorder.
-constexpr int kTreeCap = 16640;  // past 16,384 tokens (4,096 blocks: the chunked select)
+constexpr int kTreeCap = 16640;  // past 16,384 tokens (more than 4,096 blocks)
 constexpr int kTreeSlots = 4;
 
 struct TreeSeg {
