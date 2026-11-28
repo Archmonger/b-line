@@ -135,7 +135,10 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
   const q38::HcSet hs = q38::HcSet::from(dense, cfg, 2);
   const q38::MoeSet ms = q38::MoeSet::from(dense, cfg, 2);
   const auto &sh = hs.shape;
-  const int rows = q38::Head::kRows, H = sh.hidden;
+  // The decode step the probe times: one token + 3 MTP drafts (the MoE scratch below and the token ids are sized for
+  // it; Head::kRows is the largest step the head can carry, not a step size).
+  constexpr int rows = k::kDecodeRows;
+  const int H = sh.hidden;
   const int32_t ids[rows] = {11, 1000, 50000, 248043};
   head.set_ids(ids, rows);
 
@@ -171,7 +174,7 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
   bf16 *out[2];
   for (int c = 0; c < 2; ++c) {
     const auto s = ms.shape_of(c);
-    scr[c].logits = static_cast<float *>(fab.alloc(c, 4ull * ms.w[c][0].router.n * 4));
+    scr[c].logits = static_cast<float *>(fab.alloc(c, static_cast<size_t>(rows) * ms.w[c][0].router.n * 4));
     scr[c].route = static_cast<k::MoeRoute *>(fab.alloc(c, sizeof(k::MoeRoute)));
     scr[c].h = static_cast<bf16 *>(fab.alloc(c, k::moe_h_elems(s) * 2));
     scr[c].partial = static_cast<float *>(fab.alloc(c, k::moe_partial_elems(s) * 4));
@@ -273,14 +276,15 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
       fab.compute(c).memcpy(hb.data(), scr[c].h, hb.size() * 2).wait();
       auto vec = [&](int slot, int r, int n0, int n1, int n) {
         std::vector<float> v(n, 0.f);
-        // h is [slot][row_shape(rows)][HW]: 8 rows per slot since Head:kRows = 8 (this read assumed 4)
+        // h is [slot][row_shape(rows)][HW]
         for (int i = n0; i < n1; ++i) v[i] = k::bf16_value(hb[(static_cast<size_t>(slot) * k::row_shape(rows) + r) * HW + i]);
         return v;
       };
       for (int u = 0; u < rt[c].count; ++u)
         for (int r = 0; r < rows; ++r)
           if ((rt[c].mask[u] >> r) & 1u) dh[{r, rt[c].expert[u]}] = vec(u, r, 0, I, I);
-      for (int r = 0; r < rows; ++r) dh[{r, -1 - c}] = vec(s2.slots(), r, c * SI / 2, (c + 1) * SI / 2, SI);
+      // the shared slot follows the launch's routed slots: row_shape(rows) x topk (the grid's shape, not the capacity)
+      for (int r = 0; r < rows; ++r) dh[{r, -1 - c}] = vec(k::row_shape(rows) * cfg.topk, r, c * SI / 2, (c + 1) * SI / 2, SI);
     }
     bool route_ok = true;
     int near_tie = 0;

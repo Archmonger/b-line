@@ -138,7 +138,7 @@ void run_sequence(xenithium::Fabric &fab, Dev d[2], const q38::PleSet &ps, q38::
     const int R = std::min(plan[si % 10], T - p);
     std::vector<int64_t> ids(static_cast<size_t>(R) * tab.heads());
     tab.ids(&toks[p], R, ctx, ids.data());
-    std::vector<uint8_t> codes(ids.size() * tab.head_dim());
+    std::vector<uint8_t> codes(ids.size() * tab.row_bytes());  // a stored row: FP8 codes, int8 + its scale, or bf16
     tab.read(ids.data(), R, codes.data());
     tab.dequant(codes.data(), R, pinned);
     if (ref_emb) ck.emb_equal &= std::equal(pinned, pinned + static_cast<size_t>(R) * E, ref_emb->begin() + static_cast<size_t>(p) * E);
@@ -217,8 +217,10 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
               (cb.count(m::Component::ple) ? cb.at(m::Component::ple) : 0) / 1048576.0);
   const auto t0 = std::chrono::steady_clock::now();
   q38::PleTable tab(ck, cfg, 32);
-  std::printf("ple: table %lld rows x %d FP8 in %zu shards; layout == checkpoint buffers; opened in %.1f ms\n",
-              static_cast<long long>(tab.layout().padded_rows), tab.head_dim(), static_cast<size_t>(cfg.ple_split_parts),
+  const bool fp8 = tab.format() == q38::PleTable::Format::fp8;
+  const char *format = fp8 ? "FP8" : tab.format() == q38::PleTable::Format::int8_rows ? "int8 rows (+ an fp32 scale each)" : "BF16";
+  std::printf("ple: table %lld rows x %d %s in %zu shards; layout == checkpoint buffers; opened in %.1f ms\n",
+              static_cast<long long>(tab.layout().padded_rows), tab.head_dim(), format, static_cast<size_t>(cfg.ple_split_parts),
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   const q38::PleSet ps = q38::PleSet::from(dense, cfg, 2);
   const auto &s = ps.shape;
@@ -252,7 +254,9 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
       const auto out = rd(static_cast<size_t>(T) * C);
       Checks c;
       run_sequence(fab, d, ps, tab, cfg, toks, hidden, &out, &emb, c, pinned);
-      report(c.emb_equal, "reference sequence (40 tokens, eos at 7, 8, 20): dequantised rows from the drive == the reference's");
+      // The reference dump's rows are the stock FP8 table's: only an FP8 table must reproduce them bit for bit.
+      if (fp8) report(c.emb_equal, "reference sequence (40 tokens, eos at 7, 8, 20): dequantised rows from the drive == the reference's");
+      else std::printf("[INFO] reference sequence: dequantised rows %s the reference's FP8 rows (this table is %s)\n", c.emb_equal ? "==" : "!=", format);
       report(c.gated.ok(1.0 / 64, 0.5), "gated vs the host reference from the device's kv: " + c.gated.text());
       report(c.x.ok(1.0 / 64, 0.5), "conv input vs the reference: " + c.x.text());
       report(c.out.ok(1.0 / 64, 0.5), "residual vs conv + add from the device's ring and gated: " + c.out.text());
@@ -366,7 +370,7 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
             } else {
               ids = warm_ids;
             }
-            std::vector<uint8_t> codes(ids.size() * t2.head_dim());
+            std::vector<uint8_t> codes(ids.size() * t2.row_bytes());
             if (cold) t2.reader().drop_cache();
             const auto a = std::chrono::steady_clock::now();
             t2.read(ids.data(), R, codes.data());
