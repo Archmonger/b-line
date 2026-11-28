@@ -1730,7 +1730,9 @@ void tree_case(TreeRig &g, const std::vector<TreeSeg> &segs, int code, uint32_t 
         restore(g);
         if (via_tree) {
           tree_step(g, segs, code, x, true);
-          for (size_t c = 0; c < g.d.size(); ++c) k::qsa_kv_move(*g.d[c].q, g.d[c].s, &g.c[c], 1, sg.slot, sg.pos, r0, mv);
+          // the commit rule the model follows (a leading-chain path moves only while its K / V sit in the step area)
+          if (k::tree_path_moves(k::tree_path_word(path.data(), n), g.d[0].s.kv_ways() > 1))
+            for (size_t c = 0; c < g.d.size(); ++c) k::qsa_kv_move(*g.d[c].q, g.d[c].s, &g.c[c], 1, sg.slot, sg.pos, r0, mv);
         } else {
           tree_step(g, {{sg.slot, sg.pos, n}}, 0, xs_of(r0, path), false);
         }

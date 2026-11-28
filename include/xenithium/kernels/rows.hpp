@@ -124,6 +124,11 @@ inline uint64_t tree_path_word(const int *rows, int n) {
   for (int r = 0; r < n; ++r) w |= static_cast<uint64_t>(rows[r]) << (4 * r), chain &= rows[r] == r;
   return chain ? 0ull : (w | kTreeFlag);
 }
+// Whether a tree segment's accepted path (its tree_path_word) is copied to its positions after the step
+// (kernels::qsa_kv_move, ple_move): a path off the leading chain always (its rows sit in other row slots); any path,
+// the leading chain's too, when the tree rows keep their K / V in a step area (the QSA KV split by tokens:
+// QsaCache::tree_row0), since only the move writes them into the owner card's slots.
+constexpr bool tree_path_moves(uint64_t path_word, bool kv_in_step_area) { return path_word != 0 || kv_in_step_area; }
 // the tree word ([5] / [8]) of n rows (par[0] = -1, par[j] < j)
 inline uint64_t tree_word(const int *par, int n) {
   uint64_t w = kTreeFlag;

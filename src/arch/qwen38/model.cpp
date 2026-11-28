@@ -1391,7 +1391,9 @@ void Model::commit_batch(const std::vector<int> &n) {
 // positions p0 .. p0 + n - 1: the QSA K / V / scales / raw index keys / closed blocks' compressed keys and the PLE conv
 // inputs of row paths[i][x] move to position p0 + x (kernels::qsa_kv_move, ple_move), the GDN replays the path at the
 // next step (kSegPath), and the verify's feature rows are re-laid in path order for the DFlash pass (row r0 + x =
-// r0 + path[min(x, n - 1)]). A path of rows 0 .. n - 1 (the tree's leading chain) moves nothing.
+// r0 + path[min(x, n - 1)]). A path of rows 0 .. n - 1 (the tree's leading chain) already sits at its positions, except
+// for the K / V under the KV split by tokens: a tree row keeps them in the step area (QsaCache::tree_row0) on every card,
+// so every tree path's K / V go to their owner cards' slots, the leading chain's too.
 void Model::commit_batch(const std::vector<int> &n, const std::vector<const int *> &paths) {
   if (batch_slots_.empty() || n.size() != batch_slots_.size() || paths.size() != n.size())
     throw std::logic_error("qwen38 model: commit_batch takes one count and path per segment of the last verify");
@@ -1421,32 +1423,37 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
     sq.run_tree = false;
   }
   commit_batch(n);
-  bool any = false;
+  bool any_off_chain = false;  // a path that leaves the leading chain: the GDN replays it, the features are re-laid
   for (size_t i = 0; i < ns; ++i) {
     seqs_[static_cast<size_t>(run_slots_[i])].path = words[i];
-    any |= words[i] != 0;
+    any_off_chain |= words[i] != 0;
   }
-  if (!any) return;
-  int map[arch::DFlash::kRows] = {};
-  for (int r = 0; r < arch::DFlash::kRows; ++r) map[r] = std::min(r, total - 1);
-  for (size_t i = 0; i < ns; ++i)
-    if (words[i])
-      for (int r = 0; r < rows[i]; ++r) map[row0[i] + r] = row0[i] + paths[i][std::min(r, n[i] - 1)];
+  // the segments whose accepted rows are copied to their positions (kernels::tree_path_moves): an off-chain path, and
+  // every tree path while the tree rows' K / V sit in the step area (the KV split by tokens)
+  const bool kv_in_step_area = qs_.shape.kv_ways() > 1;
+  std::vector<uint8_t> moves(ns, 0);
+  for (size_t i = 0; i < ns; ++i) moves[i] = paths[i] != nullptr && k::tree_path_moves(words[i], kv_in_step_area);
+  if (std::ranges::none_of(moves, [](uint8_t m) { return m != 0; })) return;
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Card &K = *cards_[static_cast<size_t>(c)];
     std::vector<k::QsaCache> qc;
     for (int l : qs_.layers) qc.push_back(K.qc[static_cast<size_t>(l)]);
     for (size_t i = 0; i < ns; ++i) {
-      if (!words[i]) continue;
+      if (!moves[i]) continue;
       k::QsaMove mv;
       mv.n = n[i];
       for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x];
       k::qsa_kv_move(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), run_slots_[i], static_cast<int>(p0[i]), row0[i], mv);
-      k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);
+      k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);  // a leading chain: nothing
     }
   }
-  if (dflash_) {  // the verify's feature rows in path order
+  if (dflash_ && any_off_chain) {  // the verify's feature rows in path order
+    int map[arch::DFlash::kRows] = {};
+    for (int r = 0; r < arch::DFlash::kRows; ++r) map[r] = std::min(r, total - 1);
+    for (size_t i = 0; i < ns; ++i)
+      if (words[i])
+        for (int r = 0; r < rows[i]; ++r) map[row0[i] + r] = row0[i] + paths[i][std::min(r, n[i] - 1)];
     dflash_->save_step_features(total);
     dflash_->stage_step_features(map, total);
   }
