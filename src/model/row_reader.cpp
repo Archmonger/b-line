@@ -11,6 +11,12 @@
 
 namespace xenithium::model {
 
+namespace {
+// RowReader::claim_ packs the job number above the row index (a gather's rows fit 32 bits)
+constexpr int kJobShift = 32;
+constexpr uint64_t kRowMask = (uint64_t{1} << kJobShift) - 1;
+}  // namespace
+
 RowReader::RowReader(std::vector<Segment> segs, size_t row_bytes, int threads) : row_bytes_(row_bytes) {
   if (row_bytes == 0) throw std::runtime_error("row reader: row_bytes is 0");
   std::map<std::string, int> fds;  // one descriptor per file
@@ -74,39 +80,54 @@ void RowReader::read_one(size_t i) {
 void RowReader::work() {
   uint64_t seen = 0;
   for (;;) {
+    size_t n = 0;
     {
       std::unique_lock<std::mutex> lk(mu_);
       cv_job_.wait(lk, [&] { return stop_ || gen_ != seen; });
       if (stop_) return;
       seen = gen_;
+      n = n_;
     }
     size_t mine = 0;
-    for (size_t i; (i = next_.fetch_add(1)) < n_;) {
+    for (size_t i = 0; claim(seen, n, &i);) {
       read_one(i);
       ++mine;
     }
-    if (mine && done_.fetch_add(mine) + mine == n_.load()) {
+    if (mine && done_.fetch_add(mine) + mine == n) {
       std::lock_guard<std::mutex> g(mu_);
       cv_done_.notify_all();
     }
   }
 }
 
+bool RowReader::claim(uint64_t job, size_t n, size_t *row) {
+  const uint64_t tag = job << kJobShift;
+  uint64_t c = claim_.load();
+  while ((c & ~kRowMask) == tag && (c & kRowMask) < n)
+    if (claim_.compare_exchange_weak(c, c + 1)) {
+      *row = static_cast<size_t>(c & kRowMask);
+      return true;
+    }
+  return false;
+}
+
 void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
   if (n == 0) return;
+  if (n > kRowMask) throw std::runtime_error("row reader: " + std::to_string(n) + " rows in one gather (at most 2^32 - 1)");
+  uint64_t job = 0;
   {
     std::lock_guard<std::mutex> g(mu_);
     ids_ = ids;
     out_ = out;
     n_ = n;
-    next_ = 0;
     done_ = 0;
     failed_ = false;
-    ++gen_;
+    job = ++gen_;
+    claim_ = job << kJobShift;
   }
   cv_job_.notify_all();
   size_t mine = 0;
-  for (size_t i; (i = next_.fetch_add(1)) < n;) {
+  for (size_t i = 0; claim(job, n, &i);) {
     read_one(i);
     ++mine;
   }
@@ -114,7 +135,6 @@ void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
   {
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [&] { return done_.load() >= n; });
-    n_ = 0;  // late workers see no work for this generation
   }
   if (failed_) throw std::runtime_error(error_);
 }

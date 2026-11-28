@@ -34,6 +34,7 @@
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
+#include "xenithium/model/row_reader.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/model/kv_pages.hpp"
 
@@ -1457,6 +1458,47 @@ void seq_reader() {
 }
 
 
+// The row reader (the PLE table's reads): many small gathers back to back on a wide worker pool, each into a fresh
+// buffer poisoned first. Every row must be in place when gather returns, and no worker that lags behind a finished
+// gather may take a row of the next one (it would be counted twice and gather could return before the row is written).
+void row_reader() {
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-rows-" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  constexpr size_t kRowBytes = 160;  // one FP8 PLE row
+  constexpr int64_t kRows = 4096;
+  constexpr int kGathers = 20000, kMaxIds = 64, kThreads = 32;
+  auto byte_of = [](int64_t row, size_t b) { return static_cast<uint8_t>(row * 7 + static_cast<int64_t>(b)); };
+  const fs::path file = dir / "rows.bin";
+  {
+    std::vector<uint8_t> data(static_cast<size_t>(kRows) * kRowBytes);
+    for (int64_t r = 0; r < kRows; ++r)
+      for (size_t b = 0; b < kRowBytes; ++b) data[static_cast<size_t>(r) * kRowBytes + b] = byte_of(r, b);
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+  }
+  int bad = 0;
+  {
+    xenithium::model::RowReader reader({{file.string(), 0, kRows}}, kRowBytes, kThreads);
+    uint64_t state = 321;
+    auto next = [&state] {  // a 64-bit LCG: reproducible ids without <random>
+      state = state * 6364136223846793005ull + 1442695040888963407ull;
+      return static_cast<int64_t>(state >> 33);
+    };
+    for (int g = 0; g < kGathers && bad == 0; ++g) {
+      const size_t n = 1 + static_cast<size_t>(next() % kMaxIds);
+      std::vector<int64_t> ids(n);
+      for (auto &id : ids) id = next() % kRows;
+      std::vector<uint8_t> out(n * kRowBytes, 0xA5);
+      reader.gather(ids.data(), n, out.data());
+      for (size_t i = 0; i < n; ++i)
+        for (size_t b = 0; b < kRowBytes; ++b) bad += out[i * kRowBytes + b] != byte_of(ids[i], b);
+    }
+  }
+  fs::remove_all(dir);
+  expect(bad == 0, "row reader: 20,000 gathers of 1-64 rows on 32 threads, each into a fresh buffer: every row in place when gather returns (" +
+                       std::to_string(bad) + " bytes wrong)");
+}
+
 // The block drafters' config.json names: DFlash 2, and DSpine under both of its published names.
 void drafter_archs() {
   namespace a = xenithium::arch;
@@ -1498,6 +1540,7 @@ int main() {
     kv_lend();
     kv_lend_regions();
     seq_reader();
+    row_reader();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

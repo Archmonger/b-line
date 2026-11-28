@@ -40,6 +40,8 @@ class RowReader {
  private:
   void work();
   void read_one(size_t i);
+  // Claims the next row of job `job` (rows < n) into *row; false once that job has no row left or a later job began.
+  [[nodiscard]] bool claim(uint64_t job, size_t n, size_t *row);
 
   struct Seg {
     int fd = -1;
@@ -59,7 +61,11 @@ class RowReader {
   // current job
   const int64_t *ids_ = nullptr;
   uint8_t *out_ = nullptr;
-  std::atomic<size_t> n_{0}, next_{0};
+  size_t n_ = 0;  // the job's rows (written under mu_; a worker reads it when it takes the job)
+  // The next row to read, tagged with its job: (job number << 32) | row. A worker only claims rows of the job it woke
+  // for, so one that lags behind a finished gather can neither read a row of the next job nor count it as done there
+  // (a shared plain counter let it do both: gather then returned before every row was written, or never woke).
+  std::atomic<uint64_t> claim_{0};
   std::atomic<size_t> done_{0};
   std::atomic<bool> failed_{false};
   std::string error_;
