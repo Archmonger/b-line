@@ -93,7 +93,8 @@ extern bool g_gdn_scan;
 extern int g_pf_cold_stage;
 // --pf-fetch N: ModelOptions:prefill_fetch for every model command.
 extern int g_pf_fetch;
-// --pf-graphs 0|1: ModelOptions:prefill_graphs for every qwen38 model command. --pf-graph-gate N: probe model runs
+// --pf-graphs 0|1: ModelOptions:prefill_graphs for probe model and probe seqs (the other commands refuse it: they
+// launch every prompt call). --pf-graph-gate N: probe model runs
 // the prompt-call graph gate (pf_graphs.cpp: N calls per slot on two slots, then the timing of --pf-graph-sizes
 // N,N.. rows per call) and exits.
 extern bool g_pf_graphs;

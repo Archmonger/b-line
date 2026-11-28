@@ -1,5 +1,5 @@
 // xenithium-probe seqs: several sequences in one decode step, one load for every run.
-// [--hot-rank F] [--reserve G] [--graphs 0|1] [--kv-bytes 1|2] [--pf-chunk N]
+// [--hot-rank F] [--reserve G] [--graphs 0|1] [--kv-bytes 1|2] [--pf-chunk N] [--pf-graphs 0|1 (prompt-call graphs)]
 // Slot s gets its own prompt: P + 37 s tokens of the token file's text (all chunks joined, cycled)
 // from offset 1000 s, so the slots sit at different positions and hold different text. Every phase
 // starts each slot fresh and prefills its prompt (Model:prefill on that slot).
@@ -181,17 +181,25 @@ bool time_at_contexts(const ContextRun &x, const std::vector<int64_t> &contexts,
       ok = false;
       continue;
     }
+    const int64_t replayed_before = m.pf_graphs_replayed();
+    const int recorded_before = m.pf_graphs_recorded();
     const auto t0 = std::chrono::steady_clock::now();
     m.prefill(prompt.data(), static_cast<int>(C));
     (void)m.tokens(1);  // waits for the call's last chunk
     const double read_ms = ms_since(t0);
+    // with --pf-graphs a call under kPfGraphMaxRows rows records its shape's graph on its second sighting (and replays it
+    // in the same call) and replays it from then on; the model prints the totals when it closes
+    const char *graph_note = m.pf_graphs_recorded() > recorded_before   ? ", a prompt-call graph recorded and replayed"
+                             : m.pf_graphs_replayed() > replayed_before ? ", a prompt-call graph replayed"
+                                                                        : "";
     const int id = m.snap_save(0);
     if (id < 0) {
       std::printf("  context %lld: no snapshot store\n", static_cast<long long>(C));
       return false;
     }
     m.snap_sync();
-    std::printf("  context %lld: slot 0 read the prompt in %.0f ms (%.0f tok/s)\n", static_cast<long long>(C), read_ms, static_cast<double>(C) * 1e3 / read_ms);
+    std::printf("  context %lld: slot 0 read the prompt in %.2f ms (%.0f tok/s%s)\n", static_cast<long long>(C), read_ms, static_cast<double>(C) * 1e3 / read_ms,
+                graph_note);
     for (const auto &[n, r] : shapes) {
       if (n >= x.slots || r > kContextRows || n * r > m.step_rows_cap()) {
         std::printf("  %-9lld %d x %d: skipped (needs %d slots, at most %d rows per sequence and %d rows per step; --seqs, XEN_PROBE_STEP_ROWS_CAP)\n",
@@ -289,6 +297,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   mo.kv_pool_scramble = g_kv_scramble;
   mo.prefill_cold_stage = g_pf_cold_stage;
   mo.prefill_fetch = g_pf_fetch;
+  mo.prefill_graphs = g_pf_graphs;  // --pf-graphs 1: prompt calls under kPfGraphMaxRows rows replay recorded graphs
   mo.gdn_scan = g_gdn_scan;
   if (!g_dflash.empty()) {  // --dflash: the drafter loaded as served (a sequence's segment then up to 8 rows)
     mo.dflash_dir = g_dflash;
@@ -330,8 +339,8 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   const auto &ls = m.load_stats();
   std::string hot_cards;  // Every card
   for (size_t c = 0; c < fab.size(); ++c) hot_cards += (c ? ", " : "") + std::to_string(ls.hot[c]) + " (card " + std::to_string(c) + ")";
-  std::printf("seqs: loaded in %.1f s; %d slots x context %lld, KV %s; hot experts %s; graphs %s\n", ls.total_s, m.slots(),
-              static_cast<long long>(m.capacity()), probe_kv_name(mo.kv), hot_cards.c_str(), graphs ? "on" : "off");
+  std::printf("seqs: loaded in %.1f s; %d slots x context %lld, KV %s; hot experts %s; graphs %s; prompt-call graphs %s\n", ls.total_s, m.slots(),
+              static_cast<long long>(m.capacity()), probe_kv_name(mo.kv), hot_cards.c_str(), graphs ? "on" : "off", mo.prefill_graphs ? "on" : "off");
   std::printf("seqs: MoE CPU path %s\n", ls.moe_cpu.c_str());
   const int64_t V = m.config().vocab;
   int rc = 0;

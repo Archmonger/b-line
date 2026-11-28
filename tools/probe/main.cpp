@@ -1954,6 +1954,12 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
+  // --pf-graphs reaches ModelOptions::prefill_graphs only in the commands that read it; elsewhere a run with it would
+  // launch its prompt calls while its command line says graphs
+  if (g_pf_graphs && cmd != "model" && cmd != "seqs") {
+    std::fprintf(stderr, "--pf-graphs: read by probe model and probe seqs only; probe %s launches its prompt calls (drop the flag)\n", cmd.c_str());
+    return 2;
+  }
   try {
     if (cmd == "devices") return cmd_devices();
     if (cmd == "bw") return cmd_bw(o);
