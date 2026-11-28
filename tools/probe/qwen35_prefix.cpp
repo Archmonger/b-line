@@ -6,7 +6,9 @@
 // (no drafter), XEN_P35_SESSION_ONLY=1 (parts 0 and 2), XEN_P35_SCRAMBLE=0 (the pool hands out pages in order, as served).
 // --kv-v4 0|1, --head-w4 0|1 and --pf-a8 0|1 select the served numerics as for model35.
 // XEN_P35_REPEAT=1 runs only the repeatability check (the same cold prefill again on other slots: bit-identical or not,
-// timing; XEN_P35_REPEAT_TRACKED=0|1, XEN_P35_REF_OUT / XEN_P35_REF_IN), then exits.
+// timing; XEN_P35_REPEAT_TRACKED=0|1, XEN_P35_REF_OUT / XEN_P35_REF_IN), then exits. XEN_P35_LAYER_HASH=1|2 hashes every
+// prefill buffer of N cold prefills and reports the first one where two parted (XEN_P35_LAYER_HASH_RUNS / _SLOT / _TRACKED /
+// _AT / _MIB / _OUT / _IN), then exits.
 // 0 the call boundary: a 5,124-token prompt's last k rows in a call of their own vs not: which cuts keep the bits (the
 // engine cuts only at multiples of 64 with 64+ rows on both sides: BatchEngine:pc_cut).
 // 1 model level. A cold prefill of the prompt (slot 0) gives the reference last-row logits, the first drafts and G greedy
@@ -211,6 +213,265 @@ int cmd_prefix35(const std::string &model, const std::string &ppl, int64_t promp
     while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
     return n;
   };
+
+  // XEN_P35_LAYER_HASH=1|2: where two identical cold prefills part. The same cold prefill of the prompt on one slot
+  // (XEN_P35_LAYER_HASH_SLOT, default 0) XEN_P35_LAYER_HASH_RUNS times (default 5), tracked as served when the trained
+  // QSA bank is on (XEN_P35_LAYER_HASH_TRACKED=0: untracked, 2: both); Model::lhash_on hashes every chunk's buffers per
+  // card in order on the compute queues (1: every op, 2: the residual and the sums only). Each run against the first:
+  // the points that differ, the first one (and per card, per chunk), the blocks / rows / KV pages that differ. Once a
+  // run differs, the later runs copy that first point's bytes to the host (XEN_P35_LAYER_HASH_AT=N: point N from the
+  // first run) and two that differ there give its max |difference| and the elements / rows / columns that differ.
+  // Exit 0 = every run bit-identical at every point and in the logits.
+  if (const char *lhv = xenithium::util::env_value("XEN_P35_LAYER_HASH"); lhv && std::atoi(lhv) > 0) {
+    using Pt = q35::Model::LhPoint;
+    const int level = std::atoi(lhv);
+    auto env_int = [](const char *n, long long d) {
+      const char *v = xenithium::util::env_value(n);
+      return v && *v ? std::atoll(v) : d;
+    };
+    const int runs = static_cast<int>(std::max<long long>(2, env_int("XEN_P35_LAYER_HASH_RUNS", 5)));
+    const int64_t at_env = env_int("XEN_P35_LAYER_HASH_AT", -1);
+    const int slot = static_cast<int>(env_int("XEN_P35_LAYER_HASH_SLOT", 0));
+    std::vector<int> modes{0};
+    if (m.trained_qsa()) {
+      const long long t = env_int("XEN_P35_LAYER_HASH_TRACKED", 1);
+      modes = t == 2 ? std::vector<int>{0, 1} : std::vector<int>{t ? 1 : 0};
+    }
+    m.lhash_on(level, static_cast<size_t>(std::max<long long>(1, env_int("XEN_P35_LAYER_HASH_MIB", 32))));
+    auto name = [](const Pt &p) {
+      char b[160];
+      std::snprintf(b, sizeof b, "pos %lld layer %d %s card %d", static_cast<long long>(p.pos), p.layer, p.op, p.card);
+      return std::string(b);
+    };
+    auto same_key = [](const Pt &a, const Pt &b) {
+      return a.pos == b.pos && a.layer == b.layer && a.card == b.card && std::strcmp(a.op, b.op) == 0 && a.bytes == b.bytes && a.n == b.n;
+    };
+    auto span_of = [](const Pt &p, size_t b0, size_t b1) {  // blocks [b0, b1] as chunk rows, KV pages or bytes
+      char b[128];
+      if (p.row0 < 0)
+        std::snprintf(b, sizeof b, "KV pages %lld..%lld (positions %lld..%lld)", static_cast<long long>(p.page0 + b0), static_cast<long long>(p.page0 + b1),
+                      static_cast<long long>((p.page0 + b0) * 64), static_cast<long long>((p.page0 + b1) * 64 + 63));
+      else if (p.row_bytes)
+        std::snprintf(b, sizeof b, "chunk rows %zu..%zu", p.row0 + b0 * p.blk / p.row_bytes, p.row0 + (std::min(p.bytes, (b1 + 1) * p.blk) - 1) / p.row_bytes);
+      else
+        std::snprintf(b, sizeof b, "bytes %zu..%zu of %zu", b0 * p.blk, std::min(p.bytes, (b1 + 1) * p.blk) - 1, p.bytes);
+      return std::string(b);
+    };
+    auto blocks = [&](const Pt &a, const Pt &b) {  // the blocks that differ
+      size_t n = 0, lo = 0, hi = 0;
+      for (size_t i = 0; i < a.h.size() && i < b.h.size(); ++i)
+        if (a.h[i] != b.h[i]) {
+          if (!n) lo = i;
+          hi = i, ++n;
+        }
+      char s[64];
+      std::snprintf(s, sizeof s, "%zu of %zu blocks differ, ", n, a.h.size());
+      return std::string(s) + (n ? span_of(a, lo, hi) : std::string("-"));
+    };
+    // two host copies of one point: max |difference| (by its type) and where
+    auto diff = [](const Pt &p, const std::vector<uint8_t> &x, const std::vector<uint8_t> &y) {
+      const size_t es = p.dtype == 0 ? 2 : p.dtype == 1 ? 4 : 1, ne = std::min(x.size(), y.size()) / es;
+      auto val = [&](const std::vector<uint8_t> &v, size_t i) -> double {
+        if (p.dtype == 0) {
+          uint16_t u;
+          std::memcpy(&u, v.data() + i * 2, 2);
+          const uint32_t w = static_cast<uint32_t>(u) << 16;
+          float f;
+          std::memcpy(&f, &w, 4);
+          return f;
+        }
+        if (p.dtype == 1) {
+          float f;
+          std::memcpy(&f, v.data() + i * 4, 4);
+          return f;
+        }
+        return p.dtype == 2 ? static_cast<double>(static_cast<int8_t>(v[i])) : static_cast<double>(v[i]);
+      };
+      size_t n = 0, at = 0, r_lo = SIZE_MAX, r_hi = 0, c_lo = SIZE_MAX, c_hi = 0, nonfinite = 0;
+      double big = 0, ref_at = 0;
+      const size_t per_row = p.row_bytes ? p.row_bytes / es : 0;
+      for (size_t i = 0; i < ne; ++i) {
+        if (std::memcmp(x.data() + i * es, y.data() + i * es, es) == 0) continue;
+        ++n;
+        const double a = val(x, i), b = val(y, i), d = std::fabs(a - b);
+        if (!std::isfinite(d)) ++nonfinite;
+        else if (d > big) big = d, at = i, ref_at = a;
+        if (per_row) {
+          r_lo = std::min(r_lo, i / per_row), r_hi = std::max(r_hi, i / per_row);
+          c_lo = std::min(c_lo, i % per_row), c_hi = std::max(c_hi, i % per_row);
+        }
+      }
+      char b[320];
+      if (!n) return std::string("bytes identical");
+      if (per_row)
+        std::snprintf(b, sizeof b, "%zu of %zu elements differ (%zu non-finite); max |d| %.4g at element %zu (row %zu col %zu, value %.4g); chunk rows %zu..%zu, cols %zu..%zu",
+                      n, ne, nonfinite, big, at, p.row0 + at / per_row, at % per_row, ref_at, p.row0 + r_lo, p.row0 + r_hi, c_lo, c_hi);
+      else
+        std::snprintf(b, sizeof b, "%zu of %zu elements differ (%zu non-finite); max |d| %.4g at element %zu (value %.4g)", n, ne, nonfinite, big, at, ref_at);
+      return std::string(b);
+    };
+    int bad_runs = 0, total = 0;
+    std::map<std::string, int> first_ops;  // the op of each run's first differing point
+    for (const int tracked : modes) {
+      const char *tn = tracked ? "tracked" : "untracked";
+      std::vector<Pt> ref;
+      Out refo;
+      int64_t cap = at_env;
+      std::vector<int> cap_run;
+      std::vector<std::vector<uint8_t>> cap_bytes;
+      std::vector<std::vector<uint64_t>> cap_hash;
+      for (int r = 0; r < runs; ++r) {
+        const int64_t c_at = cap;
+        m.lhash_begin(c_at);
+        ad.begin(slot);
+        if (tracked) ad.note_prompt(slot, P, 0);
+        wait_all();
+        const auto t0 = clk::now();
+        calls(slot, prompt, 0, P);
+        wait_all();
+        const double ms = ms_since(t0);
+        const Out o = finish(slot);
+        std::vector<Pt> pts = m.lhash_take();
+        if (c_at >= 0 && c_at < static_cast<int64_t>(pts.size())) {
+          cap_run.push_back(r);
+          cap_bytes.push_back(m.lhash_captured());
+          cap_hash.push_back(pts[static_cast<size_t>(c_at)].h);
+        }
+        if (r == 0) {
+          size_t bytes = 0;
+          for (const auto &p : pts) bytes += p.bytes;
+          std::printf("lhash %s slot %d run 0 (the reference): level %d, %zu points per prefill (%.1f GiB hashed), prefill %.0f ms with the hashes\n", tn, slot,
+                      level, pts.size(), bytes / 1073741824.0, ms);
+          if (at_env >= 0 && at_env < static_cast<int64_t>(pts.size()))
+            std::printf("  XEN_P35_LAYER_HASH_AT %lld = %s\n", static_cast<long long>(at_env), name(pts[static_cast<size_t>(at_env)]).c_str());
+          // XEN_P35_LAYER_HASH_OUT=F: run 0's points, logits and greedy tokens to F; XEN_P35_LAYER_HASH_IN=F: run 0 against
+          // F's (another build's or configuration's: the same prompt and flags)
+          if (const char *f = xenithium::util::env_value("XEN_P35_LAYER_HASH_OUT"); f && *f && tracked == modes.front()) {
+            std::ofstream out(f, std::ios::binary);
+            auto w64 = [&](uint64_t v) { out.write(reinterpret_cast<const char *>(&v), 8); };
+            w64(pts.size());
+            for (const auto &p : pts) {
+              w64(static_cast<uint64_t>(p.pos)), w64(static_cast<uint64_t>(p.layer)), w64(static_cast<uint64_t>(p.card)), w64(p.bytes);
+              const std::string op(p.op);
+              w64(op.size());
+              out.write(op.data(), static_cast<std::streamsize>(op.size()));
+              w64(p.h.size());
+              out.write(reinterpret_cast<const char *>(p.h.data()), static_cast<std::streamsize>(p.h.size() * 8));
+            }
+            w64(o.logits.size());
+            out.write(reinterpret_cast<const char *>(o.logits.data()), static_cast<std::streamsize>(o.logits.size() * 4));
+            w64(o.toks.size());
+            out.write(reinterpret_cast<const char *>(o.toks.data()), static_cast<std::streamsize>(o.toks.size() * 4));
+          }
+          if (const char *f = xenithium::util::env_value("XEN_P35_LAYER_HASH_IN"); f && *f && tracked == modes.front()) {
+            std::ifstream in(f, std::ios::binary);
+            auto r64 = [&] {
+              uint64_t v = 0;
+              in.read(reinterpret_cast<char *>(&v), 8);
+              return v;
+            };
+            const uint64_t np = r64();
+            size_t nd = 0, nk = 0;
+            int64_t first = -1;
+            std::string fname;
+            for (uint64_t i = 0; i < np && in; ++i) {
+              const int64_t pos = static_cast<int64_t>(r64());
+              const int layer = static_cast<int>(r64()), card = static_cast<int>(r64());
+              const size_t bytes = r64();
+              std::string op(r64(), ' ');
+              in.read(op.data(), static_cast<std::streamsize>(op.size()));
+              std::vector<uint64_t> h(r64());
+              in.read(reinterpret_cast<char *>(h.data()), static_cast<std::streamsize>(h.size() * 8));
+              if (i >= pts.size() || pts[i].pos != pos || pts[i].layer != layer || pts[i].card != card || pts[i].bytes != bytes || op != pts[i].op) {
+                ++nk;
+                continue;
+              }
+              if (h != pts[i].h) {
+                if (first < 0) first = static_cast<int64_t>(i), fname = name(pts[i]);
+                ++nd;
+              }
+            }
+            std::vector<float> fl(r64());
+            in.read(reinterpret_cast<char *>(fl.data()), static_cast<std::streamsize>(fl.size() * 4));
+            std::vector<int32_t> ft(r64());
+            in.read(reinterpret_cast<char *>(ft.data()), static_cast<std::streamsize>(ft.size() * 4));
+            const bool ok = in.good() && np == pts.size() && nk == 0 && nd == 0 && fl == o.logits && ft == o.toks;
+            std::printf("lhash vs XEN_P35_LAYER_HASH_IN %s: %s (%zu of %llu points differ, %zu keys differ, %zu here; first %s; last-row logits %s; greedy tokens equal for %zu of %zu)\n",
+                        f, ok ? "SAME" : "DIFFERS", nd, static_cast<unsigned long long>(np), nk, pts.size(), first >= 0 ? fname.c_str() : "-",
+                        fl == o.logits ? "bit-identical" : "differ", agree(ft, o.toks), ft.size());
+          }
+          ref = std::move(pts);
+          refo = o;
+          continue;
+        }
+        ++total;
+        size_t nd = 0, shown = 0;
+        int64_t first = -1, first_c[2] = {-1, -1};
+        std::map<int64_t, int64_t> first_chunk;  // chunk position -> its first differing point
+        std::string list;
+        bool flow = pts.size() == ref.size();
+        for (size_t i = 0; i < pts.size() && i < ref.size(); ++i) {
+          if (!same_key(pts[i], ref[i])) {
+            std::printf("lhash %s run %d: point %zu is %s, the reference's %s: the control flow differs; compared up to there\n", tn, r, i, name(pts[i]).c_str(),
+                        name(ref[i]).c_str());
+            flow = false;
+            break;
+          }
+          if (pts[i].h == ref[i].h) continue;
+          ++nd;
+          if (first < 0) first = static_cast<int64_t>(i);
+          if (pts[i].card < 2 && first_c[pts[i].card] < 0) first_c[pts[i].card] = static_cast<int64_t>(i);
+          if (!first_chunk.count(pts[i].pos)) first_chunk[pts[i].pos] = static_cast<int64_t>(i);
+          if (shown < 12) {
+            list += "\n    #" + std::to_string(i) + " " + name(pts[i]) + ": " + blocks(ref[i], pts[i]);
+            ++shown;
+          }
+        }
+        const bool lsame = o.logits == refo.logits;
+        // (wire errors: a two-card wait that timed out and went on, sticky since the load)
+        std::printf("lhash %s run %d: last-row logits %s (KL %.3g, top-1 %s, greedy tokens equal for %zu of %d); %zu of %zu points differ%s; wire errors %u; prefill %.0f ms\n",
+                    tn, r, lsame ? "bit-identical" : "differ", kl(refo.logits, o.logits), argmax(refo.logits) == argmax(o.logits) ? "same" : "differs",
+                    agree(refo.toks, o.toks), G, nd, ref.size(), flow ? "" : " (control flow differs)", m.wire_errors(), ms);
+        if (!lsame && nd == 0 && flow)
+          std::printf("  every hashed point is identical but the last-row logits differ: the head (its pf_res -> head copy, final norm, lm_head) or a buffer not hashed\n");
+        if (first >= 0) {
+          std::printf("  FIRST divergence: #%lld %s: %s\n", static_cast<long long>(first), name(pts[static_cast<size_t>(first)]).c_str(),
+                      blocks(ref[static_cast<size_t>(first)], pts[static_cast<size_t>(first)]).c_str());
+          for (int c = 0; c < 2; ++c)
+            if (first_c[c] >= 0) std::printf("  first on card %d: #%lld %s\n", c, static_cast<long long>(first_c[c]), name(pts[static_cast<size_t>(first_c[c])]).c_str());
+          std::string pc;
+          for (const auto &[pos, i] : first_chunk) pc += " " + std::to_string(pos) + ": L" + std::to_string(pts[static_cast<size_t>(i)].layer) + " " + pts[static_cast<size_t>(i)].op + " c" + std::to_string(pts[static_cast<size_t>(i)].card) + ";";
+          std::printf("  first per chunk:%s\n  the first differing points:%s\n", pc.c_str(), list.c_str());
+          ++first_ops[pts[static_cast<size_t>(first)].op];
+        }
+        if (first >= 0 || !lsame || !flow) ++bad_runs;
+        if (cap < 0 && first >= 0) {
+          cap = first;
+          std::printf("  the later runs copy point #%lld's bytes to the host (XEN_P35_LAYER_HASH_AT=%lld in another run: from the first)\n", static_cast<long long>(cap),
+                      static_cast<long long>(cap));
+        }
+      }
+      if (cap >= 0 && cap < static_cast<int64_t>(ref.size())) {
+        const Pt &p = ref[static_cast<size_t>(cap)];
+        std::string cls;
+        for (size_t i = 0; i < cap_run.size(); ++i) cls += " run " + std::to_string(cap_run[i]) + (cap_hash[i] == p.h ? " = the reference;" : " differs from the reference;");
+        std::printf("lhash %s capture of #%lld %s:%s\n", tn, static_cast<long long>(cap), name(p).c_str(), cls.c_str());
+        bool shown = false;
+        for (size_t i = 0; i < cap_run.size() && !shown; ++i)
+          for (size_t j = i + 1; j < cap_run.size() && !shown; ++j)
+            if (cap_hash[i] != cap_hash[j]) {
+              std::printf("  run %d vs run %d there: %s\n", cap_run[i], cap_run[j], diff(p, cap_bytes[i], cap_bytes[j]).c_str());
+              shown = true;
+            }
+        if (!shown) std::printf("  no two captured runs differ there (more runs: XEN_P35_LAYER_HASH_RUNS)\n");
+      }
+    }
+    std::string ops;
+    for (const auto &[op, n] : first_ops) ops += " " + op + " x" + std::to_string(n) + ";";
+    std::printf("prefix35 layer-hash: %s (%d of %d runs differ from their reference; level %d, call_align %d, tail mode %d; first divergence by op:%s)\n",
+                bad_runs ? "DIFFERS" : "SAME", bad_runs, total, level, m.call_align(), xenithium::kernels::gqa_attn_fa_tail(), ops.empty() ? " none" : ops.c_str());
+    return bad_runs ? 1 : 0;
+  }
 
   // XEN_P35_REPEAT=1: only the repeatability floor. The same cold prefill of the prompt (P tokens, calls of chunk rows)
   // on slot 0, then again on slots 2, 1 and 0, untracked and (with the trained QSA bank) tracked; each repeat's
