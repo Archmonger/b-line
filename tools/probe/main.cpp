@@ -765,6 +765,94 @@ double check_expert(sycl::queue &q, xenithium::Fabric &fab, size_t card, const x
   return worst;
 }
 
+// A device allocation on one card of the fabric, released with it.
+struct CardAlloc {
+  xenithium::Fabric &fab;
+  void *ptr;
+  CardAlloc(xenithium::Fabric &f, size_t card, size_t bytes) : fab(f), ptr(f.alloc(card, bytes)) {}
+  ~CardAlloc() { fab.release(ptr); }
+  CardAlloc(const CardAlloc &) = delete;
+  CardAlloc &operator=(const CardAlloc &) = delete;
+};
+
+// One TP spot check: card `card`'s stored blob of expert (layer, e) against the packer's bytes for that card.
+struct TpBlobCheck {
+  size_t bytes = 0, differing = 0;  // the per-card blob's bytes (padding included) and how many differ
+  double rel = 0;                   // the packer's full blob: W4A16 vs the raw-tensor reference (check_expert)
+};
+
+// Under TP a card's blob holds its 1/cards of the expert in the per-card layout (kernels::moe_tp_layout: its gate|up
+// column tiles, the down codes in k pieces of the 128-k blocks), which the dense W4A16 GEMM cannot read as a whole
+// expert. So the stored bytes (VRAM or pinned host, read through the card's queue) are compared with the packer's:
+// pack_expert from the raw tensors, cut for this card by moe_split_tp (the cut the MoE kernel tests gate), the padding
+// zero as the store writes it. The packer's full blob then runs the W4A16 GEMM on this card against the raw-tensor
+// reference, so the chain raw tensors -> full blob -> this card's bytes is checked end to end.
+TpBlobCheck check_tp_blob(xenithium::Fabric &fab, size_t card, const xenithium::model::Checkpoint &ck, const xenithium::arch::qwen38::Config &cfg,
+                          const xenithium::arch::qwen38::ExpertStore &store, int layer, int e, const uint8_t *blob) {
+  namespace k = xenithium::kernels;
+  namespace q38 = xenithium::arch::qwen38;
+  const auto &lay = store.layout();
+  const auto buf = xenithium::model::bulk_read(ck, q38::expert_tensors(ck, layer, e));
+  std::vector<uint8_t> full(lay.stride, 0);
+  q38::pack_expert(lay, ck, buf, layer, e, full.data());
+  size_t tp_stride = 0;
+  const k::MoeBlobLayout tp_lay = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, store.cards(), &tp_stride);
+  if (tp_stride != store.stride())
+    throw std::runtime_error("store: the per-card blob stride is " + std::to_string(store.stride()) + " bytes, moe_tp_layout gives " + std::to_string(tp_stride));
+  std::vector<uint8_t> want(tp_stride, 0), got(tp_stride);
+  k::moe_split_tp(q38::moe_blob_layout(lay), cfg.hidden, cfg.moe_inter, store.cards(), static_cast<int>(card), full.data(), tp_lay, want.data());
+  fab.compute(card).memcpy(got.data(), blob, got.size()).wait();
+  TpBlobCheck r;
+  r.bytes = got.size();
+  for (size_t i = 0; i < got.size(); ++i) r.differing += got[i] != want[i];
+  const CardAlloc d_full(fab, card, full.size());
+  fab.compute(card).memcpy(d_full.ptr, full.data(), full.size()).wait();
+  r.rel = check_expert(fab.compute(card), fab, card, ck, cfg, lay, layer, e, static_cast<const uint8_t *>(d_full.ptr));
+  return r;
+}
+
+// The store's spot checks, on every card at the first and the last layer: the card's first hot and first cold expert
+// (of the experts it owns under EP; of all under TP, where every card holds a blob of every expert). EP: the owner
+// card runs the W4A16 GEMM on the stored blob itself (VRAM, or pinned host over PCIe) against the raw-tensor
+// reference. TP: check_tp_blob. Returns nonzero when a check fails.
+int spot_check_experts(xenithium::Fabric &fab, const xenithium::model::Checkpoint &ck, const xenithium::arch::qwen38::Config &cfg,
+                       const xenithium::arch::qwen38::ExpertStore &store) {
+  constexpr double kRelBound = 1e-5;  // fp32 group sums against the double reference
+  int rc = 0;
+  for (int c = 0; c < store.cards(); ++c)
+    for (const int layer : {0, cfg.layers - 1}) {
+      const int first = store.tp() ? 0 : c * store.per_card();
+      std::optional<int> hot_e, cold_e;
+      for (int e = first; e < first + store.per_card() && !(hot_e && cold_e); ++e) {
+        bool is_hot = false;
+        (void)store.blob(layer, e, &is_hot, c);
+        auto &pick = is_hot ? hot_e : cold_e;
+        if (!pick) pick = e;
+      }
+      for (const auto &pick : {hot_e, cold_e}) {
+        if (!pick) continue;
+        bool is_hot = false;
+        const uint8_t *blob = store.blob(layer, *pick, &is_hot, c);
+        const char *where = is_hot ? "hot, VRAM" : "cold, pinned host";
+        if (!store.tp()) {
+          const double rel = check_expert(fab.compute(c), fab, c, ck, cfg, store.layout(), layer, *pick, blob);
+          const bool ok = rel <= kRelBound;
+          rc |= !ok;
+          std::printf("[%s] card %d layer %2d expert %3d (%s): W4A16 on the stored blob vs raw-tensor reference, rel err %.2e\n", ok ? "PASS" : "FAIL", c,
+                      layer, *pick, where, rel);
+          continue;
+        }
+        const TpBlobCheck r = check_tp_blob(fab, c, ck, cfg, store, layer, *pick, blob);
+        const bool ok = r.differing == 0 && r.rel <= kRelBound;
+        rc |= !ok;
+        std::printf("[%s] card %d layer %2d expert %3d (%s): stored TP blob == the packer's cut, %zu of %zu bytes differ; full blob W4A16 vs "
+                    "raw-tensor reference, rel err %.2e\n",
+                    ok ? "PASS" : "FAIL", c, layer, *pick, where, r.differing, r.bytes, r.rel);
+      }
+    }
+  return rc;
+}
+
 // Device dense GEMM on card `card`'s slice of `name` vs the double reference on the same slice
 // built here from the raw tensor (rows: explicit per-section ranges; cols: column range).
 // Returns {rel err vs the quantised reference, rel err vs bf16 (the quantisation)}.
@@ -1634,21 +1722,7 @@ int cmd_store(const Options &o) {
                 static_cast<long long>(bad), static_cast<long long>(int64_t(cfg.layers) * cfg.experts), since_ms(t0) / 1e3);
     rc |= bad != 0;
   }
-  // Spot checks: a hot and a cold expert on each card, at the first and last layer.
-  for (int c = 0; c < 2; ++c)
-    for (const int layer : {0, cfg.layers - 1}) {
-      const int first = c * store.per_card(), h = store.hot_count(c, layer);
-      for (const int e : {first, first + store.per_card() - 1}) {
-        bool is_hot = false;
-        const uint8_t *blob = store.blob(layer, e, &is_hot);
-        if (!is_hot && e == first && h > 0) continue;
-        const double rel = check_expert(fab.compute(c), fab, c, ck, cfg, store.layout(), layer, e, blob);
-        const bool ok = rel <= 1e-5;
-        rc |= !ok;
-        std::printf("[%s] card %d layer %2d expert %3d (%s): W4A16 vs raw-tensor reference, rel err %.2e\n", ok ? "PASS" : "FAIL", c, layer,
-                    e, is_hot ? "hot, VRAM" : "cold, pinned host over PCIe", rel);
-      }
-    }
+  rc |= spot_check_experts(fab, ck, cfg, store);
   if (dense) {
     // Every split kind on both cards: rows (+sections, padded rows), cols, replicate, bf16, k tail.
     const std::vector<std::string> names = {"lm_head.weight",
