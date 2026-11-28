@@ -251,6 +251,7 @@ class Backend final : public serve::Backend {
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
+    if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
@@ -302,9 +303,28 @@ class Backend final : public serve::Backend {
                  m.graphs_recorded() - g1, m.mtp_graphs_recorded() - d1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(),
                  static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at the VRAM floor)" : "", v0,
                  serve::vram_free_gib(*loader_, *fab_));
+    if (o_.conf_rows != 0) record_conf_layouts();
   }
 
  private:
+  // --conf-rows: the step graphs of the layouts the steps may take (StepModelAdapter::conf_layouts) at the first bound
+  // bucket, recorded now so that no step records one while serving (a layout without its graph is not taken). They
+  // stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use recordings keep
+  // (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
+  void record_conf_layouts() {
+    constexpr double kLayoutGraphFloorMiB = kGraphRoomMiB + 32;
+    Model &m = *model_;
+    const auto layouts = adapter_->conf_graph_layouts();
+    if (layouts.empty()) {
+      std::fprintf(stderr, "server: rows by the drafts' confidence: off (it needs the DFlash drafter alone and steps of 4-row blocks)\n");
+      return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const double v0 = serve::vram_free_gib(*loader_, *fab_);
+    const int n = m.record_layout_graphs(layouts, kLayoutGraphFloorMiB);
+    std::fprintf(stderr, "server: rows by the drafts' confidence: %zu layouts, %d step graphs recorded in %.0f ms; VRAM free %.3f -> %.3f GiB\n", layouts.size(), n,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0, serve::vram_free_gib(*loader_, *fab_));
+  }
   serve::Options o_;
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;

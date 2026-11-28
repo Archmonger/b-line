@@ -1045,6 +1045,30 @@ class FakeModel final : public core::StepModel {
   bool classes = false;
   int deep = 0, het2_verifies = 0;
   bool unequal_classes() const override { return classes; }
+  // rows by the drafts' confidence (BatchConfig::conf_rows): where every request drafts conf_d, the layouts n x
+  // (conf_d + 1) and k x (conf_d + 1) + rest x 2 for every k; only an even k has a "recorded graph" (conf_replays),
+  // so a verify of an odd k counts an error (a recording while serving); draft_probs per slot (drafts_of)
+  int conf_d = 0, conf_verifies = 0;
+  std::vector<std::vector<float>> probs_;
+  std::vector<RowClasses> conf_layouts(int n) const override {
+    if (conf_d <= 0 || n < 3 || draft_depth(n) != conf_d) return {};
+    std::vector<RowClasses> set{{.b = conf_d + 1, .k = n, .b2 = conf_d + 1}};
+    for (int k = 1; k < n; ++k) set.push_back({.b = conf_d + 1, .k = k, .b2 = 2});
+    return set;
+  }
+  static int wide_count(std::span<const int> rows) {
+    int k = 0;
+    while (k < static_cast<int>(rows.size()) && rows[static_cast<size_t>(k)] == rows[0]) ++k;
+    return k;
+  }
+  bool conf_replays(std::span<const int> slots, std::span<const int> rows) const override {
+    const int k = wide_count(rows);
+    return k == static_cast<int>(slots.size()) || k % 2 == 0;
+  }
+  double conf_update_ms(int n, int rows) const override { return conf_d > 0 ? 1.0 + 0.1 * rows + 0 * n : 0; }
+  std::vector<float> draft_probs(int s) const override {
+    return conf_d > 0 && static_cast<size_t>(s) < probs_.size() ? probs_[static_cast<size_t>(s)] : std::vector<float>{};
+  }
   int deep_depth(int n) const override { return deep > 0 && draft_depth(n) > 0 ? draft_depth(n) + deep : 0; }
   double draft_pass_ms(int n, int d) const override { return deep > 0 && d > 0 ? 0.02 + 0.01 * d + 0 * n : 0; }
   double spec_cost_rows(int n, int rows, bool drafting) const override {
@@ -1066,7 +1090,7 @@ class FakeModel final : public core::StepModel {
     int b2 = 0;  // the rows of the segments after the sr-row ones (0: none yet)
     bool any_tree = false;
     for (const auto &g : segs) {
-      if (uneq && g.rows < sr && (g.rows == 1 || classes) && (b2 == 0 || g.rows == b2)) b2 = g.rows;
+      if (uneq && g.rows < sr && (g.rows == 1 || classes || conf_d > 0) && (b2 == 0 || g.rows == b2)) b2 = g.rows;
       else if (g.rows != sr || b2 > 0) ++errors;
       if (g.parent) {  // row r's pick follows its ancestors' tokens only (any segment of a step)
         any_tree = true;
@@ -1100,6 +1124,12 @@ class FakeModel final : public core::StepModel {
       pending_par_.push_back({});
     }
     het2_verifies += b2 > 1;
+    if (conf_d > 0 && b2 > 1) {  // a two-class verify of the confidence mode: only a "recorded" layout (conf_replays)
+      std::vector<int> rr;
+      for (const auto &g : segs) rr.push_back(g.rows);
+      ++conf_verifies;
+      if (wide_count(rr) % 2 != 0) ++errors;
+    }
     refused_ = false;
     if (any_tree) ++tree_verifies, multi_tree_verifies += segs.size() > 1;
     max_batch = std::max(max_batch, static_cast<int>(segs.size()));
@@ -1202,6 +1232,14 @@ class FakeModel final : public core::StepModel {
   std::vector<std::vector<int>> pending_par_;  // their tree parents (empty: a chain)
   std::vector<int32_t> drafts_of(int s, const std::vector<int32_t> &h, int32_t next, int n) {
     auto d = drafts_for(h, next, n);
+    if (conf_d > 0) {  // the drafter's probabilities (draft_probs): high for a right draft, low for a wrong one
+      if (probs_.size() <= static_cast<size_t>(s)) probs_.resize(static_cast<size_t>(s) + 1);
+      auto &pr = probs_[static_cast<size_t>(s)];
+      pr.clear();
+      auto hh = h;
+      hh.push_back(next);
+      for (const int32_t x : d) pr.push_back(x == pick_of(hh) ? 0.9f : 0.15f), hh.push_back(x);
+    }
     if (tree_par_.size() <= static_cast<size_t>(s)) tree_par_.resize(static_cast<size_t>(s) + 1);
     auto &par = tree_par_[static_cast<size_t>(s)];
     par.clear();
@@ -2211,6 +2249,63 @@ void test_batch_engine() {
                " (" + std::to_string(fm.het_verifies) + " / " + std::to_string(fm.verifies) + " verifies unequal, " + std::to_string(fm.het2_verifies) +
                " of two classes, at most " + std::to_string(fm.max_spec_rows) + " rows, unequal B <= " + std::to_string(fm.max_het_b) +
                ") == each alone, token for token; sampled on one seed alike");
+  }
+  // Rows by the drafts' confidence (BatchConfig::conf_rows): 8 slots x 32 rows, every request drafts 3 (4-row
+  // blocks), the drafter's probabilities high where a draft is right: on, steps take two-class layouts k x 4 + rest x 2,
+  // only ones whose graph is "recorded" (an even k: an odd k counts an error), every request == alone token for
+  // token, sampled on one seed alike; off, no two-class verify.
+  for (const bool conf : {false, true}) {
+    FakeModel fm(8, 4096, 16, V);
+    fm.depth = 3;
+    fm.rows_max = 32;
+    fm.uneq = true;
+    fm.conf_d = 3;
+    fm.verify_us = 1500;
+    fm.verify_us_row = 120;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.conf_rows = conf;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < N; ++i) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 60 + 7 * i;
+      e.submit(static_cast<uint64_t>(100 + i), prompt_of(i, lens[i]), p);
+    }
+    core::SamplingParams q;
+    q.temperature = 1.0f;
+    q.has_seed = true;
+    q.seed = 5;
+    q.max_tokens = 50;
+    q.ignore_eos = true;
+    e.submit(1, prompt_of(3, 9), q);
+    e.submit(2, prompt_of(3, 9), q);
+    const bool all = c.wait(N + 2);
+    e.stop();
+    bool eq = all;
+    for (int i = 0; i < N; ++i) {  // each alone: the plain engine, one slot
+      FakeModel f1(1, 4096, 16, V);
+      core::BatchConfig b1;
+      b1.eos_ids = {0};
+      b1.log_interval_s = 0;
+      core::BatchEngine e1(f1, b1);
+      Collect c1;
+      e1.start(&c1);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 60 + 7 * i;
+      e1.submit(1, prompt_of(i, lens[i]), p);
+      c1.wait(1);
+      e1.stop();
+      eq &= c.toks[static_cast<uint64_t>(100 + i)] == c1.toks[1];
+    }
+    const bool shape_ok = conf ? fm.conf_verifies > 0 : fm.conf_verifies == 0;
+    expect(eq && fm.errors == 0 && shape_ok && c.toks[1] == c.toks[2] && c.toks[1].size() == 50,
+           "batch engine: rows by the drafts' confidence " + std::string(conf ? "on" : "off") + " over 8 slots (" + std::to_string(fm.conf_verifies) + " / " +
+               std::to_string(fm.verifies) + " verifies of two classes, recorded layouts only) == each alone, token for token; sampled on one seed alike");
   }
   // StepModel:step_rows_at: 8 slots, 16-row steps from 5 sequences and 8-row steps below, depth 7,
   // one depth for all and unequal segments: no verify over its sequence count's budget, the 16 rows used from 5

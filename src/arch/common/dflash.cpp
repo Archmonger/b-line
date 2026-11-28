@@ -927,8 +927,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   }
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
+  if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
     for (int s = 0; s < ns; ++s) {
+      if (keep_probs_) probs_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)].clear();
       const int32_t *w = host_ + kDraftOff + s * k::kDfTreeInts;
       const int n = std::clamp(w[0], 0, k::kTreeRows - 1);
       int jpar[k::kTreeRows] = {-1}, node[k::kTreeRows] = {}, par[k::kTreeRows] = {};
@@ -941,6 +943,11 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     for (int i = 0; i < ns; ++i) {
       auto &o = out[static_cast<size_t>(i)];
       o.assign(host_ + kDraftOff + i * (block_rows - 1), host_ + kDraftOff + (i + 1) * (block_rows - 1));
+      if (keep_probs_) {  // the drafts' probabilities (draft_probs), before a cut below shortens the drafts
+        std::vector<double> p;
+        probs_of(o, i * block_rows, p);
+        probs_[static_cast<size_t>(segs[static_cast<size_t>(i)].slot)].assign(p.begin(), p.end());
+      }
       // one sequence only: a step of several shares its rows (the shortest segment sets them for all)
       if (opt_.conf_cut > 0 && ns == 1) o.resize(static_cast<size_t>(confident(o, i * block_rows)));
     }
@@ -1000,8 +1007,19 @@ void DFlash::set_noise(int slot, uint64_t key, uint64_t pos, float inv_t) {
 // How many of a segment's drafts to keep: the chain of their confidences (each draft's softmax probability among its
 // block row's top-16 logits; draft j comes from block row j + 1) stays >= conf_cut.
 int DFlash::confident(const std::vector<int32_t> &drafts, int row0) const {
+  std::vector<double> p;
+  probs_of(drafts, row0, p);
+  double run = 1;
+  for (size_t j = 0; j < p.size(); ++j) {
+    run *= p[j];
+    if (run < opt_.conf_cut) return static_cast<int>(j);
+  }
+  return static_cast<int>(drafts.size());
+}
+
+void DFlash::probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<double> &out) const {
   const auto *keys = reinterpret_cast<const uint64_t *>(host_ + kKeysOff);
-  double p = 1;
+  out.resize(drafts.size());
   for (size_t j = 0; j < drafts.size(); ++j) {
     const uint64_t *kr = keys + (static_cast<size_t>(row0) + j + 1) * k::kDfTopK;
     double mx = -1e30, se = 0, sel = -1e30;
@@ -1013,10 +1031,8 @@ int DFlash::confident(const std::vector<int32_t> &drafts, int row0) const {
       if (sub_k_ > 0 && t >= sub_k_) t = t - sub_k_ + sub_s0_;
       if (t == drafts[j]) sel = v;
     }
-    p *= sel > -1e29 ? std::exp(sel - mx) / se : 0.0;
-    if (p < opt_.conf_cut) return static_cast<int>(j);
+    out[j] = sel > -1e29 ? std::exp(sel - mx) / se : 0.0;
   }
-  return static_cast<int>(drafts.size());
 }
 
 // ---- the deferred context ----

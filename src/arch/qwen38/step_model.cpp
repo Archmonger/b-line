@@ -12,6 +12,31 @@
 
 namespace xenithium::arch::qwen38 {
 
+std::vector<core::StepModel::RowClasses> StepModelAdapter::conf_layouts(int n) const {
+  if (!m_.has_dflash() || n < 2 || m_.mtp_drafts(n) || draft_depth(n) != kConfDepth || n * kConfWide > step_rows_at(n) || conf_update_ms(n, n) <= 0) return {};
+  std::vector<RowClasses> set{{.b = kConfWide, .k = n, .b2 = kConfWide}};  // today's: every request its 4-row block
+  for (int k = n / 2 - 1; k <= n / 2 + 2; ++k)
+    if (k >= 1 && k < n) set.push_back({.b = kConfWide, .k = k, .b2 = kConfNarrow});
+  return set;
+}
+
+double StepModelAdapter::conf_update_ms(int n, int rows) const {
+  // ms = a + b x rows per step budget (probe seqs, the drafter loaded, two-class layouts with 4-row blocks)
+  constexpr double kAt64Ms = 18.33, kRowAt64Ms = 0.2487;  // 64-row budget: 16 streams, 36-64 rows
+  constexpr double kAt32Ms = 11.43, kRowAt32Ms = 0.3283;  // 32-row budget: 8 streams, 16-32 rows
+  const int budget = step_rows_at(n);
+  if (budget == kernels::kMaxShape) return kAt64Ms + kRowAt64Ms * rows;
+  if (budget == kernels::kStepRows32) return kAt32Ms + kRowAt32Ms * rows;
+  return 0;
+}
+
+std::vector<std::pair<int, int>> StepModelAdapter::conf_graph_layouts() const {
+  std::vector<std::pair<int, int>> out;
+  for (int n = m_.slots(); n >= 2; --n)  // the most streams first: what a full server runs
+    for (const RowClasses &L : conf_layouts(n)) out.emplace_back(L.rows(n), L.k == n ? L.b : kernels::seg_het2(L.b, L.k, n, L.b2));
+  return out;
+}
+
 void StepModelAdapter::begin(int slot) {
   m_.use_slot(slot);
   m_.begin_sequence();

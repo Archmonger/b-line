@@ -176,6 +176,14 @@ class DFlash {
     static const std::vector<int> none;
     return seg >= 0 && static_cast<size_t>(seg) < tree_par_.size() ? tree_par_[static_cast<size_t>(seg)] : none;
   }
+  // After a chain pass, each of the slot's drafts' probability among its block row's top-16 (the factors confident()
+  // multiplies; the full-vocabulary probability is at most it): what the engine ranks a step's rows by. Kept only
+  // after keep_draft_probs(true); empty after a tree pass or before the slot's first pass.
+  const std::vector<float> &draft_probs(int slot) const {
+    static const std::vector<float> none;
+    return slot >= 0 && static_cast<size_t>(slot) < probs_.size() ? probs_[static_cast<size_t>(slot)] : none;
+  }
+  void keep_draft_probs(bool on) { keep_probs_ = on; }
   void set_tree(int budget, double cut, int seqs = 1) {
     opt_.tree = budget;
     opt_.tree_cut = cut;
@@ -288,6 +296,9 @@ class DFlash {
   void defer(const std::vector<Seg> &segs, int ctx_rows, int ctx_row0);
   void flush(int slot, int m);
   int confident(const std::vector<int32_t> &drafts, int row0) const;
+  void probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<double> &out) const;  // (draft_probs)
+  std::vector<std::vector<float>> probs_;  // per slot (draft_probs)
+  bool keep_probs_ = false;                // (keep_draft_probs)
   Fabric &fab_;
   std::string dir_;
   DFlashConfig cfg_;

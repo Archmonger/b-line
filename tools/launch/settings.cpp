@@ -417,6 +417,16 @@ const char *brief_of(std::string_view key) {
        "Gives: + decode speed when the reply copies from the prompt (rewriting a file, quoting).\n"
        "Takes: - nothing on other text.\n"
        "Output: the same."},
+      {"XEN_CONF_ROWS",
+       "Several streams that each guess 3 tokens per step (13-16 of 16 slots, 7-8): each step checks all guesses only for the streams whose guesses the drafter is surest of; the rest check their first guess only.\n"
+       "\n"
+       "`on`  about half the streams 4 rows, the rest 2, the default\n"
+       "`off`  every stream checks all its guesses\n"
+       "\n"
+       "Gives: + 2 % total tokens per second at 16 streams, + 3 % at 8 (four cards, sampled traffic).\n"
+       "Takes: - ~0.1 GiB of graph memory per card and ~2 s of warm-up (the layouts' step graphs).\n"
+       "Applies: qwen38 with the DFlash drafter alone.\n"
+       "Output: the same."},
       {"XEN_MTP_DEPTH",
        "How many tokens the MTP drafter guesses per step for a single stream (1-3; Qwen3.8-27B: 1-6).\n"
        "\n"
@@ -1543,6 +1553,10 @@ std::vector<Spec> schema() {
     s.names = {{"0", "off"}, {"4", "4-token match (default)"}, {"3", "3-token match"}, {"6", "6-token match"}};
   }
   {
+    auto &s = add("XEN_CONF_ROWS", "Rows by draft confidence", spec, Kind::Bool);  // Qwen38 + DFlash alone
+    s.scope = Scope::Qwen38;
+  }
+  {
     auto &s = add("XEN_MTP_DEPTH", "MTP depth", spec, Kind::Choice);  // one decoding sequence; qwen38 1-3, the dense 27B 1-6
     s.choices = {"3", "2", "1", "4", "5", "6"};
     s.names = {{"3", "MTP-3 (default)"}, {"2", "MTP-2"}, {"1", "MTP-1"}, {"4", "MTP-4 (Qwen3.8-27B)"}, {"5", "MTP-5 (Qwen3.8-27B)"}, {"6", "MTP-6 (Qwen3.8-27B)"}};
@@ -2587,6 +2601,8 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
     if ((s.key == "XEN_DRAFTER_DEFER" || s.key == "XEN_DRAFTER_CUT") && !df) return "needs the DFlash drafter";
     if (s.key == "XEN_UNEQUAL_SEGMENTS" && !df && v("XEN_MTP").empty()) return "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)";  // MTP too
     if (s.key == "XEN_UNEQUAL_SEGMENTS" && v("XEN_ADAPTIVE_DEPTH") == "0") return "needs XEN_ADAPTIVE_DEPTH on";
+    if (s.key == "XEN_CONF_ROWS" && !df) return "needs the DFlash drafter";
+    if (s.key == "XEN_CONF_ROWS" && v("XEN_UNEQUAL_SEGMENTS") == "0") return "needs XEN_UNEQUAL_SEGMENTS on";
     if (s.key == "XEN_DRAFTER_MODEL" || s.key == "XEN_DRAFTER_DEFER" || s.key == "XEN_DRAFTER_CUT") return "";
   }
   if (arch == "flint") {  // Its only drafter is the DFlash checkpoint (no MTP layer)

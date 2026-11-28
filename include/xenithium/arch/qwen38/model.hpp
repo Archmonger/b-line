@@ -532,6 +532,12 @@ class Model {
     return slot >= 0 && static_cast<size_t>(slot) < draft_par_.size() ? draft_par_[static_cast<size_t>(slot)] : std::vector<int>{};
   }
   bool drafts_trees() const { return dflash_ != nullptr && opt_.dflash_tree > 0; }
+  // Each of the slot's last DFlash chain drafts' probability under the drafter (arch::DFlash::draft_probs; empty after
+  // a tree or without the drafter).
+  std::vector<float> draft_probs(int slot) const;
+  // Whether verify_batch of these slots with these rows each (in step order) would replay a recorded step graph now:
+  // the key it would take (rows, segment word, parities, bound bucket) is in the graph cache. No graph is recorded.
+  [[nodiscard]] bool verify_replays(std::span<const int> seg_slots, std::span<const int> rows) const;
   void step_batch(const std::vector<SeqRows> &segs);
   // Prefill: n tokens (any count) at the current slot's position, committed. Runs in chunks of
   // ModelOptions::prefill_chunk rows, each LAYER-MAJOR: layer l runs on every row of the chunk before layer l + 1.
@@ -645,6 +651,12 @@ class Model {
   // the capacity) for every key recorded so far (call after a warm-up has recorded the first bucket's). Host state
   // unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
   int record_bucket_graphs(int64_t max_bound = -1);
+  // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
+  // verify_batch makes it) at the first QSA bound bucket, from every step start state a recorded graph holds (its
+  // parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For layouts the
+  // engine may take only when their graph is there (StepModel::conf_replays). Host state unchanged; returns the graphs
+  // recorded.
+  int record_layout_graphs(std::span<const std::pair<int, int>> layouts, double min_free_mib);
   std::vector<int64_t> bound_buckets() const;  // every bucket a need up to the capacity maps to, ascending
   // Card 0's GPU span of the last step: embed start -> pick end (ms).
   double gpu_span_ms() const;
@@ -1168,6 +1180,12 @@ class Model {
   bool profiling_ = false;
   struct Graphs;
   std::unique_ptr<Graphs> graphs_;
+  // The host state a step graph starts from (its key's parities and, per card, the head's HC state indices) - what
+  // recording a graph without running it (record_bucket_graphs, record_layout_graphs) sets first.
+  struct GraphHc {
+    int cur = 0, lcur = 0, lora_ld = 0;
+  };
+  void set_step_start(int step_parity, int pair_parity, int moe_parity, const std::vector<GraphHc> &hc);
   // the recorded ranking: card 0's per-(layer, expert) decode reads (the route launch adds them; fixed address, so
   // recorded graphs keep counting), the last values taken, and the record they go to
   std::unique_ptr<model::RouteRecord> rec_;

@@ -173,6 +173,23 @@ class StepModel {
   virtual bool unequal_classes() const { return false; }
   virtual int deep_depth(int sequences) const { (void)sequences; return 0; }
   virtual double draft_pass_ms(int sequences, int depth) const { (void)sequences, (void)depth; return 0; }
+  // Rows by the drafts' confidence (BatchConfig::conf_rows). A step of `sequences` decoding requests takes one of a
+  // fixed set of layouts (k requests b rows, the rest b2; k == sequences: every one b rows) whose verify replays a
+  // step graph recorded ahead, and gives the b rows to the requests whose drafts the drafter is surest of.
+  //   conf_layouts: the set at that count, today's layout included (empty: the mode does not apply there);
+  //   conf_replays: whether a verify of these slots with these rows each (widest first) replays a recorded graph now
+  //     (a layout that would record one while serving is not taken);
+  //   conf_update_ms: the update's ms (verify + the drafter's pass) of `rows` rows at that count, for the pick's
+  //     tokens per ms (0 = unknown: the mode stays off);
+  //   draft_probs: each of the slot's last drafts' probability under the drafter (empty: unknown).
+  struct RowClasses {
+    int b = 1, k = 0, b2 = 1;
+    int rows(int sequences) const { return k * b + (sequences - k) * b2; }
+  };
+  virtual std::vector<RowClasses> conf_layouts(int sequences) const { (void)sequences; return {}; }
+  virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
+  virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
+  virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }
@@ -366,6 +383,12 @@ struct BatchConfig {
   // model's drafter pass of that step is skipped (its context deferred). Lossless: drafts only decide how many tokens a
   // verify keeps. 0 = off; else the match length (2..8).
   int lookup = 0;
+  // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
+  // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
+  // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
+  // chance is learned per (draft position, the drafter's probability of it). Lossless: the rows only decide how many
+  // drafts a verify can keep. false = off.
+  bool conf_rows = false;
 };
 
 // A scratch request of the warm-up: its output is dropped.
@@ -463,6 +486,7 @@ class BatchEngine final : public Engine {
     bool lk_used = false;
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
+    std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
   };
   // A row to sample on the host: in (logits row), out (token, its logprob).
   struct Pick {
@@ -539,6 +563,16 @@ class BatchEngine final : public Engine {
   uint64_t deep_since_[kSeqMax + 1] = {};
   bool explore_now_ = false;  // this step's layout is pick_layout's drafting explore (its accept not timed)
   bool lay_steady_ = true;    // this step's drafting requests drafted after the last step too (its pass timed)
+  // Rows by the drafts' confidence (BatchConfig::conf_rows). conf_p_[j][b]: draft position j's acceptance given j
+  // accepted before it, for drafts whose probability under the drafter falls in bin b of kConfBins over [0, 1] (-1:
+  // unseen; the position's engine-wide mean glob_p_ then stands in); conf_tokens: a request's expected tokens at d
+  // drafts by them; conf_observe: a verify's outcome; conf_layout: the step's rows per request (dec's order) from the
+  // model's layout set, false = the mode does not apply to this step (rr stays).
+  static constexpr int kConfBins = 10;
+  float conf_p_[kDepthMax][kConfBins];
+  double conf_tokens(const Req &r, int d) const;
+  void conf_observe(const Req &r, int drafted, int accepted);
+  bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;
   // lookup drafting: index r.lk_hist's new windows, score the pending proposals, and propose up to k tokens after it
   void lk_index(Req &r);
   void lk_score(Req &r);

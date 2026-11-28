@@ -124,6 +124,7 @@ struct Options {
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
+  int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
   // ---- prefix cache ----
   int prefix_cache = 1;

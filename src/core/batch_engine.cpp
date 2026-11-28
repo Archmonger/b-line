@@ -125,6 +125,8 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   for (auto &a : deep_n_)
     for (int &n : a) n = -kWarmSteps;
   for (int &k : cur_k_) k = -1;  // no held layout / depth yet at any sequence count
+  for (auto &row : conf_p_)
+    for (float &p : row) p = -1.f;
   for (int &d : cur_depth_) d = -1;
   const int slots = std::min(m_.slots(), m_.max_rows());
   stats_.slots = static_cast<uint32_t>(slots);
@@ -437,11 +439,14 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       return total;
     };
     lay(B, 1, rr);
+    // rows by the drafts' confidence (BatchConfig::conf_rows): the model's layout of the most expected tokens per ms;
+    // else the cost search below
+    const bool by_conf = cfg_.conf_rows && conf_layout(dec, d, rr);
     // B = the most drafts any request holds demotes the requests holding fewer to one row (a request that
     // joined at another sequence count, 1 x 8 + 1 x 1 at 2 streams). With the model's cost, (B, B2) are the segment
     // sizes among the held draft counts with the most expected tokens per ms of the verify (the drafter pass follows
     // either way).
-    if (B > 2 && m_.spec_cost_rows(N, N, true) > 0) {
+    if (!by_conf && B > 2 && m_.spec_cost_rows(N, N, true) > 0) {
       auto value = [&](const std::vector<int> &x, int total) {
         double tok = 0;
         for (int k = 0; k < N; ++k) tok += expected_tokens(*active_[dec[static_cast<size_t>(k)]], std::min(d[static_cast<size_t>(k)], x[static_cast<size_t>(k)] - 1));
@@ -715,6 +720,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     Req &r = *active_[dec[static_cast<size_t>(k)]];
     if (r.lk_used) continue;  // the lookup's drafts: the drafter's acceptance is not observed
     depth_observe(r, rk - 1, std::min(accepted, rk - 1));
+    if (cfg_.conf_rows) conf_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
   }
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
@@ -801,6 +807,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
+    r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
@@ -979,6 +986,84 @@ double BatchEngine::expected_tokens(const Req &r, int d) const {
     e += run;
   }
   return e;
+}
+
+// Rows by the drafts' confidence (BatchConfig::conf_rows). A draft's chance is the acceptance learned for its position
+// and the bin of its probability under the drafter (the position's engine-wide mean until that bin is seen).
+namespace {
+int conf_bin(float p, int bins) { return std::clamp(static_cast<int>(p * static_cast<float>(bins)), 0, bins - 1); }
+}  // namespace
+
+double BatchEngine::conf_tokens(const Req &r, int d) const {
+  double e = 1, run = 1;
+  for (int j = 0; j < d && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
+    const float c = conf_p_[j][conf_bin(r.conf[static_cast<size_t>(j)], kConfBins)];
+    run *= c >= 0 ? c : glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
+    e += run;
+  }
+  return e;
+}
+
+// Running means per (position, bin), each starting from the position's engine-wide mean and following the last ~100
+// outcomes (kConfAlpha): at 16 streams a bin sees many a second, so a slower drift than a request's own acc_p.
+void BatchEngine::conf_observe(const Req &r, int drafted, int accepted) {
+  constexpr float kConfAlpha = 0.01f;
+  for (int j = 0; j < drafted && j <= accepted && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
+    float &p = conf_p_[j][conf_bin(r.conf[static_cast<size_t>(j)], kConfBins)];
+    if (p < 0) p = glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
+    p += ((j < accepted ? 1.f : 0.f) - p) * kConfAlpha;
+  }
+}
+
+// The step's rows per request (dec's order) from the model's layout set at N requests: for each layout (k requests b
+// rows, the rest b2), the k requests whose expected tokens gain most from b rows over b2 take b; among the layouts
+// that fit every request's capacity and replay a recorded step graph (StepModel::conf_replays, checked in the order
+// the verify lays them out: the widest first), the one of the most expected tokens per ms of its update. A request's
+// expected tokens come from its drafts' probabilities (conf_tokens), or from its acceptance history when it has none
+// (a fresh prompt's drafts). drafts_held[k]: the drafts request k may verify. false: no request holds probabilities
+// (a lookup step) or no layout qualifies; rr stays.
+bool BatchEngine::conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const {
+  const int N = static_cast<int>(dec.size());
+  const std::vector<StepModel::RowClasses> set = m_.conf_layouts(N);
+  if (set.empty()) return false;
+  bool any_probs = false;
+  for (size_t i : dec) {
+    if (!active_[i]->tree.empty()) return false;  // a tree verifies on its own key (the set's graphs are chains)
+    any_probs |= !active_[i]->conf.empty();
+  }
+  if (!any_probs) return false;
+  auto value = [&](int k, int rows) {
+    const Req &r = *active_[dec[static_cast<size_t>(k)]];
+    const int d = std::min(drafts_held[static_cast<size_t>(k)], rows - 1);
+    return r.conf.empty() ? expected_tokens(r, d) : conf_tokens(r, d);
+  };
+  double best = -1;
+  std::vector<int> best_rr, cand(static_cast<size_t>(N)), ord(static_cast<size_t>(N)), slots, rows;
+  for (const StepModel::RowClasses &L : set) {
+    if (L.k < 0 || L.k > N || L.b2 < 1 || L.b < L.b2) continue;
+    const double ms = m_.conf_update_ms(N, L.rows(N));
+    if (ms <= 0) continue;
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return value(x, L.b) - value(x, L.b2) > value(y, L.b) - value(y, L.b2); });
+    double tok = 0;
+    bool fits = true;
+    for (int i = 0; i < N && fits; ++i) {
+      const int k = ord[static_cast<size_t>(i)], r = i < L.k ? L.b : L.b2;
+      cand[static_cast<size_t>(k)] = r;
+      tok += value(k, r);
+      fits = r <= m_.capacity() - active_[dec[static_cast<size_t>(k)]]->pos;
+    }
+    if (!fits) continue;
+    slots.clear(), rows.clear();
+    for (const bool wide : {true, false})  // spec_step's verify order: the widest segments first, stable
+      for (int k = 0; k < N; ++k)
+        if ((cand[static_cast<size_t>(k)] == L.b) == wide) slots.push_back(active_[dec[static_cast<size_t>(k)]]->slot), rows.push_back(cand[static_cast<size_t>(k)]);
+    if (!m_.conf_replays(slots, rows)) continue;
+    if (tok / ms > best * (1 + 1e-9)) best = tok / ms, best_rr = cand;
+  }
+  if (best < 0) return false;
+  rr = std::move(best_rr);
+  return true;
 }
 
 double BatchEngine::ver_est(int N, int rows) const {
@@ -2152,6 +2237,7 @@ void BatchEngine::loop() {
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
             r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
+            r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
           }
           r.resumed = false;
           ++gen_add;

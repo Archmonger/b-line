@@ -12,7 +12,7 @@
 // commits 2 or 1 rows by its own pattern (a rejected draft is a junk token); batched
 // vs the same verify / commit sequence of the slot alone, bit for bit (GDN replay of
 // an accept count per slot, position-addressed caches rewritten per slot).
-// 4b unequal segments of B rows, then one-row segments (layouts and drafting slots change per step),
+// 4b unequal segments of B rows, then segments of B2 < B rows (layouts and drafting slots change per step),
 // teacher-forced, commits per slot pattern: == each slot alone, bit for bit.
 // 4c 16 rows (B1): 8 segments x 2 rows and 4 x 4 (the 16-row shape), teacher-forced, commits per slot
 // pattern: == each slot alone, bit for bit.
@@ -290,6 +290,13 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   mo.prefill_cold_stage = g_pf_cold_stage;
   mo.prefill_fetch = g_pf_fetch;
   mo.gdn_scan = g_gdn_scan;
+  if (!g_dflash.empty()) {  // --dflash: the drafter loaded as served (a sequence's segment then up to 8 rows)
+    mo.dflash_dir = g_dflash;
+    mo.mtp_vocab = g_q38_mtp_vocab;
+    if (g_dflash_defer >= 0) mo.dflash_ctx_defer = g_dflash_defer;
+    if (g_dflash_cut >= 0) mo.dflash_conf_cut = g_dflash_cut;
+    mo.dflash_tree = g_dflash_tree, mo.dflash_tree_seqs = g_dflash_tree_seqs;
+  }
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;  // --pf-chunk (the served TP4 setup reads 4,096-row chunks)
   mo.slots = nseq;
   // XEN_PROBE_STEP_ROWS_CAP=64, the model's steps of up to 64 rows (ModelOptions:step_rows_cap)
@@ -558,19 +565,27 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   // drafting slots changing per step; teacher-forced rows, commits by slot pattern; == each slot alone, bit for bit ----
   if (nseq >= 3) {
     struct Lay {
-      int b, k, n;
+      int b, k, n, b2 = 1;  // the first k segments b rows, the rest b2 rows (1 <= b2 < b)
     };
-    std::vector<Lay> lays = {{2, 2, 3}, {3, 2, 3}, {4, 1, 3}, {2, 3, 5}, {3, 1, 4}, {2, 1, 3}, {4, 1, 4}, {2, 2, 6}, {3, 2, 4}, {2, 3, 4}};
+    std::vector<Lay> lays = {{2, 2, 3}, {3, 2, 3}, {4, 1, 3}, {2, 3, 5}, {3, 1, 4}, {2, 1, 3}, {4, 1, 4}, {2, 2, 6}, {3, 2, 4}, {2, 3, 4},
+                             {3, 1, 3, 2}, {4, 1, 3, 2}, {4, 2, 4, 3}};  // two classes
     if (nseq >= 8)  // 16-row steps (9-16 rows)
-      for (const Lay L : {Lay{2, 6, 10}, Lay{3, 4, 8}, Lay{4, 3, 7}, Lay{2, 4, 12}, Lay{4, 2, 6}, Lay{2, 1, 9}}) lays.push_back(L);
-    const int ns = std::min(nseq, nseq >= 8 ? 16 : 6), steps = G;
+      for (const Lay L : {Lay{2, 6, 10}, Lay{3, 4, 8}, Lay{4, 3, 7}, Lay{2, 4, 12}, Lay{4, 2, 6}, Lay{2, 1, 9}, Lay{4, 2, 5, 2}, Lay{3, 3, 6, 2}, Lay{4, 1, 5, 3}})
+        lays.push_back(L);
+    if (nseq >= 16)  // two classes of 4-row and 2-row segments over 16 slots (rows by the drafts' confidence), 40-52 rows
+      for (const Lay L : {Lay{4, 7, 16, 2}, Lay{4, 8, 16, 2}, Lay{4, 9, 16, 2}, Lay{4, 10, 16, 2}, Lay{4, 6, 14, 2}, Lay{4, 3, 8, 2}})
+        lays.push_back(L);
+    if (nseq >= 16 && m.seg_rows_max() >= 8)  // segments of 5-8 rows (the DFlash drafter loaded), two classes, 33-64 rows
+      for (const Lay L : {Lay{8, 4, 16, 2}, Lay{6, 5, 16, 3}, Lay{8, 2, 16, 3}, Lay{5, 6, 16, 3}, Lay{8, 6, 16, 1}, Lay{7, 3, 16, 2}})
+        lays.push_back(L);
+    const int ns = std::min(nseq, nseq >= 8 ? 16 : 6), steps = std::max(G, static_cast<int>(lays.size()));  // every layout once at least
     auto commit_of = [](int s, int i, int r) { return r == 1 ? 1 : 1 + ((i + s) % r); };
     constexpr int32_t kJunk = 13;
-    // step i: layout lays[i % size], segment j = slot (i + j) % ns, the first k of B rows (n segments, n <= ns)
+    // step i: layout lays[i % size], segment j = slot (i + j) % ns, the first k of B rows, the rest B2 (n segments, n <= ns)
     auto plan = [&](int i, std::vector<int> &slots, std::vector<int> &rr) {
       const Lay &L = lays[static_cast<size_t>(i) % lays.size()];
       slots.clear(), rr.clear();
-      for (int j = 0; j < std::min(L.n, ns); ++j) slots.push_back((i + j) % ns), rr.push_back(j < L.k ? L.b : 1);
+      for (int j = 0; j < std::min(L.n, ns); ++j) slots.push_back((i + j) % ns), rr.push_back(j < L.k ? L.b : L.b2);
     };
     std::vector<Rec> ref(static_cast<size_t>(ns)), b(static_cast<size_t>(ns));
     for (int pass = 0; pass < 2; ++pass) {
@@ -614,7 +629,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
       eq_all += same(ref[static_cast<size_t>(s)], b[static_cast<size_t>(s)], n);
       n_all += n;
     }
-    check(eq_all == n_all && n_all > 0, "unequal segments (B rows then 1-row segments, 3-6 slots, layouts and drafting slots changing, partial commits): rows == each slot alone, "
+    check(eq_all == n_all && n_all > 0, "unequal segments (B rows then B2-row segments, 3-16 slots, layouts and drafting slots changing, partial commits): rows == each slot alone, "
                                         "bit for bit (" + std::to_string(eq_all) + " / " + std::to_string(n_all) + " rows)");
   }
 

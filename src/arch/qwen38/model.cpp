@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -80,9 +81,7 @@ struct Model::Graphs {
     // The head's HC state indices after the recorded step, per card: the mixers flip them on the
     // host at submission, so a replay must advance them too, or host reads of the residual
     // (multi_hidden, cards_agree, the drafter's input) see the other buffer.
-    struct Hc {
-      int cur = 0, lcur = 0, lora_ld = 0;
-    };
+    using Hc = GraphHc;
     std::vector<Hc> start_hc, end_hc;  // [card]
     std::vector<std::pair<int, int>> smarks[kMaxCards];  // the stamps it carries (XEN_DEC_PROFILE), [card] (part, word)
     uint64_t used = 0;  // Model::graph_tick_ at the last replay (graph_room's LRU order)
@@ -1464,17 +1463,19 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (ns < 1 || ns > k::kMaxSegs) throw std::invalid_argument("qwen38 model: 1..64 segments per step");
   const int sr = segs[0].rows;
   // A step: up to kMaxRows rows (the 8-row shape), a sequence's segment up to 4 (GDN's core; 8 with DFlash).
-  // Unequal segments: the first k of sr rows, the rest of one row (kernels::seg_het).
+  // Unequal segments: the first k of sr rows, the rest of B2 rows each, 1 <= B2 < sr (kernels::seg_het2; B2 = 1 is
+  // seg_het). The row helpers (rows.hpp) map every row to its segment from that word, so each kernel reads either.
   int k_wide = 0, rows = 0;
   while (k_wide < ns && segs[static_cast<size_t>(k_wide)].rows == sr) ++k_wide;
   for (const auto &g : segs) rows += g.rows;
-  const int code = k_wide == ns ? sr : k::seg_het(sr, k_wide, ns);
-  if (sr < 1 || sr > seg_rows_max_ || rows > step_cap_)
+  const int rest = k_wide == ns ? sr : segs[static_cast<size_t>(k_wide)].rows;
+  const int code = k_wide == ns ? sr : k::seg_het2(sr, k_wide, ns, rest);
+  if (sr < 1 || sr > seg_rows_max_ || rows > step_cap_ || rest < 1)
     throw std::invalid_argument("qwen38 model: 1.." + std::to_string(seg_rows_max_) + " rows per segment, 1.." + std::to_string(step_cap_) + " in all");
   for (int i = 0; i < ns; ++i) {
     const auto &g = segs[static_cast<size_t>(i)];
-    if (g.rows != (i < k_wide ? sr : 1))
-      throw std::invalid_argument("qwen38 model: the segments of a step have the same rows, or B rows each and then one row each");
+    if (g.rows != (i < k_wide ? sr : rest))
+      throw std::invalid_argument("qwen38 model: the segments of a step have the same rows, or B rows each and then fewer rows each");
     if (g.slot < 0 || g.slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
     for (int j = 0; j < i; ++j)
       if (segs[static_cast<size_t>(j)].slot == g.slot) throw std::invalid_argument("qwen38 model: a slot appears twice in one step");
@@ -2142,28 +2143,100 @@ int Model::record_bucket_graphs(int64_t max_bound) {
     const int sp0 = step_parity_, pp0 = pair_parity_, mp0 = moe_parity_;
     std::vector<Graphs::Entry::Hc> hc0;
     for (int c = 0; c < nc_; ++c) hc0.push_back({head_->state(c).cur, head_->state(c).lcur, head_->state(c).lora_ld});
-    auto set = [&](int sp, int pp, int mp, const std::vector<Graphs::Entry::Hc> &hc) {
-      step_parity_ = sp;
-      pair_parity_ = pp;
-      moe_parity_ = mp;
-      for (int c = 0; c < nc_; ++c) {
-        auto &st = head_->state(c);
-        st.cur = hc[static_cast<size_t>(c)].cur;
-        st.lcur = hc[static_cast<size_t>(c)].lcur;
-        st.lora_ld = hc[static_cast<size_t>(c)].lora_ld;
-      }
-    };
     for (const auto &[bk, b] : bases)
       for (const int64_t bound : buckets) {
         if (graphs_->map.count(std::make_tuple(b.rows, b.seg_rows, b.sp, b.pp, b.mp, bound))) continue;
-        set(b.sp, b.pp, b.mp, b.hc);
+        set_step_start(b.sp, b.pp, b.mp, b.hc);
         record_step_graph(b.rows, b.seg_rows, bound);
       }
-    set(sp0, pp0, mp0, hc0);
+    set_step_start(sp0, pp0, mp0, hc0);
   }
   if (mtp_) mtp_record_buckets(buckets);
   t_.record = 0;
   return graphs_n_ + mtp_graphs_recorded() - n0;
+}
+
+void Model::set_step_start(int step_parity, int pair_parity, int moe_parity, const std::vector<GraphHc> &hc) {
+  step_parity_ = step_parity;
+  pair_parity_ = pair_parity;
+  moe_parity_ = moe_parity;
+  for (int c = 0; c < nc_; ++c) {
+    auto &st = head_->state(c);
+    st.cur = hc[static_cast<size_t>(c)].cur;
+    st.lcur = hc[static_cast<size_t>(c)].lcur;
+    st.lora_ld = hc[static_cast<size_t>(c)].lora_ld;
+  }
+}
+
+// The start states come from the graphs recorded so far: a step's start state is a function of its parities (keys
+// leave the HC indices out; run_graph refuses a mismatch), so one state per parity triple. A triple whose recorded
+// graphs disagree on the HC indices is skipped rather than guessed.
+int Model::record_layout_graphs(std::span<const std::pair<int, int>> layouts, double min_free_mib) {
+  if (!opt_.graphs || !graphs_ || layouts.empty()) return 0;
+  const int n0 = graphs_n_;
+  const int64_t bound = bound_buckets().front();
+  std::map<std::tuple<int, int, int>, std::vector<GraphHc>> starts;
+  std::set<std::tuple<int, int, int>> mixed;
+  for (const auto &[key, e] : graphs_->map) {
+    const auto &[rows, sr, sp, pp, mp, b] = key;
+    (void)rows, (void)sr, (void)b;
+    const auto [it, fresh] = starts.try_emplace(std::make_tuple(sp, pp, mp), e.start_hc);
+    for (int c = 0; c < nc_ && !fresh; ++c)
+      if (it->second[static_cast<size_t>(c)].cur != e.start_hc[static_cast<size_t>(c)].cur || it->second[static_cast<size_t>(c)].lcur != e.start_hc[static_cast<size_t>(c)].lcur)
+        mixed.insert(it->first);
+  }
+  const int sp0 = step_parity_, pp0 = pair_parity_, mp0 = moe_parity_;
+  std::vector<GraphHc> hc0;
+  for (int c = 0; c < nc_; ++c) hc0.push_back({head_->state(c).cur, head_->state(c).lcur, head_->state(c).lora_ld});
+  bool room = true;
+  for (size_t i = 0; i < layouts.size() && room; ++i) {  // layout by layout (the caller's order: the most wanted first)
+    const auto [rows, code] = layouts[i];
+    const int sk = seg_key(code, false);
+    for (const auto &[st, hc] : starts) {
+      const auto [sp, pp, mp] = st;
+      if (mixed.count(st) || graphs_->map.count(std::make_tuple(rows, sk, sp, pp, mp, bound))) continue;
+      const double f = vram_free_mib();
+      if (f >= 0 && f <= min_free_mib) {
+        room = false;
+        break;
+      }
+      set_step_start(sp, pp, mp, hc);
+      record_step_graph(rows, sk, bound);
+    }
+  }
+  set_step_start(sp0, pp0, mp0, hc0);
+  t_.record = 0;
+  if (!mixed.empty()) std::fprintf(stderr, "qwen38: layout graphs: %zu start state(s) left out (their recorded graphs disagree on the HC indices)\n", mixed.size());
+  return graphs_n_ - n0;
+}
+
+bool Model::verify_replays(std::span<const int> seg_slots, std::span<const int> rows) const {
+  if (!opt_.graphs || profiling_) return true;  // launched eagerly: nothing is recorded
+  const int ns = static_cast<int>(seg_slots.size());
+  if (ns < 1 || ns > k::kMaxSegs || rows.size() != seg_slots.size() || !graphs_) return false;
+  // the key verify_batch takes (its code, seg_key and bound), for chain segments
+  const int sr = rows[0];
+  int k_wide = 0, total = 0, amax = 0;
+  bool replay = false;
+  int64_t need = 0;
+  while (k_wide < ns && rows[static_cast<size_t>(k_wide)] == sr) ++k_wide;
+  for (int i = 0; i < ns; ++i) {
+    const int slot = seg_slots[static_cast<size_t>(i)];
+    if (slot < 0 || slot >= slots()) return false;
+    const Seq &sq = seqs_[static_cast<size_t>(slot)];
+    total += rows[static_cast<size_t>(i)];
+    amax = std::max(amax, sq.last_rows);
+    replay |= sq.last_rows > 0 && sq.path != 0;
+    need = std::max(need, sq.pos + rows[static_cast<size_t>(i)]);
+  }
+  const int rest = k_wide == ns ? sr : rows[static_cast<size_t>(k_wide)];
+  for (int i = k_wide; i < ns; ++i)
+    if (rows[static_cast<size_t>(i)] != rest) return false;
+  if (sr < 1 || sr > seg_rows_max_ || total > step_cap_ || rest < 1 || rest > sr) return false;
+  const int code = k_wide == ns ? sr : k::seg_het2(sr, k_wide, ns, rest);
+  const bool tree_kind = drafts_trees() && sr >= 2 && dflash_->drafts_trees_at(tree_step_seqs(ns));
+  const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, tree_kind, replay || tree_kind);
+  return graphs_->map.count(std::make_tuple(total, sk, step_parity_, pair_parity_, moe_parity_, bound_bucket(need))) > 0;
 }
 
 void Model::dec_stamp(int c, int part) {
@@ -2710,6 +2783,11 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::D
     for (auto &v : part) out.push_back(std::move(v));
   }
   return out;
+}
+
+std::vector<float> Model::draft_probs(int slot) const {
+  if (!dflash_ || !draft_parents(slot).empty()) return {};
+  return dflash_->draft_probs(slot);
 }
 
 std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<int> &keep, const int32_t *anchor, int depth) {

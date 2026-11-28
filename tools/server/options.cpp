@@ -190,6 +190,9 @@
 // --lookup 0|2..8 [4] (with a drafter) lookup drafting: a step's drafts may come from the request's own tokens (the
 // tokens after the latest earlier occurrence of its last N tokens) when that has recently yielded more tokens per step
 // than the drafter, skipping the drafter's pass. The output is unchanged.
+// --conf-rows 0|1 [1] (qwen38 with the DFlash drafter alone; with --unequal-segments 1): where every stream drafts a
+// 4-row block (13-16 streams, 7-8), each step gives its rows to the drafts the drafter is surest of: half the streams
+// or so verify 4 rows, the rest 2, from a few layouts whose step graphs the warm-up records. The output is unchanged.
 
 #include "options.hpp"
 
@@ -309,6 +312,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
+      {"--conf-rows", "0|1", i32(o.conf_rows)},
       // prefix cache
       {"--prefix-cache", "0|1", i32(o.prefix_cache)},
       {"--prefix-cache-gib", "F", f64(o.prefix_cache_gib)},
@@ -407,6 +411,7 @@ int validate(const serve::Options &o) {
   if (o.adaptive_depth != 0 && o.adaptive_depth != 1) return bad("--adaptive-depth takes 0 or 1");
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
+  if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
   if (o.prefill_fetch < 0 || o.prefill_fetch > 512) return bad("--prefill-fetch takes 0 (off) .. 512 expert blobs per layer");

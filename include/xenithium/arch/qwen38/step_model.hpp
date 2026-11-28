@@ -114,6 +114,21 @@ class StepModelAdapter final : public core::StepModel {
   // token (layout_depth): the chained passes are not in the accept time the engine takes. spec_cost_rows: a fit of the
   // verify + the drafter's pass; the engine scales the times it takes by it.
   bool unequal_segments() const override { return m_.has_dflash() || m_.has_drafter(); }
+  // Rows by the drafts' confidence (BatchConfig::conf_rows), DFlash alone, where a step's drafts are kConfDepth each
+  // today (4-row blocks: 13-16 streams on the 64-row budget, 7-8 on the 32-row one): today's n x 4 and k x 4 + rest x 2
+  // for k = n/2 - 1 .. n/2 + 2. Four layouts keep 93-96 % of what every two-class layout would give in a host
+  // simulation on recorded sampled traffic, at 8 step graphs per stream count (recorded at warm-up:
+  // conf_graph_layouts). Their verify takes one drafter pass, as n x 4.
+  static constexpr int kConfDepth = 3, kConfWide = kConfDepth + 1, kConfNarrow = 2;
+  std::vector<core::StepModel::RowClasses> conf_layouts(int n) const override;
+  bool conf_replays(std::span<const int> slots, std::span<const int> rows) const override { return m_.verify_replays(slots, rows); }
+  // The update (verify + the drafter's pass) by rows, least squares over probe seqs' two-class layouts with the
+  // drafter loaded (four cards, 1K contexts): 16 streams 36-64 rows, 8 streams 16-32 rows. Only ratios at one stream
+  // count matter (the pick compares layouts of one step).
+  double conf_update_ms(int n, int rows) const override;
+  std::vector<float> draft_probs(int slot) const override { return m_.draft_probs(slot); }
+  // Every (rows, segment word) conf_layouts gives at 1..slots streams, for the warm-up to record (Model::record_layout_graphs).
+  std::vector<std::pair<int, int>> conf_graph_layouts() const;
   int layout_depth(int n) const override { return m_.mtp_drafts(std::max(1, n)) ? 1 : draft_depth(1); }
   // Past 8 rows (the 16-row shape) the verify is the 8-row fit at 8 rows + kShape16Ms + kRow16Ms per further row.
   double spec_cost_rows(int n, int rows, bool drafting) const override {
