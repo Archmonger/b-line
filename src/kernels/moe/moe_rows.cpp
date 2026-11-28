@@ -431,7 +431,7 @@ sycl::event gate_up8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeW
       }
       esimd::simd<float, kSeg * kW> acc(0.f);
       for (int g = 0; g < G; ++g) {
-        const esimd::simd<uint8_t, kW4BlockBytes> b = to_s4<4>(w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + nt) * kW4BlockBytes));
+        const esimd::simd<uint8_t, kW4BlockBytes> b = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + nt) * kW4BlockBytes);  // stored as s4 operands
         const esimd::simd<float, kW> sv = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + nt * kW);
         const esimd::simd<float, kSeg> sa = esimd::gather<float, kSeg>(xs + g, soff);
 #pragma unroll

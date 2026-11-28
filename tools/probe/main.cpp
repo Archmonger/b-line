@@ -86,6 +86,7 @@
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include <functional>
+#include <optional>
 #include <set>
 #include <thread>
 #include "xenithium/arch/qwen38/experts.hpp"
@@ -95,12 +96,31 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/rt/device.hpp"
 
 #include "probe.hpp"
 
 namespace {
 
+// The dense W4A16 GEMM reads pack_w4_gptq's nibble order; an expert blob stores its gate|up codes in the s4 operand
+// order (pack.hpp w4_blocks_to_s4). One blob's gate|up codes back in the nibble order, on q's device, for the checks
+// that run the dense GEMM on them.
+struct NibbleGateUp {
+  sycl::queue &q;
+  uint8_t *codes = nullptr;
+  NibbleGateUp(sycl::queue &queue, const uint8_t *blob, const xenithium::arch::qwen38::ExpertLayout &lay) : q(queue) {
+    const size_t bytes = static_cast<size_t>(lay.hidden) * lay.inter;  // hidden x 2 inter nibbles
+    std::vector<uint8_t> host(bytes);
+    q.memcpy(host.data(), blob + lay.gu_codes, bytes).wait();
+    xenithium::kernels::w4_blocks_from_s4(host);
+    codes = sycl::aligned_alloc_device<uint8_t>(4096, bytes, q);
+    q.memcpy(codes, host.data(), bytes).wait();
+  }
+  ~NibbleGateUp() { sycl::free(codes, q); }
+  NibbleGateUp(const NibbleGateUp &) = delete;
+  NibbleGateUp &operator=(const NibbleGateUp &) = delete;
+};
 struct Options {
   int device = 0;
   int mib = 512;
@@ -636,18 +656,20 @@ int cmd_load(const Options &o) {
   int fails = 0;
   for (const int e : {0, 1, E / 2 - 1, E / 2, E - 1}) {
     const uint8_t *blob = blobs + static_cast<size_t>(e) * lay.stride;
+    const NibbleGateUp gu(qc, blob, lay);
     struct Part {
       const char *what;
       int n, kdim;
-      size_t codes, scales;
+      const uint8_t *codes;
+      size_t scales;
       const std::vector<bf16> *a;
       const std::vector<float> *af;
     };
-    for (const Part p : {Part{"gate|up", 2 * I, H, lay.gu_codes, lay.gu_scales, &a_gu, &af_gu},
-                         Part{"down", H, I, lay.dn_codes, lay.dn_scales, &a_dn, &af_dn}}) {
+    for (const Part p : {Part{"gate|up", 2 * I, H, gu.codes, lay.gu_scales, &a_gu, &af_gu},
+                         Part{"down", H, I, blob + lay.dn_codes, lay.dn_scales, &a_dn, &af_dn}}) {
       qc.memcpy(d_a, p.a->data(), p.a->size() * sizeof(bf16)).wait();
       qc.fill(d_c, -12345.f, 4 * static_cast<size_t>(p.n)).wait();  // poison
-      k::w4a16_gemm_m4(qc, d_a, blob + p.codes, reinterpret_cast<const sycl::half *>(blob + p.scales), d_c, p.n, p.kdim)
+      k::w4a16_gemm_m4(qc, d_a, p.codes, reinterpret_cast<const sycl::half *>(blob + p.scales), d_c, p.n, p.kdim)
           .wait_and_throw();
       std::vector<float> got(4 * static_cast<size_t>(p.n));
       qc.memcpy(got.data(), d_c, got.size() * sizeof(float)).wait();
@@ -712,7 +734,9 @@ double check_expert(sycl::queue &q, xenithium::Fabric &fab, size_t card, const x
     }
     q.memcpy(d_a, a.data(), a.size() * sizeof(bf16)).wait();
     q.fill(d_c, -12345.f, 4 * static_cast<size_t>(n)).wait();
-    k::w4a16_gemm_m4(q, d_a, blob + (gu ? lay.gu_codes : lay.dn_codes),
+    std::optional<NibbleGateUp> nib;
+    if (gu) nib.emplace(q, blob, lay);
+    k::w4a16_gemm_m4(q, d_a, gu ? nib->codes : blob + lay.dn_codes,
                      reinterpret_cast<const sycl::half *>(blob + (gu ? lay.gu_scales : lay.dn_scales)), d_c, n, kd)
         .wait_and_throw();
     std::vector<float> got(4 * static_cast<size_t>(n));
@@ -1557,7 +1581,7 @@ int cmd_store(const Options &o) {
   so.hot_per_card = hot;
   so.pack_threads = o.threads;
   so.hash = o.verify != 0;
-  if (o.moe_tp && std::filesystem::exists(o.model + "/native/experts-L00.tp2")) so.native_dir = o.model + "/native";
+  if (o.moe_tp) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model).value_or("");
   std::printf("experts: %s, %s\n", o.moe_tp ? "TP (1/2 of every expert per card)" : "EP", so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
   std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld experts hot per card%s\n",
               p.vram_gib, p.reserve_gib, static_cast<long long>(p.context), p.seqs, p.kv_bytes == 1 ? "8-bit" : "bf16", p.drafter ? " + drafter" : "",

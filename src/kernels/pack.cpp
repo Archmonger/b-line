@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace xenithium::kernels {
 
@@ -60,6 +61,48 @@ void pack_w4_gptq_cat(const uint32_t *a, const uint32_t *b, int n_a, int n, int 
 }
 
 void pack_w4_gptq(const uint32_t *qweight, int n, int k, uint8_t *out) { pack_w4_gptq_cat(qweight, nullptr, n, n, k, out); }
+
+namespace {
+// The nibble order's byte of (k pair p, lane) is p * 16 + lane; the s4 order's is w4_s4_byte(2 p, lane).
+template <bool kToS4>
+void w4_blocks_reorder(std::span<uint8_t> codes) {
+  if (codes.size() % kW4BlockBytes) throw std::invalid_argument("w4 s4 order: " + std::to_string(codes.size()) + " bytes are not whole 1024-byte blocks");
+  uint8_t tmp[kW4BlockBytes];
+  for (size_t at = 0; at < codes.size(); at += kW4BlockBytes) {
+    uint8_t *block = codes.data() + at;
+    for (int p = 0; p < kW4Group / 2; ++p)
+      for (int lane = 0; lane < kW4Width; ++lane) {
+        const size_t nib = static_cast<size_t>(p) * kW4Width + lane, s4 = w4_s4_byte(2 * p, lane);
+        if constexpr (kToS4) tmp[s4] = block[nib] ^ kW4S4Flip;
+        else tmp[nib] = block[s4] ^ kW4S4Flip;
+      }
+    std::memcpy(block, tmp, kW4BlockBytes);
+  }
+}
+}  // namespace
+
+void w4_blocks_to_s4(std::span<uint8_t> codes) { w4_blocks_reorder<true>(codes); }
+void w4_blocks_from_s4(std::span<uint8_t> codes) { w4_blocks_reorder<false>(codes); }
+
+void pack_w4_gptq_cat_s4(const uint32_t *a, const uint32_t *b, int n_a, int n, int k, uint8_t *out) {
+  // In the s4 order a block's dword (k / 8 within the group, lane) holds k .. k + 7 of one column, nibble k % 8 at bits
+  // 4 (k % 8): the GPTQ word qweight[k / 8][column] itself, each nibble ^ 8. So this pack copies words.
+  constexpr int kRows8 = kW4Group / 8;  // GPTQ word rows per group
+  constexpr uint32_t kFlipWord = 0x88888888u;
+  const int ntiles = n / kW4Width, groups = k / kW4Group, tiles_a = n_a / kW4Width;
+  for (int g = 0; g < groups; ++g)
+    for (int r8 = 0; r8 < kRows8; ++r8) {
+      const size_t row = static_cast<size_t>(g) * kRows8 + r8;
+      for (int t = 0; t < ntiles; ++t) {
+        const uint32_t *s = t < tiles_a ? a + row * n_a + static_cast<size_t>(t) * kW4Width : b + row * (n - n_a) + static_cast<size_t>(t - tiles_a) * kW4Width;
+        uint8_t *o = out + (static_cast<size_t>(g) * ntiles + t) * kW4BlockBytes + static_cast<size_t>(r8) * kW4Width * 4;
+        for (int c = 0; c < kW4Width; ++c) {
+          const uint32_t w = s[c] ^ kFlipWord;
+          std::memcpy(o + 4 * c, &w, 4);
+        }
+      }
+    }
+}
 
 void pack_w4_gptq_rows(const uint32_t *qweight, int n, int k, int r0, int r1, uint8_t *out) {
   const int ntiles = n / kW4Width, groups = k / kW4Group;

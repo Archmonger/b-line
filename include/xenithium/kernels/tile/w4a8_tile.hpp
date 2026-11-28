@@ -1,7 +1,7 @@
-// Xenithium · W4A8 tile pieces (shared with the decode MoE): the int4 expert
-// codes as s4 DPAS operands and the s8 x s4 group dot.
-// The expert weights are the decode bytes: each 32-k call's 256 bytes are reordered in registers from
-// the bf16 layout (byte p * 16 + lane holds k 2p, 2p + 1) to the s4 operand (dword (k / 8) * 16 + lane,
+// Xenithium · W4A8 tile pieces (shared with the decode MoE): the int4 expert codes as s4 DPAS operands and the
+// s8 x s4 group dot. The expert gate|up codes are stored as s4 operands (pack.hpp w4_blocks_to_s4) and load as they
+// are; to_s4 makes the same operands from the nibble order (the down codes) in registers per use: each 32-k call's 256
+// bytes from the bf16 layout (byte p * 16 + lane holds k 2p, 2p + 1) to the s4 operand (dword (k / 8) * 16 + lane,
 // nibble k % 8 LSB first), and q ^ 8 = q - 8 as s4.
 #pragma once
 

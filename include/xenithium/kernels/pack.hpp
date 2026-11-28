@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 namespace xenithium::kernels {
 
@@ -42,6 +43,26 @@ void pack_w4_gptq(const uint32_t *qweight, int n, int k, uint8_t *out);
 void pack_w4_gptq_cat(const uint32_t *a, const uint32_t *b, int n_a, int n, int k, uint8_t *out);
 // pack_w4_gptq for the output columns [r0, r1) only (multiples of 16: whole tiles), so a slice packs on threads.
 void pack_w4_gptq_rows(const uint32_t *qweight, int n, int k, int r0, int r1, uint8_t *out);
+
+// The s4 operand order of a W4 block: the bytes an s8 x s4 DPAS call takes as its B operand, so a W4A8 kernel loads
+// them with no reorder. Each 32-k call's 256 bytes hold [k / 8 (4)][lane (16)][pair (4)]: byte ((k / 8) * 16 + lane)
+// * 4 + (k % 8) / 2 of the call, low nibble = the even k, and every nibble is q ^ 8 = q - 8 as a signed 4-bit value.
+// The same 128 bytes as the nibble order make each 16-k bf16 call (call j = bytes [128 j, 128 j + 128)): a bf16 reader
+// takes a pair row's 16 lanes at stride 4.
+inline constexpr int kW4S4CallK = 32;  // k per s8 x s4 DPAS call
+inline constexpr int kW4S4CallBytes = kW4S4CallK * kW4Width / 2;  // 256
+inline constexpr uint8_t kW4S4Flip = 0x88;  // q ^ 8 in both nibbles: the s4 value q - 8
+// Byte offset of (k, lane) inside a 1024-byte block in the s4 order; the value is in the low nibble for even k.
+[[nodiscard]] constexpr size_t w4_s4_byte(int k, int lane) {
+  return static_cast<size_t>(k / kW4S4CallK) * kW4S4CallBytes + static_cast<size_t>((k % kW4S4CallK) / 8) * 64 +
+         static_cast<size_t>(lane) * 4 + static_cast<size_t>((k % 8) / 2);
+}
+// Whole packed blocks (pack_w4_gptq's nibble order) -> the s4 order, in place. codes.size() is a multiple of 1024.
+void w4_blocks_to_s4(std::span<uint8_t> codes);
+// The inverse: s4-ordered blocks -> pack_w4_gptq's nibble order, in place (for readers of the nibble order).
+void w4_blocks_from_s4(std::span<uint8_t> codes);
+// pack_w4_gptq_cat, then the s4 order: the MoE experts' gate|up codes as every reader takes them.
+void pack_w4_gptq_cat_s4(const uint32_t *a, const uint32_t *b, int n_a, int n, int k, uint8_t *out);
 
 // CPU reference from the unpacked checkpoint tensors, accumulated in double per group.
 // With integer activations and power-of-two scales every intermediate is exact in fp32,

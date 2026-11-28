@@ -100,6 +100,23 @@ void test_pack_cat() {
   kernels::pack_w4_gptq(cat.data(), 2 * n_a, k, want.data());
   kernels::pack_w4_gptq_cat(a.data(), b.data(), n_a, 2 * n_a, k, got.data());
   expect(want == got, "pack_w4_gptq_cat == pack_w4_gptq of the concatenation");
+  // the s4 order: the direct pack == the nibble pack reordered, every (k, column) at w4_s4_byte as q ^ 8, and back
+  std::vector<uint8_t> s4(want.size()), reordered = want;
+  kernels::pack_w4_gptq_cat_s4(a.data(), b.data(), n_a, 2 * n_a, k, s4.data());
+  kernels::w4_blocks_to_s4(reordered);
+  expect(s4 == reordered, "pack_w4_gptq_cat_s4 == w4_blocks_to_s4 of pack_w4_gptq_cat");
+  const int ntiles = 2 * n_a / kernels::kW4Width;
+  int bad = 0;
+  for (int kk = 0; kk < k; ++kk)
+    for (int col = 0; col < 2 * n_a; ++col) {
+      const uint32_t q = (cat[static_cast<size_t>(kk / 8) * 2 * n_a + col] >> (4 * (kk % 8))) & 15u;
+      const int t = col / kernels::kW4Width, lane = col % kernels::kW4Width;
+      const uint8_t byte = s4[(static_cast<size_t>(kk / kernels::kW4Group) * ntiles + t) * kernels::kW4BlockBytes + kernels::w4_s4_byte(kk % kernels::kW4Group, lane)];
+      bad += ((kk % 2 ? byte >> 4 : byte & 15) ^ 8u) != q;
+    }
+  expect(bad == 0, "the s4 order holds q ^ 8 of every (k, column) at w4_s4_byte");
+  kernels::w4_blocks_from_s4(reordered);
+  expect(reordered == want, "w4_blocks_from_s4 inverts w4_blocks_to_s4");
 }
 
 // The i2 dense GEMM (the MTP draft head). Integer x in [-4, 4], codes (q - 1.5) and

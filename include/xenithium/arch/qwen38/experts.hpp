@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -34,10 +35,19 @@ struct ExpertLayout {
 std::vector<const model::TensorInfo *> expert_tensors(const model::Checkpoint &ck, int layer, int expert);
 
 // Packs expert (layer, e) from bytes already read into `buf` into `out` (layout.stride
-// bytes, the padding zeroed). Throws on a non-symmetric qzeros word.
+// bytes, the padding zeroed): the gate|up codes in the s4 operand order (pack_w4_gptq_cat_s4), the down codes in the
+// nibble order. Throws on a non-symmetric qzeros word.
 void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,
                  uint8_t *out);
 
 std::string expert_name(int layer, int expert, const char *proj, const char *part);
+
+// A bake's prepacked per-card TP2 blobs of one layer, "/experts-LNN.s4.tp2" (relative to <model>/native): pack_expert's
+// bytes split by moe_split_tp. The ".s4" names the gate|up order; files without it (experts-LNN.tp2) were written in
+// the nibble order before it and are refused by native_blob_dir.
+std::string native_expert_file(int layer);
+// <model_dir>/native when it holds prepacked blobs (layer 0's file), nullopt when it holds none. Throws when it holds
+// only the older nibble-order files, naming the command that rewrites them.
+std::optional<std::string> native_blob_dir(const std::string &model_dir);
 
 }  // namespace xenithium::arch::qwen38

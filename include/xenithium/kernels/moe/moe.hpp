@@ -99,7 +99,8 @@ struct MoeShape {
 };
 
 // Byte offsets of the sections inside one expert blob (the qwen38 ExpertLayout):
-// down codes W4 [inter/128][hidden/16][1024]
+// gate|up codes W4 [hidden/128][2 inter/16][1024] in the s4 operand order (pack.hpp w4_blocks_to_s4)
+// down codes W4 [inter/128][hidden/16][1024] in pack_w4_gptq's nibble order
 // gate|up scales fp16 [hidden/128][2 inter]
 // down scales fp16 [inter/128][hidden]
 struct MoeBlobLayout {

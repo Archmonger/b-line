@@ -1,6 +1,6 @@
 // xenithium-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
 // xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4]
-// DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.tp2; `tune`).
+// DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
@@ -38,9 +38,9 @@ int cmd_assemble(const Args &a) {
   int layers = 0;
   while (ck.find("model.language_model.layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
   for (int l = 0; l < layers; ++l) {
-    char e[64], n[64];
+    char e[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
-    std::snprintf(n, sizeof n, "/native/experts-L%02d.tp2", l);
+    const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
     if (!fs::exists(out + e) || !fs::exists(out + n)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
   // the PLE files
@@ -127,7 +127,7 @@ int cmd_assemble(const Args &a) {
 }
 
 // xenithium-bake pack-native --model GPTQ_DIR --out DIR [--threads N]
-// An int4 GPTQ checkpoint's experts (qwen38-w4a16 layout) -> DIR/experts-LNN.tp2, the engine's
+// An int4 GPTQ checkpoint's experts (qwen38-w4a16 layout) -> DIR/experts-LNN.s4.tp2, the engine's
 // per-card TP blobs, packed as the expert store packs them at load (bit for bit: the store's
 // verify hashes). Put DIR at <model>/native and the load reads them as they are.
 int cmd_pack_native(const Args &a) {
@@ -165,15 +165,13 @@ int cmd_pack_native(const Args &a) {
         }
       });
     for (auto &t : pool) t.join();
-    char n[48];
-    std::snprintf(n, sizeof n, "/experts-L%02d.tp2", l);
-    const std::string path = out + n, part = path + ".part";
+    const std::string path = out + q38::native_expert_file(l), part = path + ".part";
     std::ofstream f(part, std::ios::binary);
     f.write(reinterpret_cast<const char *>(regions.data()), static_cast<std::streamsize>(regions.size()));
     f.close();
     if (!f) throw std::runtime_error("write failed: " + part);
     fs::rename(part, path);
-    std::printf("layer %2d -> %s (%.0f s)\n", l, n + 1, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::printf("layer %2d -> %s (%.0f s)\n", l, path.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
   }
   return 0;

@@ -99,7 +99,7 @@ Expert make_expert(std::mt19937 &rng, int H, int I, const k::MoeBlobLayout &lay,
   gptq(rng, I, H, 0.02f, qu, su, e.ref.up);
   gptq(rng, H, I, 0.02f, qd, sd, e.ref.down);
   e.blob.assign(stride, 0);
-  k::pack_w4_gptq_cat(qg.data(), qu.data(), I, 2 * I, H, e.blob.data() + lay.gu_codes);
+  k::pack_w4_gptq_cat_s4(qg.data(), qu.data(), I, 2 * I, H, e.blob.data() + lay.gu_codes);
   k::pack_w4_gptq(qd.data(), H, I, e.blob.data() + lay.dn_codes);
   auto *gs = reinterpret_cast<sycl::half *>(e.blob.data() + lay.gu_scales);
   for (int g = 0; g < H / 128; ++g)

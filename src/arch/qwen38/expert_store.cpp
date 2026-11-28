@@ -307,11 +307,7 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
   const size_t S = stride_, region = S * static_cast<size_t>(experts_), file_bytes = region * 2;
   const int rthreads = std::max(1, opt.read.threads * 2);
   const uint64_t piece = 16ull << 20;  // larger pieces would leave the readers idle at each layer's tail
-  auto path_of = [&](int l) {
-    char n[32];
-    std::snprintf(n, sizeof n, "/experts-L%02d.tp2", l);
-    return opt.native_dir + n;
-  };
+  auto path_of = [&](int l) { return opt.native_dir + native_expert_file(l); };
   std::vector<int> fd_d(static_cast<size_t>(layers_), -1), fd_b(static_cast<size_t>(layers_), -1);
   auto close_all = [&] {
     for (int &f : fd_d)

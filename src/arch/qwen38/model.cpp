@@ -183,8 +183,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // memory is allocated: up to kExpertReadAhead layers (~1.3 GB each), at most a quarter of the available host
   // memory. The dense reads run ahead of their packing (kDenseReadAhead groups) so the drive stays busy from the
   // first read to the last.
-  // (the baked .tp2 blobs are TP2's halves: TP1 / TP4 pack from the checkpoint)
-  const bool early_reads = !opt.calib && !(opt.moe_tp && fab.size() == 2 && std::filesystem::exists(dir + "/native/experts-L00.tp2"));
+  // (the baked native blobs are TP2's halves: TP1 / TP4 pack from the checkpoint)
+  const bool early_reads = !opt.calib && !(opt.moe_tp && fab.size() == 2 && native_blob_dir(dir));
   std::promise<void> dense_read;  // set by the dense reader after its last read
   dense_ = std::make_unique<load::DenseStore>(fab);
   if (early_reads) {
@@ -781,9 +781,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // the packing is memory-bound beside the drive's DMA: more threads pack no faster and slow the reads
   so.pack_threads = std::min(opt.threads, kExpertPackThreads);
   so.hash = opt.verify_experts;
-  // A baked model's prepacked TP blobs (<model>/native/experts-LNN.tp2), when they match
+  // A baked model's prepacked TP blobs (native_blob_dir), when they match
   // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
-  if (opt.moe_tp && nc_ == 2 && std::filesystem::exists(dir + "/native/experts-L00.tp2")) so.native_dir = dir + "/native";  // TP2's halves only
+  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir).value_or("");  // TP2's halves only
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);

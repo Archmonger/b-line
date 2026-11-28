@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include <stdexcept>
 
@@ -33,6 +35,21 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
          part;
 }
 
+std::string native_expert_file(int layer) {
+  char name[32];
+  std::snprintf(name, sizeof name, "/experts-L%02d.s4.tp2", layer);
+  return name;
+}
+
+std::optional<std::string> native_blob_dir(const std::string &model_dir) {
+  const std::string dir = model_dir + "/native";
+  if (std::filesystem::exists(dir + native_expert_file(0))) return dir;
+  if (std::filesystem::exists(dir + "/experts-L00.tp2"))
+    throw std::runtime_error(dir + " holds prepacked expert blobs in the older nibble order (experts-LNN.tp2); the engine reads the gate|up codes in the s4 order now: "
+                             "rewrite them with `xenithium-bake pack-native --model <checkpoint> --out " + dir + "` (or remove the files to pack at load)");
+  return std::nullopt;
+}
+
 std::vector<const model::TensorInfo *> expert_tensors(const model::Checkpoint &ck, int layer, int expert) {
   std::vector<const model::TensorInfo *> v;
   for (const char *proj : {"gate_proj", "up_proj", "down_proj"})
@@ -52,7 +69,7 @@ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const mod
     for (size_t i = 0; i < z.bytes / 4; ++i)
       if (w[i] != k::kW4ZeroWord) throw std::runtime_error(z.name + ": qzeros word " + std::to_string(i) + " is not symmetric");
   }
-  k::pack_w4_gptq_cat(buf.as<uint32_t>(t("gate_proj", "qweight")), buf.as<uint32_t>(t("up_proj", "qweight")), I, 2 * I, H,
+  k::pack_w4_gptq_cat_s4(buf.as<uint32_t>(t("gate_proj", "qweight")), buf.as<uint32_t>(t("up_proj", "qweight")), I, 2 * I, H,
                       out + lay.gu_codes);
   k::pack_w4_gptq(buf.as<uint32_t>(t("down_proj", "qweight")), H, I, out + lay.dn_codes);
   // gate|up scales: row g = gate row g | up row g (fp16 bytes copied, never converted).

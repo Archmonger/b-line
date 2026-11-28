@@ -273,6 +273,7 @@ void real_model() {
     }
     std::vector<uint8_t> gu(static_cast<size_t>(H) * I), dn(static_cast<size_t>(I) * H / 2);
     kk::pack_w4_gptq(cat.data(), 2 * I, H, gu.data());
+    kk::w4_blocks_to_s4(gu);  // the gate|up codes are stored in the s4 operand order
     kk::pack_w4_gptq(q("down_proj"), H, I, dn.data());
     bool ok = std::memcmp(blob.data() + lay.gu_codes, gu.data(), gu.size()) == 0 &&
               std::memcmp(blob.data() + lay.dn_codes, dn.data(), dn.size()) == 0 &&
@@ -336,10 +337,13 @@ void mtp_host() {
   std::vector<uint8_t> blob(lay.stride, 0xAB);
   const int64_t inexact = q38::mtp_pack_expert(lay, gate, up, down, blob.data());
   // Decode: block (k group g, 16-column tile t) of 1024 bytes, byte (kg / 2) * 16 + lane = column
-  // 16 t + lane at kg (low nibble) and kg + 1 (high), stored code + 8.
+  // 16 t + lane at kg (low nibble) and kg + 1 (high), stored code + 8; the gate|up blocks in the s4 order
+  // (w4_s4_byte, stored code + 8 ^ 8).
   auto code = [&](size_t sec, int ncols, int kk, int col) {
     const size_t blk = (static_cast<size_t>(kk / 128) * (ncols / 16) + col / 16) * 1024;
-    const uint8_t b = blob[sec + blk + static_cast<size_t>((kk % 128) / 2) * 16 + col % 16];
+    const bool s4 = sec == lay.gu_codes;
+    const uint8_t b = s4 ? blob[sec + blk + xenithium::kernels::w4_s4_byte(kk % 128, col % 16)] ^ xenithium::kernels::kW4S4Flip
+                         : blob[sec + blk + static_cast<size_t>((kk % 128) / 2) * 16 + col % 16];
     return static_cast<int>(((kk & 1) ? b >> 4 : b & 15)) - 8;
   };
   auto scale = [&](size_t off) {

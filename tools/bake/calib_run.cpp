@@ -17,7 +17,7 @@
 // q pass 1 every sample: q state(l-1) -> layer l up to its MoE: x, routing, the shared term,
 // the residual and injection gates -> T, G, c (autoround.hpp) against fp state(l)
 // tune 200 signSGD steps on the GPUs (the block-output MSE), best step kept
-// write DIR/experts-LNN.safetensors (the export) + DIR/native/experts-LNN.tp2 (per-card blobs)
+// write DIR/experts-LNN.safetensors (the export) + DIR/native/experts-LNN.s4.tp2 (per-card blobs)
 // q pass 2 every sample: q state(l-1) -> layer l with the tuned experts -> q state(l)
 // States live in WORK/{fp,q}.state (one record per sample, updated in place: ~52 MB per sample
 // per path at 2,048 tokens). --resume continues after the last layer WORK/progress records.
@@ -82,7 +82,7 @@ void pack_full_blob(const q38::ExpertLayout &lay, const q::ExpertQuant &e, uint8
   q::gptq_pack(e.gu_q.data() + static_cast<size_t>(I) * H, I, H, u.data());
   q::gptq_pack(e.dn_q.data(), H, I, d.data());
   std::memset(out, 0, lay.stride);
-  k::pack_w4_gptq_cat(g.data(), u.data(), I, 2 * I, H, out + lay.gu_codes);
+  k::pack_w4_gptq_cat_s4(g.data(), u.data(), I, 2 * I, H, out + lay.gu_codes);
   k::pack_w4_gptq(d.data(), H, I, out + lay.dn_codes);
   auto *gs = reinterpret_cast<uint16_t *>(out + lay.gu_scales);
   for (int gi = 0; gi < H / 128; ++gi)
@@ -662,13 +662,12 @@ int cmd_tune(const Args &a) {
     std::vector<std::vector<uint8_t>> regions;
     pack_tp_regions(mc, res, regions, threads);
     {
-      std::snprintf(name, sizeof name, "/native/experts-L%02d.tp2", l);
-      const std::string p = out + name + std::string(".part");
+      const std::string native = out + "/native" + q38::native_expert_file(l), p = native + ".part";
       std::ofstream f(p, std::ios::binary);
       for (const auto &rg : regions) f.write(reinterpret_cast<const char *>(rg.data()), static_cast<std::streamsize>(rg.size()));
       f.close();
       if (!f) throw std::runtime_error("write failed: " + p);
-      std::filesystem::rename(p, out + name);
+      std::filesystem::rename(p, native);
     }
     for (int c = 0; c < 2; ++c) qm.calib_set_blobs(c, regions[static_cast<size_t>(c)].data(), regions[static_cast<size_t>(c)].size());
     // q pass 2: the quantised path's state after the tuned layer
@@ -1076,7 +1075,7 @@ int cmd_head_capture(const Args &a) {
 // DIR/rtn-plain.xlp RTN in the checkpoint's basis (what quantising the BF16 checkpoint online gives)
 // DIR/rtn-rot.xlp RTN in the rotated basis (separates the rotation's gain from AutoRound's)
 // --baked-chain 1 --baked MODEL_DIR adds the same chain with the bake's tuned blobs
-// (MODEL_DIR/native/experts-LNN.tp2) -> DIR/chain-baked.xlp: baked.xlp's model recomputed from layer 0
+// (MODEL_DIR/native/experts-LNN.s4.tp2) -> DIR/chain-baked.xlp: baked.xlp's model recomputed from layer 0
 // (on the W4A8 path it must equal baked.xlp, which checks the chain). --a16 1 runs every chain with bf16 MoE activations
 // (W4A16, the decode path's numerics; the prefill W4A8 path is the default): files rtn-*-a16.xlp,
 // chain-baked-a16.xlp.
@@ -1188,7 +1187,7 @@ int cmd_kld(const Args &a) {
     if (rtn.find(v) != std::string::npos) chains.push_back(std::string("rtn-") + v);
   const std::string baked_dir = a.str("baked", "");
   if (a.num("baked-chain", 0) != 0) {
-    if (baked_dir.empty()) throw std::runtime_error("kld: --baked-chain needs --baked BAKED_MODEL_DIR (its native/experts-LNN.tp2)");
+    if (baked_dir.empty()) throw std::runtime_error("kld: --baked-chain needs --baked BAKED_MODEL_DIR (its native/experts-LNN.s4.tp2)");
     chains.push_back("chain-baked");
   }
   for (const std::string &chain : chains) {
@@ -1205,9 +1204,7 @@ int cmd_kld(const Args &a) {
     std::vector<uint8_t> blob;
     for (int l = 0; l < L; ++l) {
       if (from_bake) {
-        char n[48];
-        std::snprintf(n, sizeof n, "/native/experts-L%02d.tp2", l);
-        const std::string path = baked_dir + n;
+        const std::string path = baked_dir + "/native" + q38::native_expert_file(l);
         const uintmax_t bsz = std::filesystem::file_size(path);
         if (bsz % 2) throw std::runtime_error("kld: odd size " + path);
         blob.resize(static_cast<size_t>(bsz));

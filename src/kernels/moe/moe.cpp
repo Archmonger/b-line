@@ -14,6 +14,7 @@
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
+#include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
 
@@ -209,6 +210,15 @@ inline esimd::simd<bf16, NC * 2 * w4::kCallBytes> b_calls(esimd::simd<uint8_t, N
     b.template select<kCB, 2>(c * 2 * kCB) = esimd::simd<float, kCB>(lo);
     b.template select<kCB, 2>(c * 2 * kCB + 1) = esimd::simd<float, kCB>(hi);
   }
+  return b;
+}
+// b_calls on the gate|up codes, stored in the s4 order (tile/w4_widen.hpp): the same values per call.
+template <int NC>
+inline esimd::simd<bf16, NC * 2 * w4::kCallBytes> s4_calls(esimd::simd<uint8_t, kW4BlockBytes> raw, int c0) SYCL_ESIMD_FUNCTION {
+  constexpr int kCB = w4::kCallBytes;
+  esimd::simd<bf16, NC * 2 * kCB> b;
+#pragma unroll
+  for (int c = 0; c < NC; ++c) b.template select<2 * kCB, 1>(c * 2 * kCB) = w4::s4_call_codes(raw, c0 + c);
   return b;
 }
 // gsum [kHS][kR][16] += x rows (the pack's [kHS x kR] entries)[k0, k0 + NC x 16) * B, per block in call order (the
@@ -587,7 +597,7 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
       const auto raw = wload_block(codes + (static_cast<size_t>(g) * 2 * a.tiles_i + nt) * kW4BlockBytes);
       const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * a.I + nt * kW);
       if constexpr (A8) {
-        const auto b4 = w4a8::to_s4<4>(raw);
+        const auto b4 = raw;  // stored as s4 operands
 #pragma unroll
         for (int hh = 0; hh < NB; ++hh) {
           if (!((hm >> hh) & 1u)) continue;  // a block with no packed rows
@@ -604,11 +614,11 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
           acc.template select<kAcc, 1>(hh * kAcc) = ab;
         }
       } else if constexpr (NB == 1) {
-        w4::apply_scale<kR>(acc, w4::group_dot<kR>(raw, a_group<kR>(a.xr, a.H, g * kGroup, pk)), scale);  // routed: the rotated x under MoeShape:rot
+        w4::apply_scale<kR>(acc, w4::s4_group_dot<kR>(raw, a_group<kR>(a.xr, a.H, g * kGroup, pk)), scale);  // routed: the rotated x under MoeShape:rot
       } else {  // Each call's B once for every block (two 64-k passes: fewer live registers)
         esimd::simd<float, NB * kAcc> gsum(0.f);
 #pragma unroll
-        for (int kk = 0; kk < 2; ++kk) dot_calls<kR, NB, 4>(gsum, b_calls<4>(raw, kk * 4), a.xr, a.H, g * kGroup + kk * 4 * kKCall, hm, pk);
+        for (int kk = 0; kk < 2; ++kk) dot_calls<kR, NB, 4>(gsum, s4_calls<4>(raw, kk * 4), a.xr, a.H, g * kGroup + kk * 4 * kKCall, hm, pk);
 #pragma unroll
         for (int hh = 0; hh < NB; ++hh) {
           if (!((hm >> hh) & 1u)) continue;
@@ -791,7 +801,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
             for (int g = part * G / KS; g < (part + 1) * G / KS; ++g) {
               const auto raw = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + nt) * kW4BlockBytes);
               const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + nt * kW);
-              const auto b4 = w4a8::to_s4<4>(raw);
+              const auto b4 = raw;  // stored as s4 operands
 #pragma unroll
               for (int hh = 0; hh < kHS; ++hh) {
                 if (!((hm >> hh) & 1u)) continue;
@@ -1208,8 +1218,8 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
               const auto ru = w4::load_block(blob + lay.gu_codes + (static_cast<size_t>(g) * 2 * tic + tic + j) * kW4BlockBytes);
               const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(gsc + static_cast<size_t>(g) * 2 * Ic + j * kW);
               const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(gsc + static_cast<size_t>(g) * 2 * Ic + Ic + j * kW);
-              w4::apply_scale<kR>(ag, w4::group_dot<kR>(rg, a), sg);
-              w4::apply_scale<kR>(au, w4::group_dot<kR>(ru, a), su);
+              w4::apply_scale<kR>(ag, w4::s4_group_dot<kR>(rg, a), sg);
+              w4::apply_scale<kR>(au, w4::s4_group_dot<kR>(ru, a), su);
             }
             const esimd::simd<float, kR * kW> gb = esimd::simd<bf16, kR * kW>(ag);
             const esimd::simd<float, kR * kW> ub = esimd::simd<bf16, kR * kW>(au);
@@ -1353,7 +1363,7 @@ void moe_split_tp(const MoeBlobLayout &fl, int hidden, int inter, int cards, int
   const int H = hidden, I = inter, Ic = inter / cards, G = H / kGroup, ti = I / kW, tic = Ic / kW, tiles = H / kW;
   const int PK = moe_tp_piece(Ic), NP = Ic / PK, PG = kGroup / PK;
   const size_t PB = static_cast<size_t>(PK) * kW4BlockBytes / kGroup;  // a piece's bytes
-  // gate|up codes: per k group, this card's gate tiles then its up tiles.
+  // gate|up codes: per k group, this card's gate tiles then its up tiles (whole blocks: the s4 order is kept).
   for (int g = 0; g < G; ++g)
     for (int proj = 0; proj < 2; ++proj)
       std::memcpy(out + tl.gu_codes + (static_cast<size_t>(g) * 2 * tic + proj * tic) * kW4BlockBytes,

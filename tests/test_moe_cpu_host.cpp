@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the pool's rows per expert
 
 namespace k = xenithium::kernels;
@@ -79,6 +80,10 @@ std::vector<double> ref_expert(const k::MoeCpuShape &s, const uint8_t *b, const 
     const uint8_t v = blk[(kk / 2) * 16 + n];
     return static_cast<int>((kk & 1) ? (v >> 4) : (v & 15)) - 8;
   };
+  auto s4_code = [](const uint8_t *blk, int kk, int n) {  // the gate|up codes: the s4 order (pack.hpp)
+    const uint8_t v = blk[k::w4_s4_byte(kk, n)] ^ k::kW4S4Flip;
+    return static_cast<int>((kk & 1) ? (v >> 4) : (v & 15)) - 8;
+  };
   const uint16_t *gsc = reinterpret_cast<const uint16_t *>(b + s.gu_scales);
   std::vector<float> h(Ic);
   for (int col = 0; col < Ic; ++col) {
@@ -88,7 +93,7 @@ std::vector<double> ref_expert(const k::MoeCpuShape &s, const uint8_t *b, const 
       for (int g = 0; g < G; ++g) {
         const uint8_t *blk = b + s.gu_codes + (static_cast<size_t>(g) * 2 * tic + proj * tic + j) * 1024;
         double sum = 0;
-        for (int kk = 0; kk < 128; ++kk) sum += code(blk, kk, n) * static_cast<double>(bf2f(x[g * 128 + kk]));
+        for (int kk = 0; kk < 128; ++kk) sum += s4_code(blk, kk, n) * static_cast<double>(bf2f(x[g * 128 + kk]));
         gu[proj] += sum * h2f(gsc[static_cast<size_t>(g) * 2 * Ic + proj * Ic + col]);
       }
     const float gb = bf2f(f2bf(static_cast<float>(gu[0]))), ub = bf2f(f2bf(static_cast<float>(gu[1])));

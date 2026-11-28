@@ -179,7 +179,7 @@ int64_t mtp_pack_expert(const ExpertLayout &lay, const W4Rows &gate, const W4Row
       down.k != I)
     throw std::invalid_argument("mtp_pack_expert: matrices are not g128 [inter][hidden] / [hidden][inter]");
   const auto gq = gptq_qweight(gate), uq = gptq_qweight(up), dq = gptq_qweight(down);
-  k::pack_w4_gptq_cat(gq.data(), uq.data(), I, 2 * I, H, out + lay.gu_codes);
+  k::pack_w4_gptq_cat_s4(gq.data(), uq.data(), I, 2 * I, H, out + lay.gu_codes);
   k::pack_w4_gptq(dq.data(), H, I, out + lay.dn_codes);
   int64_t inexact = 0;
   auto put = [&](size_t off, float v) {

@@ -10,6 +10,7 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
+#include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 
 namespace xenithium::kernels {
@@ -72,7 +73,7 @@ sycl::event gate_up_both(sycl::queue &q, const MoeShape &s, int max_segs, const 
         esimd::simd<float, 8 * kW> gg0(0.f), gu0(0.f), gg1(0.f), gu1(0.f);
 #pragma unroll
         for (int jc = 0; jc < w4::kCalls; ++jc) {
-          const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::call_codes(rg, jc), bu = w4::call_codes(ru, jc);
+          const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::s4_call_codes(rg, jc), bu = w4::s4_call_codes(ru, jc);
           esimd::simd<bf16, 8 * w4::kKPerCall> at;
 #pragma unroll
           for (int r = 0; r < 8; ++r) at.template select<w4::kKPerCall, 1>(r * w4::kKPerCall) = ah0.template select<w4::kKPerCall, 1>(r * kGroup + jc * w4::kKPerCall);
@@ -200,40 +201,8 @@ sycl::event down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
 
 // ---- a work-group per block of <= kMoeBlkRows list rows of one expert ------------------------------------------------
 //
-// widen: one DPAS call's 128 code bytes -> the bf16 VNNI B operand (256 values; dword i = byte i's low / high nibble,
-// an adjacent k pair of one column). It is most of these kernels' instructions, so it runs on 32-bit lanes with bfn
-// instead of int -> float -> bf16 conversions and the strided moves of the odd halves, in 16-lane pieces (a whole
-// call's 32-bit temporaries would hold 8 GRF each):
-//  BIAS false: q - 8, exact. f32 bits 0x4B000000 | q are 2^23 + q, so minus 2^23 + 8 leaves q - 8 (the high nibble,
-//              read as 16 q, takes one mad by 1/16). A small integer's bf16 bits are its f32 bits >> 16, so the two
-//              halves join by shift and bfn. The same values as w4::call_codes, hence the same bits.
-//  BIAS true:  128 + q: the bf16 bits 0x4300 | q, a whole dword by or, shl and one bfn. The -8 leaves the operand: the
-//              chain starts from -136 x the row's sum of A over the chain's k (MoeShape:w4_bias).
-template <bool BIAS>
-inline esimd::simd<bf16, 2 * w4::kCallBytes> widen_call(esimd::simd<uint8_t, w4::kCallBytes> bytes) SYCL_ESIMD_FUNCTION {
-  using esimd::bfn_t;
-  constexpr int N = w4::kCallBytes;
-  esimd::simd<uint32_t, N> d;
-#pragma unroll
-  for (int c = 0; c < N / 16; ++c) {
-    const esimd::simd<uint32_t, 16> u = bytes.template select<16, 1>(c * 16);
-    if constexpr (!BIAS) {
-      const esimd::simd<uint32_t, 16> two23(0x4B000000u);
-      esimd::simd<uint32_t, 16> lb = esimd::bfn<(bfn_t::x & bfn_t::y) | bfn_t::z>(u, esimd::simd<uint32_t, 16>(0x0Fu), two23);
-      esimd::simd<uint32_t, 16> hb = esimd::bfn<(bfn_t::x & bfn_t::y) | bfn_t::z>(u, esimd::simd<uint32_t, 16>(0xF0u), two23);
-      esimd::simd<float, 16> lo = lb.template bit_cast_view<float>() - 8388616.f;  // 2^23 + 8
-      esimd::simd<float, 16> hi = hb.template bit_cast_view<float>() * 0.0625f - 524296.f;  // (2^23 + 16 q) / 16 - (2^19 + 8)
-      const esimd::simd<uint32_t, 16> lo16 = lo.template bit_cast_view<uint32_t>() >> 16;
-      d.template select<16, 1>(c * 16) =
-          esimd::bfn<(bfn_t::x & bfn_t::z) | bfn_t::y>(hi.template bit_cast_view<uint32_t>().read(), lo16, esimd::simd<uint32_t, 16>(0xFFFF0000u));
-    } else {
-      // ((u | K) & M) | ((u << 12) & ~M): the low nibble at bits 0-3, the high one at 16-19, K = two bf16 128.0
-      d.template select<16, 1>(c * 16) = esimd::bfn<(bfn_t::x & bfn_t::z) | (bfn_t::y & ~bfn_t::z)>(
-          esimd::simd<uint32_t, 16>(u | 0x43004300u), esimd::simd<uint32_t, 16>(u << 12), esimd::simd<uint32_t, 16>(0xFFF0FF0Fu));
-    }
-  }
-  return d.template bit_cast_view<bf16>();
-}
+// The int4 codes widen by w4::widen_call (tile/w4_widen.hpp): the gate|up codes from the s4 order, the down codes from
+// the nibble order.
 inline constexpr float kW4Bias = -(128.f + kW4Zero);  // BIAS: the operand is (q - 8) + 136
 
 // gate_up: TI threads (one per 16-column tile pair of this card's gate and up columns). Per KG 128-k groups the block's
@@ -299,8 +268,8 @@ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const ui
     }
 #pragma unroll
     for (int jc = 0; jc < w4::kCalls; ++jc) {
-      const esimd::simd<bf16, 2 * w4::kCallBytes> bg = widen_call<BIAS>(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
-      const esimd::simd<bf16, 2 * w4::kCallBytes> bu = widen_call<BIAS>(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+      const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::widen_call<BIAS, w4::CodeOrder::s4>(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+      const esimd::simd<bf16, 2 * w4::kCallBytes> bu = w4::widen_call<BIAS, w4::CodeOrder::s4>(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
       esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile * 2));
 #pragma unroll
       for (int rb = 0; rb < NRB; ++rb) {
@@ -421,8 +390,8 @@ inline void down_blk_body(int j, int n, int p0, int H, int I, int NP, int pg0, c
       esimd::simd<float, R * kW> s0(0.f), s1(0.f);
 #pragma unroll
       for (int jc = 0; jc < kJC; ++jc) {
-        const esimd::simd<bf16, 2 * kCB> bb0 = widen_call<false>(raw0.template select<kCB, 1>(jc * kCB));
-        const esimd::simd<bf16, 2 * kCB> bb1 = widen_call<false>(raw1.template select<kCB, 1>(jc * kCB));
+        const esimd::simd<bf16, 2 * kCB> bb0 = w4::widen_call<false>(raw0.template select<kCB, 1>(jc * kCB));
+        const esimd::simd<bf16, 2 * kCB> bb1 = w4::widen_call<false>(raw1.template select<kCB, 1>(jc * kCB));
         esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(static_cast<uint32_t>(((g * kJC + jc) * NRB) * kTile * 2));
 #pragma unroll
         for (int rb = 0; rb < NRB; ++rb) {
@@ -494,8 +463,8 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
 // x: int8 rows with one scale per (row, 128-k group) (row_quant_item). h: int8 list rows with one scale per (row,
 // segment), a segment = this card's k range cut at the down scales' 128-k group bounds (160 columns: two segments,
 // 4 + 1 or 1 + 4 pieces of 32; 320 columns: three, 4 + 4 + 2 or 2 + 4 + 4), so down sums a segment's 32-k pieces in
-// int32 and scales once per segment. The int4 codes become s4 DPAS operands by w4a8::to_s4 (a byte reorder and an
-// xor), not widened.
+// int32 and scales once per segment. The int4 codes are not widened: gate_up loads its stored s4 operands as they are
+// (pack.hpp w4_blocks_to_s4), down reorders its nibble-order codes per use by w4a8::to_s4 (hidden under its y stores).
 constexpr int kK8 = w4a8::kK8, kOp8 = w4a8::kOp8;
 constexpr int kSegPieces8 = kGroup / kK8;  // 32-k pieces in a full segment (one 128-k scale group)
 
@@ -548,8 +517,8 @@ inline void gate_up8_blk_body(int j, int n, int p0, int H, int I, int G, int k0,
     if (g % KG == 0 && g + KG < G)
 #pragma unroll
       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
-    esimd::simd<uint8_t, kW4BlockBytes> bg = w4a8::to_s4<4>(w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes));
-    esimd::simd<uint8_t, kW4BlockBytes> bu = w4a8::to_s4<4>(w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes));
+    esimd::simd<uint8_t, kW4BlockBytes> bg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes);
+    esimd::simd<uint8_t, kW4BlockBytes> bu = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes);
     const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + j * kW);
     const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (TI + j) * kW);
     const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kGu8Slot);

@@ -1,5 +1,6 @@
 // Xenithium · the decode MoE's optional CPU path for cold experts (moe_cpu.hpp).
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/pack.hpp"  // the gate|up codes' s4 order
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the rows a request can carry
 
 #include <immintrin.h>
@@ -80,7 +81,7 @@ void gu_tile_scalar(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *c
         float gs[R][kW] = {};
         for (int kp = 0; kp < kGroup / 2; ++kp)
           for (int n = 0; n < kW; ++n) {
-            const uint8_t b = c[kp * kW + n];
+            const uint8_t b = c[w4_s4_byte(2 * kp, n)] ^ kW4S4Flip;  // gate|up codes: the s4 order (pack.hpp)
             const float lo = static_cast<float>(static_cast<int>(b & 15) - 8), hi = static_cast<float>(static_cast<int>(b >> 4) - 8);
             for (int r = 0; r < R; ++r) {
               const uint16_t *x = xr[r] + g * kGroup + 2 * kp;
@@ -148,6 +149,14 @@ XEN_AVX512 inline __m512bh pairs512(const uint8_t *p, __m512i lut) {
   const __m512i idx = _mm512_or_si512(_mm512_and_si512(d, _mm512_set1_epi32(15)), _mm512_slli_epi32(_mm512_and_si512(d, _mm512_set1_epi32(0xf0)), 12));
   return reinterpret_cast<__m512bh>(_mm512_permutexvar_epi16(idx, lut));
 }
+// pairs512 of pair row kp of an s4-ordered block (the gate|up codes, pack.hpp w4_blocks_to_s4): the 64 bytes of rows
+// kp & ~3 .. kp | 3 are one dword per column, row kp in byte kp % 4; nibbles ^ 8 back to q. The same pairs.
+XEN_AVX512 inline __m512bh s4_pairs512(const uint8_t *block, int kp, __m512i lut) {
+  const __m512i w = _mm512_loadu_si512(block + (kp / 4) * 64);
+  const __m512i d = _mm512_xor_si512(_mm512_and_si512(_mm512_srli_epi32(w, 8 * (kp % 4)), _mm512_set1_epi32(0xff)), _mm512_set1_epi32(kW4S4Flip));
+  const __m512i idx = _mm512_or_si512(_mm512_and_si512(d, _mm512_set1_epi32(15)), _mm512_slli_epi32(_mm512_and_si512(d, _mm512_set1_epi32(0xf0)), 12));
+  return reinterpret_cast<__m512bh>(_mm512_permutexvar_epi16(idx, lut));
+}
 XEN_AVX512 inline __m512bh xpair512(const uint16_t *x) {
   int32_t v;
   std::memcpy(&v, x, 4);
@@ -177,7 +186,7 @@ XEN_AVX512 void gu_tile_512(const MoeCpuShape &s, const uint8_t *blob, const uin
       __m512 gg[R], gu[R];
       for (int r = 0; r < R; ++r) gg[r] = gu[r] = _mm512_setzero_ps();
       for (int kp = 0; kp < kGroup / 2; ++kp) {
-        const __m512bh bg = pairs512(cg + kp * kW, lut), bu = pairs512(cu + kp * kW, lut);
+        const __m512bh bg = s4_pairs512(cg, kp, lut), bu = s4_pairs512(cu, kp, lut);
         for (int r = 0; r < R; ++r) {
           const __m512bh xp = xpair512(xr[r] + g * kGroup + 2 * kp);
           gg[r] = _mm512_dpbf16_ps(gg[r], bg, xp);
@@ -241,6 +250,20 @@ XEN_AVX2 inline void codes256(const uint8_t *p, __m256 *lo, __m256 *hi) {  // co
   hi[0] = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(d0, 4)), eight);
   hi[1] = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(d1, 4)), eight);
 }
+// codes256 of pair row kp of an s4-ordered block (the gate|up codes): row kp is byte kp % 4 of each column's dword in
+// the 64 bytes at (kp / 4) * 64; nibbles ^ 8 back to q. The same values.
+XEN_AVX2 inline void s4_codes256(const uint8_t *block, int kp, __m256 *lo, __m256 *hi) {
+  const __m256 eight = _mm256_set1_ps(8.f);
+  const __m256i byte = _mm256_set1_epi32(0xff), flip = _mm256_set1_epi32(kW4S4Flip), m = _mm256_set1_epi32(15);
+  const __m128i shift = _mm_cvtsi32_si128(8 * (kp % 4));
+  const uint8_t *p = block + (kp / 4) * 64;
+  const __m256i d0 = _mm256_xor_si256(_mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)), shift), byte), flip);
+  const __m256i d1 = _mm256_xor_si256(_mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 32)), shift), byte), flip);
+  lo[0] = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(d0, m)), eight);
+  lo[1] = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(d1, m)), eight);
+  hi[0] = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(d0, 4)), eight);
+  hi[1] = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(d1, 4)), eight);
+}
 XEN_AVX2 inline __m256 bcast_bf(uint16_t v) { return _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(static_cast<uint32_t>(v) << 16))); }
 XEN_AVX2 inline void scale256(const uint16_t *p, __m256 *s) {
   s[0] = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p)));
@@ -258,7 +281,7 @@ XEN_AVX2 void gu_part_256(const MoeCpuShape &s, const uint8_t *blob, const uint1
     for (int r = 0; r < R; ++r) gs[r][0] = gs[r][1] = _mm256_setzero_ps();
     for (int kp = 0; kp < kGroup / 2; ++kp) {
       __m256 lo[2], hi[2];
-      codes256(c + kp * kW, lo, hi);
+      s4_codes256(c, kp, lo, hi);
       for (int r = 0; r < R; ++r) {
         const uint16_t *x = xr[r] + g * kGroup + 2 * kp;
         const __m256 xa = bcast_bf(x[0]), xb = bcast_bf(x[1]);
