@@ -814,6 +814,14 @@ void Model::qsa_invalidate_snapshots(int slot,int64_t retained) {
   if(!qsa_resident_snapshots()) return;
   for(auto &r:snaps_) if(r.used && r.qsa_owner==slot && r.pos>retained) r.qsa_owner=-1;
 }
+bool Model::kv_fork_shares() const { return opt_.kv_share && kvp_.shared(); }
+bool Model::prefix_tracked(int slot,int id) const {
+  if(!trained_qsa3_) return true;
+  if(id<0) return qsa_covered_.at(static_cast<size_t>(slot))>=0 && qsa_covered_.at(static_cast<size_t>(slot))==position(slot);
+  const SnapRec &r=snaps_.at(static_cast<size_t>(id));
+  // the same proof snap_restore accepts (a fork also needs XEN_QSA_RESIDENT_FORK_COPY=1)
+  return r.used && qsa_resident_snapshots() && r.qsa_owner==slot && r.pos>0 && r.pos%k::kQsaPage==0 && r.rope_delta==0;
+}
 void Model::reset_slot(int s) {
   if(trained_qsa3_) {qsa_covered_[s]=-1;qsa_invalidate_snapshots(s);}
   for (size_t c = 0; c < cards_.size(); ++c) {
@@ -1506,13 +1514,17 @@ void Model::snap_fork(int dst, int src, int id) {
   const bool qsa_fork=copy_qsa && qsa_resident_snapshots() && trained_qsa3_ && snap.qsa_owner==src &&
       snap.pos>0 && snap.pos%k::kQsaPage==0 && snap.rope_delta==0;
   const int n = model::KvPages::pages_for(snap.pos);
-  if (kvp_.held_pages(src) < n || kvp_.held_pages(dst) < n) throw std::logic_error("qwen35 model: a fork needs the snapshot's pages on both slots");
+  // (dst may hold fewer pages when they are shared below: kv_fork_shares, BatchConfig::prefix_fork_unshared)
+  if (kvp_.held_pages(src) < n || (kvp_.held_pages(dst) < n && !kv_fork_shares()))
+    throw std::logic_error("qwen35 model: a fork needs the snapshot's pages on both slots");
   if (mtp_) mtp_->settle(*head_, src, std::numeric_limits<int64_t>::max());  // the source's deferred drafter KV rows written
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
   // the pages below the snapshot (a page boundary: neither slot writes there again; kv_cow copies a page either one is
   // about to write) are shared, not copied (ModelOptions::kv_share)
   if (opt_.kv_share && kvp_.share(dst, src, n)) {
     kv_upload();
+  } else if (kvp_.held_pages(dst) < n) {
+    throw std::logic_error("qwen35 model: a fork onto a slot without the snapshot's pages could not share them");
   } else {
     std::vector<int32_t> pairs(2 * static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
