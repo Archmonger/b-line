@@ -289,6 +289,14 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (opt.kv == k::QsaKv::i8v4 && (cfg_.flint || cfg_.llama() || cfg_.head_dim != 256 || cfg_.q_heads / cfg_.kv_heads != 6))
     throw std::invalid_argument("qwen35 model: int8-v4 KV (4-bit V) is built for the dense 27B's attention (6 q heads per kv head, head_dim 256)");
   attn_ = AttnSet::from(*dense_, cfg_, C, opt.kv);
+  {
+    const char *e = std::getenv("XEN_KV_VROT");
+    const bool vrot = opt.kv_vrot || (e && e[0] == '1');
+    if (vrot && opt.kv != k::QsaKv::i8v4) throw std::invalid_argument("qwen35 model: the rotated V (int8-v4h, XEN_KV_VROT) is int8-v4's");
+    attn_.shape.v_rot = vrot;
+    opt_.kv_vrot = vrot;
+    if (vrot) std::fprintf(stderr, "qwen35 model: KV int8-v4h: V rotated per 32-dim block (H32 / sqrt 32) before its int4 codes\n");
+  }
   apply_a8_keep(opt_.prefill_a8_keep);  // 
   const int H = cfg_.hidden, L = cfg_.layers;
   // with DFlash a verify carries up to 8 rows of one sequence: the GDN's pending logs hold 8 rows
