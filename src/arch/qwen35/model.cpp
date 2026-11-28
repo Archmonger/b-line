@@ -809,6 +809,22 @@ bool qsa_resident_snapshots() {
   }();
   return enabled;
 }
+// XEN_QSA_RESIDENT_KEEP (default on, =0 off): a broken prefill call (prefill_abort: a cancel or preemption between a split
+// call's parts) and a restore of an untracked snapshot drop the resident proof of the slot's snapshots ABOVE the position
+// the slot writes from only (as kv_trim does). Below it neither wrote a complete index group (nor a KV page): those
+// snapshots still hold. Off: every snapshot of the slot loses it (the conversation then runs untracked, dense, from its
+// next turn on).
+bool qsa_resident_keep() {
+  static const bool on=!std::getenv("XEN_QSA_RESIDENT_KEEP") || std::string_view(std::getenv("XEN_QSA_RESIDENT_KEEP"))!="0";
+  return on;
+}
+// XEN_QSA_TRACK_SHORT (default on, =0 off): a fresh prompt of any length starts the selector's index at token 0 (off: only
+// prompts past kTrainedQsaShort; a conversation that starts shorter then never gets one and verifies densely at any length
+// later). The route is unchanged below kTrainedQsaShort (dense); the index only follows the sequence.
+bool qsa_track_short() {
+  static const bool on=!std::getenv("XEN_QSA_TRACK_SHORT") || std::string_view(std::getenv("XEN_QSA_TRACK_SHORT"))!="0";
+  return on;
+}
 }
 void Model::qsa_invalidate_snapshots(int slot,int64_t retained) {
   if(!qsa_resident_snapshots()) return;
@@ -1434,7 +1450,7 @@ void Model::snap_restore(int slot, int id) {
     // never overwritten since the aligned snapshot was recorded, qualify.
     const bool retained=qsa_resident_snapshots() && r.qsa_owner==slot && r.pos>0 &&
         r.pos%k::kQsaPage==0 && r.rope_delta==0;
-    qsa_invalidate_snapshots(slot,retained?r.pos:-1);
+    qsa_invalidate_snapshots(slot,retained || qsa_resident_keep()?r.pos:-1);
     qsa_covered_[slot]=retained?r.pos:-1;
     if(qsa_resident_snapshots())
       std::fprintf(stderr,"QSA_RESIDENT_RESTORE id=%d slot=%d pos=%lld retained=%d\n",id,slot,static_cast<long long>(r.pos),int(retained));
@@ -1580,7 +1596,7 @@ void Model::note_prompt(int slot,int64_t total,int64_t restored) {
   if(!trained_qsa3_) return;
   // A fresh long prompt starts the index at token 0. A resumed/restored
   // request has no proof of coverage, even if it reuses the same slot ID.
-  const bool fresh=restored==0 && position(slot)==0 && total>kTrainedQsaShort;
+  const bool fresh=restored==0 && position(slot)==0 && (total>kTrainedQsaShort || (qsa_track_short() && total>0));
   const bool retained=qsa_resident_snapshots() && restored>0 && restored%k::kQsaPage==0 &&
       restored==position(slot) && qsa_covered_.at(slot)==restored;
   qsa_covered_.at(slot)=fresh?0:retained?restored:-1;
@@ -3399,8 +3415,14 @@ bool Model::prefill_advance(int layers) { return pf_step(layers); }
 void Model::prefill_abort() {
   if (!pf_.active) return;
   if(trained_qsa3_) {
-    qsa_covered_[pf_.slot]=-1;qsa_invalidate_snapshots(pf_.slot);
-    for(const auto &sg:pf_.segs){qsa_covered_[sg.slot]=-1;qsa_invalidate_snapshots(sg.slot); }
+    // the call wrote from its first row on (keys of this chunk, the open group there): XEN_QSA_RESIDENT_KEEP keeps the
+    // proof of the snapshots at or below that position
+    const bool keep=qsa_resident_keep();
+    int64_t from=-1;  // pf_.slot's first written position (-1: unknown, every snapshot)
+    if(keep && pf_.segs.empty()) from=pf_.slot==slot_?pos_:seqs_[static_cast<size_t>(pf_.slot)].pos;  // (pos_ moves at the call's end)
+    if(keep) for(const auto &sg:pf_.segs) if(sg.slot==pf_.slot) from=sg.pos;
+    qsa_covered_[pf_.slot]=-1;qsa_invalidate_snapshots(pf_.slot,from);
+    for(const auto &sg:pf_.segs){qsa_covered_[sg.slot]=-1;qsa_invalidate_snapshots(sg.slot,keep?sg.pos:-1); }
   }
   pf_wait_pending();
   for (size_t c = 0; c < cards_.size(); ++c) {
