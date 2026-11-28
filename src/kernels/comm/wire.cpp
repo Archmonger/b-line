@@ -753,7 +753,6 @@ constexpr int kOwnerShareWideRows = 17;  // 256 words per item from here
 
 // ---- the copy path (wire.hpp) ----
 class OwnerCopyFlagK;
-class OwnerCopyWaitK;
 class OwnerCopyTakeK;
 template <int COLS>
 class OwnerSumCopyK;
@@ -775,43 +774,51 @@ sycl::event owner_copy_flag(sycl::queue &q, int card, const OwnerFlags &fl) {
     esimd::block_store<uint32_t, 16>(l2, v, kLineUc);
   });
 }
-// One item: until the three other cards' lines here hold this card's own send count (its flag launch is ahead of this
-// one on its queue), i.e. their rows have landed. A timed-out wait sets *error. (A wait of one item per row was 50 %
-// of a step slower: the fenced polls of hundreds of items.)
-sycl::event owner_copy_wait(sycl::queue &q, int card, const OwnerFlags &fl, uint32_t *error, uint64_t wait_cycles) {
-  const uint32_t *lines = fl.lines[static_cast<size_t>(card)];
-  const uint32_t *sent = fl.count;
-  return q.parallel_for<OwnerCopyWaitK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
-    const uint32_t x = esimd::block_load<uint32_t, 16>(sent)[0];
-    const uint64_t t0 = esimd::rdtsc();
-    bool timed_out = false;
-    for (int s = 0; s < kWireCardsMax; ++s) {
-      if (s == card) continue;
-      esimd::simd<uint32_t, 16> v = esimd::block_load<uint32_t, 16>(lines + 16 * s, kLineUc);
-      while (v[0] != x && !timed_out) {
-        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-        v = esimd::block_load<uint32_t, 16>(lines + 16 * s, kLineUc);
-        if (v[0] != x && esimd::rdtsc() - t0 > wait_cycles) {
-          error[0] = 1u;
-          timed_out = true;
-        }
-      }
+// The copy path's wait, inside the launch that reads the arrived rows (the share's take, the sum): each work-group
+// waits for itself until this card's flag lines (one 64-byte line per source card) hold `want` - this card's own send
+// count, so the sources' rows have landed - for every source in `from` (bit s = card s). One load of the four lines
+// through L2 with a short backoff, as the prefill consumers poll (split::wait_flag_line_quad): a peer's store into this
+// card's memory lands in L2, so the lines held there update, and polls that stay in L2 keep hundreds of polling
+// work-groups off the memory. (A one-item wait launch ahead of the reader cost ~2 us a call in the step: its launch,
+// its fenced polls past L2, and the reader's launch only after it.) A timed-out wait sets *error.
+inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t want, uint64_t wait_cycles, uint32_t *error) SYCL_ESIMD_FUNCTION {
+  constexpr int kWords = static_cast<int>(kOwnerCopyLineBytes / sizeof(uint32_t)), kLineWords = kWords / kWireCardsMax;
+  auto arrived = [&](esimd::simd<uint32_t, kWords> v) SYCL_ESIMD_FUNCTION {
+    bool all = true;
+#pragma unroll
+    for (int s = 0; s < kWireCardsMax; ++s) all = all && (((from >> s) & 1u) == 0 || v[kLineWords * s] == want);
+    return all;
+  };
+  const uint64_t t0 = esimd::rdtsc();
+  esimd::simd<uint32_t, kWords> v = esimd::block_load<uint32_t, kWords>(lines, split::kPeerLd);
+  while (!arrived(v)) {
+    const uint64_t t1 = esimd::rdtsc();
+    while (esimd::rdtsc() - t1 < split::kQuadPollBackoff) {
     }
-  });
+    v = esimd::block_load<uint32_t, kWords>(lines, split::kPeerLd);
+    if (!arrived(v) && esimd::rdtsc() - t0 > wait_cycles) {
+      error[0] = 1u;
+      break;
+    }
+  }
 }
 void check_flags(const OwnerFlags &fl, const char *who) {
   for (const uint32_t *l : fl.lines)
     if (!l) throw std::invalid_argument(std::string(who) + ": the copy path needs every card's flag lines");
 }
-// The share's take: the other owners' rows of buf, read past L1 and stored back (one item per row and KiB), so the
-// rows are this card's own writes for every later reader, and warm for the next launch.
-sycl::event owner_copy_take(sycl::queue &q, int card, int rows, size_t row_bytes, void *buf, uint32_t zero) {
+// The share's take: each item waits for its row's owner (wait_copy_sources), then reads the row's KiB past L1 and
+// stores it back (one item per row and KiB of the other owners' rows), so the rows are this card's own writes for every
+// later reader, and warm for the next launch.
+sycl::event owner_copy_take(sycl::queue &q, int card, int rows, size_t row_bytes, void *buf, const OwnerFlags &fl, uint32_t *error, uint64_t wait_cycles) {
   constexpr size_t kPiece = 1024;
   const RowRange own = owner_rows(card, rows);
   auto *base = static_cast<uint8_t *>(buf);
+  const uint32_t *lines = fl.lines[static_cast<size_t>(card)], *sent = fl.count;
+  const uint32_t zero = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument, unknown to the compiler
   return q.parallel_for<OwnerCopyTakeK>(sycl::nd_range<2>({static_cast<size_t>(rows), row_bytes / kPiece}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0));
     if (r >= own.lo && r < own.hi) return;
+    wait_copy_sources(lines, 1u << row_owner(r, rows), esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);
     uint32_t *at = reinterpret_cast<uint32_t *>(base + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(it.get_global_id(1)) * kPiece);
     esimd::simd<uint32_t, 64> v[4];
 #pragma unroll
@@ -832,8 +839,7 @@ sycl::event share_copy(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerSh
   const size_t at = static_cast<size_t>(own.lo) * static_cast<size_t>(n), bytes = static_cast<size_t>(own.rows()) * row_bytes;
   for (int k = 1; k < kWireCardsMax; ++k) q.memcpy(cp.buf[static_cast<size_t>((card + k) % kWireCardsMax)] + at, buf + at, bytes);
   owner_copy_flag(q, card, cp.flags);
-  owner_copy_wait(q, card, cp.flags, share.error, share.wait_cycles);
-  return owner_copy_take(q, card, rows, row_bytes, buf, static_cast<uint32_t>(rows < 0));
+  return owner_copy_take(q, card, rows, row_bytes, buf, cp.flags, share.error, share.wait_cycles);
 }
 
 // The owner sum by copies. recv: [parity][source card][the owner's row][n].
@@ -852,15 +858,19 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
     q.memcpy(cp.recv[static_cast<size_t>(d)] + sum_copy_at(parity, card, n), part + static_cast<size_t>(theirs.lo) * n, static_cast<size_t>(theirs.rows()) * n * sizeof(float));
   }
   owner_copy_flag(q, card, cp.flags);
-  owner_copy_wait(q, card, cp.flags, wire.error, wire.wait_cycles);
   const RowRange own = owner_rows(card, rows);
   const float *rv = cp.recv[static_cast<size_t>(card)] + sum_copy_at(parity, 0, n);
   const float *mine = part + static_cast<size_t>(own.lo) * n;
   bf16 *o = out + static_cast<size_t>(own.lo) * n;
   const size_t src_stride = static_cast<size_t>(kOwnerRowsMax) * n;
+  const uint32_t *lines = cp.flags.lines[static_cast<size_t>(card)], *sent = cp.flags.count;
+  const unsigned others = ((1u << kWireCardsMax) - 1u) & ~(1u << card);
+  uint32_t *error = wire.error;
+  const uint64_t wait_cycles = wire.wait_cycles;
   const uint32_t zero = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument, unknown to the compiler
   return q.parallel_for<OwnerSumCopyK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(own.rows()), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const size_t at = it.get_global_id(0) * static_cast<size_t>(n) + it.get_global_id(1) * COLS;  // (the owner's row, chunk)
+    wait_copy_sources(lines, others, esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);  // every source's rows
 #pragma unroll
     for (int c = 0; c < COLS / kCols; ++c) {
       esimd::simd<float, kCols> p[kWireCardsMax];
@@ -886,7 +896,7 @@ sycl::event owner_share(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerS
   if (rows < kOwnerMinRows || rows > kM || n < 128 || n % 128) throw std::invalid_argument("owner_share: rows 4..kPairRows (32), n % 128 == 0");
   if (!share.mail.complete() || !share.error)
     throw std::invalid_argument("owner_share: the mailbox needs its card in 0..3 (got " + std::to_string(share.mail.card) + "), every card's inbox and an error word");
-  if (share.copy.on() && rows >= kOwnerCopyMinRows && n % 512 == 0) return share_copy(q, rows, n, buf, share);  // (its take: rows of whole KiB)
+  if (share.copy.on() && rows >= kOwnerShareCopyMinRows && n % 512 == 0) return share_copy(q, rows, n, buf, share);  // (its take: rows of whole KiB)
   const int p = parity & 1;
   if (rows >= kOwnerShareWideRows && n % 512 == 0) return share_rows<256>(q, rows, n, buf, share, p);
   if (n % 256 == 0) return share_rows<128>(q, rows, n, buf, share, p);

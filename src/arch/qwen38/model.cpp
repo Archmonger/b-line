@@ -1641,13 +1641,21 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
 // lm_head, the MTP layer and the probes read every row on every card). Each row runs the same kernels on the same
 // values in the same order: the same bits.
 // The mode is a function of the step's rows alone, so a step graph's key does not change, and a recorded graph
-// replays every launch: below kernels::kOwnerCopyMinRows rows each is a mailbox kernel (its words are their own flags),
-// from there the sums and the mixers' shares go by peer copies whose flags count in device words (the copy path,
-// comm/wire.hpp: -0.7 % of a 24-row step, -1.2 % of a 32-row one, -3.1 % of a 64-row one).
+// replays every launch: below kernels::kOwnerCopyMinRows rows (a sum) / kOwnerShareCopyMinRows rows (a share) each is a
+// mailbox kernel (its words are their own flags), from there the sums and every share go by peer copies whose flags
+// count in device words (the copy path, comm/wire.hpp: -0.7 % of a 24-row step, -1.2 % of a 32-row one, -3.1 % of a
+// 64-row one).
 namespace {
 // The residual streams' mailbox carries two messages a step: before the PLE block and after the final mixer.
 constexpr int kDecResParityPle = 0, kDecResParityEnd = 1;
 static_assert(kDecOwnerMinRows >= k::kOwnerMinRows, "a step by owner needs a row for every card");
+// `share` with its copy path's buffers named (card d's is buf_of(d)): a share by copies writes into every card's buffer.
+template <class BufOf>
+k::OwnerShare share_into(k::OwnerShare share, int cards, BufOf buf_of) {
+  if (share.copy.on())
+    for (int d = 0; d < cards; ++d) share.copy.buf[static_cast<size_t>(d)] = buf_of(d);
+  return share;
+}
 }  // namespace
 struct Model::DecMixer {
   const bf16 *block = nullptr;              // the previous module's sum the mixer combines (null: none pending)
@@ -1706,10 +1714,18 @@ void Model::dec_owner_init() {
     }
     return fl;
   };
-  // The mixer outputs' shares. The buffers are named per call (dec_mixer). Writing into a peer's buffer is safe by the
-  // step's order: a card's next share into xa (xm) follows its attention (MoE) owner sum of the layer, which needs every
-  // peer's partials, and a peer sends those after its kernels that read xa (xm).
-  for (k::OwnerShare Card::Own::*use : {&Card::Own::xa, &Card::Own::xm}) {
+  // Every share's copy path: the mixer outputs xa / xm, the final mixer's output, the residual streams and the drafter
+  // features. The buffers are named per call (share_into). Writing into a peer's buffer is safe by the step's order,
+  // which puts an owner sum - it completes only after every peer sent its partials, i.e. ran its readers of the buffer
+  // that come before that sum - between two shares into one buffer:
+  //   xa (xm)  a card's next share into it follows its attention (MoE) owner sum of the layer, and a peer sends those
+  //            partials after its kernels that read xa (xm);
+  //   ya       a drafter feature (dec_feature) is read by its capture before the layer's attention sum, and the next
+  //            feature is layers later;
+  //   res      the share before the PLE block is read by every card's PLE launch, ahead of the next layer's sums; the
+  //            share at the step's end is read by the head and the drafter, ahead of the next step's first sums;
+  //   out      the final mixer's output, read by lm_head, ahead of the next step's first sums.
+  for (k::OwnerShare Card::Own::*use : {&Card::Own::xa, &Card::Own::xm, &Card::Own::out, &Card::Own::res, &Card::Own::feat}) {
     const auto fl = flags();
     for (int c = 0; c < nc_; ++c) (cards_[static_cast<size_t>(c)]->own.*use).copy.flags = fl[static_cast<size_t>(c)];
   }
@@ -1735,11 +1751,9 @@ k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
   if (!dec_by_owner(rows)) return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
-  k::OwnerShare share = *m.share;
-  if (share.copy.on()) {  // the copy path's buffers: every card's xa, or every card's xm
-    const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
-    for (int d = 0; d < nc_; ++d) share.copy.buf[static_cast<size_t>(d)] = xa ? cards_[static_cast<size_t>(d)]->xa : cards_[static_cast<size_t>(d)]->xm;
-  }
+  // the copy path's buffers: every card's xa, or every card's xm
+  const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
+  const k::OwnerShare share = share_into(*m.share, nc_, [&](int d) { return xa ? cards_[static_cast<size_t>(d)]->xa : cards_[static_cast<size_t>(d)]->xm; });
   e.up = k::owner_share(q, rows, cfg_.hidden, m.out, share, m.parity);
   return e;
 }
@@ -1749,7 +1763,11 @@ sycl::event Model::dec_ple_combine(int c, int rows, const bf16 *block) {
   auto &st = head_->state(c);
   if (!dec_by_owner(rows)) return k::hc_combine(q, hs_.shape, rows, st, block);
   k::hc_combine_at(q, hs_.shape, k::owner_rows(c, rows), st, block);
-  return k::owner_share(q, rows, hs_.shape.width(), st.residual(), cards_[static_cast<size_t>(c)]->own.res, kDecResParityPle);
+  // the combine flipped this card's residual buffer; every card's flips in the same order, so a peer's buffer of the
+  // same index is the one its own combine leaves current
+  const int cur = st.cur;
+  const k::OwnerShare res = share_into(cards_[static_cast<size_t>(c)]->own.res, nc_, [&](int d) { return head_->state(d).res[cur]; });
+  return k::owner_share(q, rows, hs_.shape.width(), st.residual(), res, kDecResParityPle);
 }
 
 void Model::dec_feature(int c, int rows, int feature) {
@@ -1765,7 +1783,7 @@ void Model::dec_feature(int c, int rows, int feature) {
   const int H = cfg_.hidden;
   const k::RowRange own = k::owner_rows(c, rows);
   k::df_mean_cols(q, own.rows(), res + static_cast<size_t>(own.lo) * hs_.shape.width(), hs_.shape.streams, H, 0, K.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
-  k::owner_share(q, rows, H, K.ya, K.own.feat, feature);
+  k::owner_share(q, rows, H, K.ya, share_into(K.own.feat, nc_, [&](int d) { return cards_[static_cast<size_t>(d)]->ya; }), feature);
   dflash_->capture(c, q, feature, K.ya, rows, dflash_->step_features(c));
 }
 
@@ -1779,8 +1797,9 @@ void Model::dec_final_mix(int rows) {
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     const Card &K = *cards_[static_cast<size_t>(c)];
-    k::owner_share(q, rows, cfg_.hidden, head_->card(c).out, K.own.out, 0);
-    k::owner_share(q, rows, hs_.shape.width(), head_->residual(c), K.own.res, kDecResParityEnd);
+    const int cur = head_->state(c).cur;  // every card's final mixer is submitted: the same residual buffer on all
+    k::owner_share(q, rows, cfg_.hidden, head_->card(c).out, share_into(K.own.out, nc_, [&](int d) { return head_->card(d).out; }), 0);
+    k::owner_share(q, rows, hs_.shape.width(), head_->residual(c), share_into(K.own.res, nc_, [&](int d) { return head_->state(d).res[cur]; }), kDecResParityEnd);
   }
 }
 

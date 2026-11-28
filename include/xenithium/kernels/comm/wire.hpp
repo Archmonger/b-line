@@ -73,11 +73,13 @@ struct OwnerMail {
 };
 
 // ---- the copy path of the owner sums and shares ---------------------------------------------------------------------
-// From kOwnerCopyMinRows rows an exchange moves faster as copies than through a mailbox (512-byte stores per item):
-// a card copies the rows another card needs straight into that card's memory (three peer copies on its queue), one
-// launch then stores its send count to its flag line on each of them, and one one-item launch waits until this
-// card's three lines hold its own send count (every card sends once per exchange of a use, so the counts agree). The
-// count is a device word, so a recorded step replays the launches; the lines are mailbox memory.
+// From kOwnerCopyMinRows rows (a sum) or kOwnerShareCopyMinRows rows (a share) an exchange moves faster as copies than
+// through a mailbox (512-byte stores per item): a card copies the rows another card needs straight into that card's
+// memory (three peer copies on its queue), then one launch stores its send count to its flag line on each of them
+// (every card sends once per exchange of a use, so the counts agree). The launch that reads the arrived rows - the sum,
+// or the share's take - waits in each work-group until the lines it needs hold this card's own send count, polling
+// them through L2 (a separate one-item wait launch ahead of it cost ~2 us a call). The count is a device word, so a
+// recorded step replays the launches; the lines are mailbox memory.
 // Rows that arrived through the link are not in this card's L1 caches' view (a core may still hold the bytes it read
 // there before): a kernel reads them past L1 once - the sum itself, or the share's take launch, which stores them
 // back so every later reader sees them.
@@ -86,8 +88,11 @@ struct OwnerFlags {  // one use's
   uint32_t *count = nullptr;  // this card: kOwnerCopyCountBytes of device memory, zeroed once (its sends)
   bool on() const { return count != nullptr; }
 };
-// Measured in the step: 16 rows +0.2 %, 20 rows -0.3 %, 24 rows -0.7 %, 28 rows -1.2 %, 64 rows -3.1 %.
+// Measured in the step (sums and shares together): 16 rows +0.2 %, 20 rows -0.3 %, 24 rows -0.7 %, 28 rows -1.2 %, 64
+// rows -3.1 %. With the waits inside the readers, sums by copies at 20 rows still gain nothing (+0.1 %), shares by
+// copies gain from 12 rows (-0.3 % at 12, -0.8 % at 16, -1.1 % at 20 rows; at 8 rows they lose).
 inline constexpr int kOwnerCopyMinRows = 24;
+inline constexpr int kOwnerShareCopyMinRows = 12;
 inline constexpr size_t kOwnerCopyLineBytes = kWireCardsMax * 64, kOwnerCopyCountBytes = 64;
 // A share by copies. The owner writes its rows into the same rows of every other card's buffer, so the caller's order
 // must keep a card from writing while a peer still reads the last share: between two shares into one buffer every card
@@ -146,7 +151,7 @@ struct OwnerShare {
   OwnerMail mail;             // inboxes of owner_share_words(n_max) each
   uint32_t *error = nullptr;  // device word, 1 after a timed-out wait
   uint64_t wait_cycles = 2800000000ull;
-  OwnerCopy copy{};           // on: shares of kOwnerCopyMinRows rows and more go by copies (the mailbox is not touched)
+  OwnerCopy copy{};           // on: shares of kOwnerShareCopyMinRows rows and more go by copies (the mailbox is not touched)
 };
 // buf bf16 [rows][n] on every card: this card's own rows (owner_rows) go to the other cards, their rows arrive in buf.
 // rows kOwnerMinRows..kPairRows, n % 128 == 0. parity: alternate per call on the same mailbox (or leave a sum between two

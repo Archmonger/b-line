@@ -433,9 +433,10 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
 // on one parity (as the model's once-a-step mailboxes use it); row counts with unequal owners (5, 9, 30); n 2,560 and
 // 10,240 (the widest items), 1,152 (the share's narrowest) and 1,088 (the sum's narrowest; no share: n % 128). Row
 // counts under kOwnerMinRows, the bf16 / int8 wires and an incomplete mailbox are refused.
-// The copy path (OwnerSumCopy / OwnerCopy on the same wires): the same checks from kOwnerCopyMinRows rows (24) up to
-// kPairRows, where the sums and shares go by peer copies (the widths it does not take fall back to the mailbox), and
-// below it (16, 23), where the mailbox still runs with the copy path armed.
+// The copy path (OwnerSumCopy / OwnerCopy on the same wires): the same checks from kOwnerShareCopyMinRows rows (12;
+// the sums from kOwnerCopyMinRows, 24) up to kPairRows, where the shares and sums go by peer copies (the widths it does
+// not take fall back to the mailbox) and the reading launch waits for the flags itself, and below them (11 rows; the
+// sums at 12-23), where the mailbox still runs with the copy path armed.
 static void test_owner(const xenithium::l0::Loader &loader) {
   constexpr int kC = 4, kNMax = 10240, kCalls = 3;
   constexpr uint16_t kSentinel = 0x1234;
@@ -508,9 +509,9 @@ static void test_owner(const xenithium::l0::Loader &loader) {
   for (const bool with_copy : {false, true})
   for (const bool same_parity : {false, true})
     for (const int n : {2560, 10240, 1152, 1088})
-      for (const int rows : {4, 5, 8, 9, 16, 17, 23, 24, 30, 32, 33, 47, 48, 63, 64}) {
-        // armed: the mailbox still runs below kOwnerCopyMinRows (16, 23), the copies from it (24 .. 64)
-        if (with_copy ? rows != 16 && rows < 23 : rows > 32 || rows == 23 || rows == 24) continue;
+      for (const int rows : {4, 5, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 33, 47, 48, 63, 64}) {
+        // armed: the mailbox still runs below the copy thresholds (11; the sums at 12 .. 23), the copies from them
+        if (with_copy ? rows < 11 : rows > 32 || rows == 11 || rows == 12 || rows == 23 || rows == 24) continue;
         copy = with_copy;
         size_t bad_sum = 0, touched = 0, bad_share = 0;
         for (int call = 0; call < kCalls; ++call) {
