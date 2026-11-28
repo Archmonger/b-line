@@ -1,6 +1,6 @@
 // Xenithium · the GDN decode core's 16-row tree instances: one
 // sequence's 16-row draft tree (DSpine's whole block) and the step after one (a replay of up to 16 rows). In the 256-GRF
-// library beside the 8-row instances. Every saved state of a tree goes to GdnState:tree_S (the stage and conv rows of
+// library. Every saved state of a tree goes to GdnState:tree_S (the stage and conv rows of
 // 16 + 16 rows fill the shared local memory).
 #include "linear_attention/gdn_core.hpp"
 

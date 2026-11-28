@@ -16,7 +16,8 @@ namespace {
 
 using namespace gdn_detail;
 
-// The core for this call: 4-row segments here (128 GRF), 8-row segments or an 8-row log in the 256-GRF library.
+// The core for this call: 4-row segments here, 8-row segments or an 8-row log in gdn_core8.cpp (both 128 GRF), past 8
+// rows the 16-row tree core (the 256-GRF library).
 template <bool SWISH>
 sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                         bf16 *core_out) {
@@ -44,7 +45,7 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
                      const GdnScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkvz_ks, int out_ks) {
   // A step carries up to 8 rows (rows.hpp), but one sequence's segment at most kGdnRows: the core is
   // per (value head, segment) and stages 2 x kGdnRows rows.
-  // A segment holds up to GdnState:log_rows rows (4, or 8 with an 8-row log: the 256-GRF core)
+  // A segment holds up to GdnState:log_rows rows (4, or 8 with an 8-row log: the 8-row core)
   if (st.log_rows != kGdnRows && st.log_rows != kGdnMaxRows && st.log_rows != kGdnWideRows) throw std::invalid_argument("gdn_decode: log_rows 4, 8 or 16");
   // a 16-row log's segments / replays past 8 rows run the 16-row tree core: records only
   if (st.log_rows == kGdnWideRows && (!st.seg || !st.tree_S)) throw std::invalid_argument("gdn_decode: a 16-row log runs on records with tree_S");

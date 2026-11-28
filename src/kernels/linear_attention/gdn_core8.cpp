@@ -1,5 +1,8 @@
 // Xenithium · the GDN decode core's 8-row instances (an 8-row verify of one sequence for the DFlash 2
-// drafter). In the 256-GRF library: x rows, a / b accumulators and the 16 staged rows outgrow 128 GRF.
+// drafter, its draft trees, and every step after an accept of more than 4 rows). Compiled at 128 GRF with the other
+// static kernels: the staged rows live in shared local memory and nothing spills. A 256-GRF instance would sit between
+// the GDN projections' 128-GRF launches in every GDN layer and pay a register-file switch on both sides, and from three
+// segments its grid (32 items per segment and value head) outgrows the threads a 256-GRF card holds at once.
 #include "linear_attention/gdn_core.hpp"
 
 namespace xenithium::kernels::gdn_detail {

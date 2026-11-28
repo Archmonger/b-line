@@ -42,7 +42,7 @@ using gdn_bf16 = sycl::ext::oneapi::bfloat16;
 
 inline constexpr int kGdnRows = 4;  // rows per sequence in a step (a step: up to kMaxRows in segments of <= 4)
 // (the DFlash 2 drafter's 8-row verify): a state whose pending logs hold 8 rows (GdnState:log_rows)
-// takes segments of up to 8 rows (the 8-row core instances, compiled at 256 GRF).
+// takes segments of up to 8 rows (the 8-row core instances).
 inline constexpr int kGdnMaxRows = 8;
 // One sequence's 16-row draft tree (DSpine's whole block): a state whose
 // pending logs hold 16 rows takes segments of up to 16 rows and replays of up to 16 (the 16-row tree core, records only).

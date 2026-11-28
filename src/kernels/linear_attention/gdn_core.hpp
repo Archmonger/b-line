@@ -1,5 +1,5 @@
-// Xenithium · the GDN decode core (internal: gdn.cpp instantiates the 4-row segments, gdn_core8.cpp the 8-row ones in the
-// 256-GRF library). See gdn.hpp for the semantics and the row protocol.
+// Xenithium · the GDN decode core (internal: gdn.cpp instantiates the 4-row segments, gdn_core8.cpp the 8-row ones, both
+// at 128 GRF; gdn_core16.cpp the 16-row tree in the 256-GRF library). See gdn.hpp for the semantics and the row protocol.
 #pragma once
 
 #include <cmath>
@@ -464,7 +464,7 @@ sycl::event core_launch_km(sycl::queue &q, const GdnShape &s, int rows, const bf
   return core_abi<SWISH, KM, KM, KM>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 
-// The 8-row instances (gdn_core8.cpp, 256 GRF).
+// The 8-row instances (gdn_core8.cpp, 128 GRF).
 template <bool SWISH>
 sycl::event core_launch8(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                          bf16 *core_out);
