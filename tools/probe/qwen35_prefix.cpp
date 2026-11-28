@@ -3,7 +3,10 @@
 // Text: chunk 0 of the token file F (>= P + 12K tokens). Its first P tokens are the "prompt"; prefill calls run as the
 // serving engine sizes them alone (calls end at multiples of prefill_chunk; a cut ends a call early). MTP drafter on
 // (or DFlash with --dflash), int8 KV, a pool shared by 3 slots, pages handed out shuffled. Diagnostics: XEN_P35_NODRAFT=1
-// (no drafter), XEN_P35_SESSION_ONLY=1 (parts 0 and 2).
+// (no drafter), XEN_P35_SESSION_ONLY=1 (parts 0 and 2), XEN_P35_SCRAMBLE=0 (the pool hands out pages in order, as served).
+// --kv-v4 0|1, --head-w4 0|1 and --pf-a8 0|1 select the served numerics as for model35.
+// XEN_P35_REPEAT=1 runs only the repeatability check (the same cold prefill again on other slots: bit-identical or not,
+// timing; XEN_P35_REPEAT_TRACKED=0|1, XEN_P35_REF_OUT / XEN_P35_REF_IN), then exits.
 // 0 the call boundary: a 5,124-token prompt's last k rows in a call of their own vs not: which cuts keep the bits (the
 // engine cuts only at multiples of 64 with 64+ rows on both sides: BatchEngine:pc_cut).
 // 1 model level. A cold prefill of the prompt (slot 0) gives the reference last-row logits, the first drafts and G greedy
@@ -41,7 +44,10 @@
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/env.hpp"
 
+#include "kv.hpp"
 #include "probe.hpp"  // the run-wide flags
+
+void q35_apply_r26_options(xenithium::arch::qwen35::ModelOptions &mo);  // qwen35_model.cpp
 
 namespace {
 namespace q35 = xenithium::arch::qwen35;
@@ -125,9 +131,14 @@ int cmd_prefix35(const std::string &model, const std::string &ppl, int64_t promp
   const int64_t need = P + 6000 + static_cast<int64_t>(turns) * 2200;
   mo.context = std::max<int64_t>(context > 0 ? context : 0, (need + 63) / 64 * 64);
   mo.threads = threads;
+  mo.kv = probe_kv(1);  // --kv-v4 1: int8 K + int4 V
+  q35_apply_r26_options(mo);  // --head-w4 / --pf-a8 / --pf-a8-keep (all off unless given)
   mo.slots = 3;
   mo.kv_pool_tokens = 3 * mo.context;
-  mo.kv_pool_scramble = true;
+  {  // XEN_P35_SCRAMBLE=0: the pool hands out pages in order (as served) instead of a fixed shuffle
+    const char *v = xenithium::util::env_value("XEN_P35_SCRAMBLE");
+    mo.kv_pool_scramble = !(v && v[0] == '0');
+  }
   mo.snap_gib = 4;
   if (!g_dflash.empty()) {
     mo.dflash_dir = g_dflash;
@@ -151,8 +162,8 @@ int cmd_prefix35(const std::string &model, const std::string &ppl, int64_t promp
   q35::StepModelAdapter ad(m);
   const int chunk = m.prefill_chunk();
   const int depth = m.dflash() ? m.draft_depth_max() : mo.mtp ? 3 : 0;
-  std::printf("prefix35: %s, TP%d, context %lld, %d slots, pool %lld tokens (shuffled pages), chunk %d; drafter %s; snapshot %.1f MiB (%.1f on card 0), store %d\n",
-              model.c_str(), C, static_cast<long long>(m.capacity()), m.slots(), static_cast<long long>(m.kv_pool_tokens()), chunk, m.dflash() ? "DFlash" : mo.mtp ? "MTP" : "none",
+  std::printf("prefix35: %s, TP%d, context %lld, %d slots, pool %lld tokens (%s pages), chunk %d; drafter %s; snapshot %.1f MiB (%.1f on card 0), store %d\n",
+              model.c_str(), C, static_cast<long long>(m.capacity()), m.slots(), static_cast<long long>(m.kv_pool_tokens()), mo.kv_pool_scramble ? "shuffled" : "in order", chunk, m.dflash() ? "DFlash" : mo.mtp ? "MTP" : "none",
               snap_all() / 1048576.0, m.snap_bytes(0) / 1048576.0, m.snap_capacity());
   auto wait_all = [&] {
     for (size_t c = 0; c < fab.size(); ++c) fab.compute(c).wait();
@@ -201,6 +212,99 @@ int cmd_prefix35(const std::string &model, const std::string &ppl, int64_t promp
     return n;
   };
 
+  // XEN_P35_REPEAT=1: only the repeatability floor. The same cold prefill of the prompt (P tokens, calls of chunk rows)
+  // on slot 0, then again on slots 2, 1 and 0, untracked and (with the trained QSA bank) tracked; each repeat's
+  // last-row logits, first drafts and G greedy tokens against the first. One verdict line; exit 0 = all bit-identical.
+  if (const char *rv = xenithium::util::env_value("XEN_P35_REPEAT"); rv && std::atoi(rv) > 0) {
+    int differ = 0, runs = 0;
+    double worst = 0;
+    // each cold prefill's wall time (both cards waited before and after its calls; the first per pass includes the
+    // primitives' / kernels' first-use cost): the speed side of a numerics switch
+    double pf_ms = 0;
+    std::vector<double> rep_ms;
+    // XEN_P35_REF_OUT=F: the first untracked run's last-row logits to F (raw fp32); XEN_P35_REF_IN=F: every run's
+    // last-row KL against F's (another configuration's, e.g. the exact numerics') as well
+    std::vector<float> xref;
+    if (const char *f = xenithium::util::env_value("XEN_P35_REF_IN")) {
+      std::ifstream in(f, std::ios::binary);
+      in.seekg(0, std::ios::end);
+      xref.resize(static_cast<size_t>(in.tellg()) / sizeof(float));
+      in.seekg(0);
+      if (!in.read(reinterpret_cast<char *>(xref.data()), static_cast<std::streamsize>(xref.size() * sizeof(float)))) xref.clear();
+    }
+    // where two last rows differ: entries differing, the largest |difference| and its index, the entries per card half
+    // (card c holds [c V / C, (c + 1) V / C)) and the lowest / highest differing index
+    auto where = [&](const std::vector<float> &x, const std::vector<float> &y) {
+      size_t n = 0, lo = x.size(), hi = 0, at = 0, half = 0;
+      double big = 0;
+      const size_t V = x.size(), mid = V / 2;
+      for (size_t i = 0; i < V && i < y.size(); ++i)
+        if (x[i] != y[i]) {
+          ++n, lo = std::min(lo, i), hi = i, half += i >= mid;
+          const double d = std::fabs(static_cast<double>(x[i]) - y[i]);
+          if (!(d <= big)) big = d, at = i;
+        }
+      char b[200];
+      if (!n) return std::string("; logits identical");
+      std::snprintf(b, sizeof b, "; logits differ in %zu of %zu (card 0 half %zu, card 1 half %zu; index %zu..%zu; max |d| %.3g at %zu)", n, V, n - half, half, lo, hi,
+                    big, at);
+      return std::string(b);
+    };
+    auto vs_ref = [&](const std::vector<float> &l) {
+      if (xref.size() != l.size()) return std::string();
+      char b[96];
+      std::snprintf(b, sizeof b, "; vs XEN_P35_REF_IN: %s, KL %.3g, top-1 %s", xref == l ? "bit-identical" : "differs", kl(xref, l), argmax(xref) == argmax(l) ? "same" : "differs");
+      return std::string(b);
+    };
+    // XEN_P35_REPEAT_TRACKED=0 / 1: only the untracked / tracked pass (default both with the trained QSA bank)
+    const char *rt = xenithium::util::env_value("XEN_P35_REPEAT_TRACKED");
+    const int t_lo = rt && *rt && m.trained_qsa() ? std::atoi(rt) : 0, t_hi = rt && *rt && m.trained_qsa() ? t_lo + 1 : (m.trained_qsa() ? 2 : 1);
+    for (int tracked = t_lo; tracked < t_hi; ++tracked) {
+      auto cold = [&](int slot) {
+        ad.begin(slot);
+        if (tracked) ad.note_prompt(slot, P, 0);
+        wait_all();
+        const auto t0 = clk::now();
+        calls(slot, prompt, 0, P);
+        wait_all();
+        pf_ms = ms_since(t0);
+        return finish(slot);
+      };
+      auto speed = [&] {
+        char b[64];
+        std::snprintf(b, sizeof b, "; prefill %.0f ms (%.0f tok/s)", pf_ms, P / pf_ms * 1e3);
+        return std::string(b);
+      };
+      const Out first = cold(0);
+      if (!tracked)
+        if (const char *f = xenithium::util::env_value("XEN_P35_REF_OUT")) {
+          std::ofstream out(f, std::ios::binary);
+          out.write(reinterpret_cast<const char *>(first.logits.data()), static_cast<std::streamsize>(first.logits.size() * sizeof(float)));
+        }
+      std::printf("repeat %s slot 0 (first)%s%s\n", tracked ? "tracked" : "untracked", vs_ref(first.logits).c_str(), speed().c_str());
+      Out prev = first;
+      for (int rs : {2, 1, 0}) {
+        const Out rep = cold(rs);
+        rep_ms.push_back(pf_ms);
+        const double k = kl(first.logits, rep.logits);
+        const bool eq = same(rep, first);
+        std::printf("repeat %s slot %d: %s; last-row KL %.3g, top-1 %s, first drafts %s, greedy tokens equal for %zu of %d; vs the previous repeat %s%s\n",
+                    tracked ? "tracked" : "untracked", rs, eq ? "bit-identical" : "differs", k, argmax(first.logits) == argmax(rep.logits) ? "same" : "differs",
+                    first.drafts == rep.drafts ? "same" : "differ", agree(first.toks, rep.toks), G, same(rep, prev) ? "bit-identical" : "differs",
+                    (where(first.logits, rep.logits) + vs_ref(rep.logits) + speed()).c_str());
+        prev = rep;
+        differ += !eq, ++runs;
+        if (std::isfinite(k)) worst = std::max(worst, k);
+        else worst = INFINITY;
+      }
+    }
+    std::sort(rep_ms.begin(), rep_ms.end());
+    const double med = rep_ms.empty() ? 0 : rep_ms[rep_ms.size() / 2];
+    std::printf("prefix35 repeat: %s (%d of %d repeats differ, worst last-row KL %.3g; pool %s, tail mode %d, call_align %d; cold prefill median %.0f ms = %.0f tok/s over %zu repeats)\n",
+                differ ? "DIFFERS" : "SAME", differ, runs, worst, mo.kv_pool_scramble ? "shuffled" : "in order", xenithium::kernels::gqa_attn_fa_tail(), m.call_align(), med,
+                med > 0 ? P / med * 1e3 : 0.0, rep_ms.size());
+    return differ ? 1 : 0;
+  }
   // ---- 0. the call boundary: a prompt's last k rows in a call of their own vs inside the previous call. The rows'
   // numerics depend on the call's row count below some size (other kernel paths), so a cut is only free above it
   {
