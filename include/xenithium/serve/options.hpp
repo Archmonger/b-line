@@ -235,6 +235,7 @@ struct Options {
   int idle_timeout_s = 300;
   std::string api_key_file;  // file holding the API key; /v1/* then needs "Authorization: Bearer <key>" (the key is never an argument)
   std::string model_alias;   // comma list of extra model names a request may send besides served_name
+  int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";
   double log_interval_s = 10;
 };

@@ -91,6 +91,9 @@ struct Config {
   http::Limits limits;
   size_t max_output_buffer = 64ull * 1024 * 1024;  // per connection; a slower reader is dropped
   int idle_timeout_s = 300;  // close a connection with no traffic and no request; 0 = never
+  // A streaming response silent this long (a long prefill, a queue wait) gets an SSE comment line
+  // (": keep-alive") so a client with a read timeout keeps waiting; 0 = never.
+  int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
   // non-empty = every /v1/* route needs "Authorization: Bearer <api_key>" (401 otherwise); /health, /ping, /version and
   // /metrics stay open, as in vLLM. Empty = no auth (the old behaviour).

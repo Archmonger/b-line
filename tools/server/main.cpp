@@ -345,6 +345,7 @@ int server_main(int argc, char **argv) {
   scfg.host = o.host;
   scfg.port = o.port;
   scfg.idle_timeout_s = o.idle_timeout_s;
+  scfg.sse_keepalive_ms = o.sse_keepalive_ms;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
   if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
