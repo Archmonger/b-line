@@ -16,6 +16,11 @@
 // teacher-forced, commits per slot pattern: == each slot alone, bit for bit.
 // 4c 16 rows (B1): 8 segments x 2 rows and 4 x 4 (the 16-row shape), teacher-forced, commits per slot
 // pattern: == each slot alone, bit for bit.
+// 4d trees with the drafter's trees loaded (--dflash DIR --dflash-tree N): 2-4 segments a step, draft trees of 4-8
+// rows (teacher-forced: the accepted path holds the slot's text, the other rows junk) beside chain segments,
+// commits of leading-chain and branched paths per slot pattern; every accepted row == the slot alone in chain steps
+// of the same text, bit for bit (check_tree_steps; with --kv-split tokens it covers the moves of the tree rows'
+// K / V into the slot).
 // 5 timing n slots of r rows per step, r = 1, 2, 4 and n x r <= 16 (Head:kRows was 8):
 // ms per step and aggregate tokens per second, graph replay as configured and unequal
 // layouts); then card 0's
@@ -27,10 +32,13 @@
 // served rate; the eager profile is skipped).
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -256,6 +264,160 @@ bool time_at_contexts(const ContextRun &x, const std::vector<int64_t> &contexts,
     m.snap_free(id);
   }
   return ok;
+}
+
+// ---- 4d: draft trees in multi-stream steps ----
+// A teacher-forced draft tree of one segment: rows in depth-first preorder (Model::SeqRows::parent), the accepted path
+// holding the slot's next `accepted` text tokens, every other row a rejected draft (kTreeJunk). Leading chain: rows
+// 0 .. accepted - 1 are the path (tree_path_word 0), the junk rows hang off the row before them or off the root.
+// Branched (2 <= accepted < rows): rows 1 .. rows - accepted are a junk chain under the root, then the path continues
+// from the root through the last rows (a non-zero path word: the commit moves rows into place).
+constexpr int kTreeMaxRows = 8;  // a tree segment's rows (Model::verify_batch: 1..8 from the root)
+constexpr int32_t kTreeJunk = 13;
+struct DraftTree {
+  int32_t tokens[kTreeMaxRows] = {};
+  int parent[kTreeMaxRows] = {};
+  int path[kTreeMaxRows] = {};  // the accepted rows, root first
+};
+template <std::invocable<int> Text>
+DraftTree draft_tree(int rows, int accepted, bool branched, Text text) {
+  DraftTree t;
+  t.parent[0] = -1;
+  t.tokens[0] = text(0);
+  if (!branched) {
+    for (int j = 1; j < rows; ++j) {
+      const bool on_path = j < accepted;
+      t.parent[j] = on_path || (j - accepted) % 2 == 0 ? j - 1 : 0;
+      t.tokens[j] = on_path ? text(j) : kTreeJunk;
+      if (on_path) t.path[j] = j;
+    }
+    return t;
+  }
+  const int junk = rows - accepted;
+  for (int j = 1; j <= junk; ++j) t.parent[j] = j - 1, t.tokens[j] = kTreeJunk;
+  for (int x = 1; x < accepted; ++x) {
+    const int j = junk + x;
+    t.parent[j] = x == 1 ? 0 : j - 1;
+    t.tokens[j] = text(x);
+    t.path[x] = j;
+  }
+  return t;
+}
+
+// What the tree check needs from the run: the model, the slots its steps rotate over, the step count, a fresh start of
+// every slot (its prompt prefilled) and slot s's text token i after its prompt (text the other checks did not commit at
+// those positions).
+struct TreeCheckRun {
+  q38::Model &m;
+  int slots = 0, steps = 0;
+  std::function<void()> start_all;
+  std::function<int32_t(int, int64_t)> text;
+};
+struct TreeCheckResult {
+  size_t equal = 0, rows = 0;  // per slot the accepted rows equal to the reference up to the first difference, summed; of all
+  int slots_differing = 0;
+  int leading = 0, branched = 0;  // tree commits by path kind
+  int layouts_run = 0, layouts = 0;  // layouts the slots and the step cap allowed, of all
+};
+
+// Several segments a step, trees (and chain segments beside them), each slot committing its own accepted count and path
+// kind, against the same text committed by each slot alone in chain steps of the same rows: a tree row computes what a
+// chain of its ancestors computes, and the commit leaves the slot where the chain commit leaves it, so every accepted row
+// (and every row of the slot's later steps) is the chain's bit for bit. With the KV split by tokens a tree row keeps its
+// K / V in the step area until the commit moves the path into the slot (kernels::tree_path_moves): a commit that skips
+// the move leaves stale K / V that the slot's next steps read.
+TreeCheckResult check_tree_steps(const TreeCheckRun &x) {
+  struct Layout {
+    int segs, rows, chains;  // segments of `rows` rows each, the last `chains` of them chain segments
+  };
+  const std::vector<Layout> layouts = {{2, 8, 0}, {3, 4, 0}, {2, 4, 0}, {3, 6, 1}, {3, 8, 0}, {4, 4, 2}, {2, 8, 1}};
+  auto accepted_of = [](int s, int own, int r) { return 1 + (3 * own + s) % r; };
+  auto branched_of = [](int s, int own, int r, int c) { return (own + s) % 2 == 1 && c >= 2 && c < r; };
+  q38::Model &m = x.m;
+  const int64_t V = m.config().vocab;
+  TreeCheckResult res;
+  std::vector<Rec> ref(static_cast<size_t>(x.slots)), got(static_cast<size_t>(x.slots));
+  std::vector<uint8_t> layout_ran(layouts.size(), 0);
+  std::vector<float> lg;
+  const int steps = std::max(x.steps, static_cast<int>(layouts.size()));  // every layout once at least
+  // The trees run first: the K / V the earlier checks left at the slots' positions hold other text (TreeCheckRun::text
+  // reads further into each slot's text), so a commit that skips a move reads them; a chain step writes its K / V in
+  // place, so the reference does not depend on what the trees left.
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool trees_pass = pass == 0;  // the segments together with trees; then each slot alone in chain steps
+    x.start_all();
+    std::vector<int64_t> pos(static_cast<size_t>(x.slots), 0);
+    std::vector<int> own(static_cast<size_t>(x.slots), 0);
+    for (int i = 0; i < steps; ++i) {
+      const size_t li = static_cast<size_t>(i) % layouts.size();
+      const Layout &L = layouts[li];
+      if (L.segs > x.slots || L.segs * L.rows > m.step_rows_cap()) continue;
+      layout_ran[li] = 1;
+      std::vector<int> slot, cs;
+      std::vector<DraftTree> trees;
+      std::vector<uint8_t> is_tree;
+      for (int j = 0; j < L.segs; ++j) {
+        const int s = (i + j) % x.slots;
+        const int c = accepted_of(s, own[static_cast<size_t>(s)], L.rows);
+        const bool tree = j < L.segs - L.chains;
+        const bool branched = tree && branched_of(s, own[static_cast<size_t>(s)], L.rows, c);
+        auto text = [&](int k) { return x.text(s, pos[static_cast<size_t>(s)] + k); };
+        DraftTree t = draft_tree(L.rows, c, branched, text);
+        if (!tree || !trees_pass) {  // a chain of the same rows: the accepted text first, then junk
+          for (int k = 0; k < L.rows; ++k) t.tokens[k] = k < c ? text(k) : kTreeJunk, t.path[k] = k;
+        }
+        if (tree && trees_pass) (branched ? res.branched : res.leading) += 1;
+        slot.push_back(s), cs.push_back(c), trees.push_back(t), is_tree.push_back(tree && trees_pass);
+      }
+      // the accepted rows of segment j (row r0 + path[k]) -> its slot's record
+      auto keep = [&](std::span<const size_t> segs, std::vector<Rec> &rec) {
+        const int rows = static_cast<int>(segs.size()) * L.rows;
+        m.logits(rows, lg);
+        const auto tk = m.tokens(rows);
+        for (size_t a = 0; a < segs.size(); ++a) {
+          const size_t j = segs[a];
+          for (int k = 0; k < cs[j]; ++k) {
+            const size_t row = a * static_cast<size_t>(L.rows) + static_cast<size_t>(trees[j].path[k]);
+            rec[static_cast<size_t>(slot[j])].tok.push_back(tk[row]);
+            rec[static_cast<size_t>(slot[j])].hash.push_back(row_hash(lg.data() + row * static_cast<size_t>(V), V));
+          }
+        }
+      };
+      if (!trees_pass) {
+        for (size_t j = 0; j < slot.size(); ++j) {
+          m.verify_batch({{slot[j], trees[j].tokens, L.rows}});
+          const size_t one[] = {j};
+          keep(one, ref);
+          m.commit_batch({cs[j]});
+        }
+      } else {
+        std::vector<q38::Model::SeqRows> segs;
+        std::vector<const int *> paths;
+        std::vector<size_t> all;
+        for (size_t j = 0; j < slot.size(); ++j) {
+          segs.push_back({slot[j], trees[j].tokens, L.rows, is_tree[j] ? trees[j].parent : nullptr});
+          paths.push_back(is_tree[j] ? trees[j].path : nullptr);
+          all.push_back(j);
+        }
+        m.verify_batch(segs);
+        keep(all, got);
+        m.commit_batch(cs, paths);
+      }
+      for (size_t j = 0; j < slot.size(); ++j) pos[static_cast<size_t>(slot[j])] += cs[j], ++own[static_cast<size_t>(slot[j])];
+    }
+  }
+  for (int s = 0; s < x.slots; ++s) {
+    const Rec &a = ref[static_cast<size_t>(s)], &b = got[static_cast<size_t>(s)];
+    const size_t n = std::min(a.hash.size(), b.hash.size());
+    size_t eq = 0;
+    while (eq < n && a.hash[eq] == b.hash[eq] && a.tok[eq] == b.tok[eq]) ++eq;
+    res.equal += a.hash.size() == b.hash.size() ? eq : 0;
+    res.rows += std::max(a.hash.size(), b.hash.size());
+    res.slots_differing += eq != a.hash.size() || a.hash.size() != b.hash.size();
+  }
+  res.layouts = static_cast<int>(layouts.size());
+  res.layouts_run = static_cast<int>(std::ranges::count(layout_ran, uint8_t{1}));
+  return res;
 }
 
 }  // namespace
@@ -640,6 +802,26 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
     }
     check(eq_all == n_all && n_all > 0, "unequal segments (B rows then B2-row segments, 3-16 slots, layouts and drafting slots changing, partial commits): rows == each slot alone, "
                                         "bit for bit (" + std::to_string(eq_all) + " / " + std::to_string(n_all) + " rows)");
+  }
+
+  // ---- 4d draft trees in multi-stream steps (the drafter loaded with trees: --dflash DIR --dflash-tree N) ----
+  if (nseq >= 2 && m.drafts_trees()) {
+    const int tree_slots = std::min(nseq, 6);  // 2-4 segments a step, rotating over these slots
+    // the trees' text sits this far into each slot's text past the rows the checks above committed, so the K / V those
+    // left at the slots' positions belong to other tokens
+    constexpr int64_t kTreeTextShift = 16384;
+    const TreeCheckResult r = check_tree_steps({.m = m,
+                                                .slots = tree_slots,
+                                                .steps = G,
+                                                .start_all = [&] { std::vector<int32_t> nx; start_all(nx); },
+                                                .text = [&](int s, int64_t i) { return slot_text(s, P + 37LL * s + kTreeTextShift + i); }});
+    check(r.rows > 0 && r.equal == r.rows,
+          "draft trees in multi-stream steps (" + std::to_string(r.layouts_run) + " of " + std::to_string(r.layouts) + " layouts: 2-4 segments of 4-8 rows, " +
+              "trees beside chain segments; " + std::to_string(r.leading) + " leading-chain and " + std::to_string(r.branched) +
+              " branched tree commits): accepted rows == each slot alone in chain steps, bit for bit (" + std::to_string(r.equal) + " / " +
+              std::to_string(r.rows) + " rows; " + std::to_string(r.slots_differing) + " of " + std::to_string(tree_slots) + " slots differ)");
+  } else {
+    std::printf("draft trees: skipped (needs --seqs 2+ and the drafter with trees: --dflash DIR --dflash-tree N)\n");
   }
 
   }  // !time_only
