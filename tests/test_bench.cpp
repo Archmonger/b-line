@@ -501,10 +501,26 @@ void test_report() {
               bare.find("<b>This run did not record how its server was started</b>") != std::string::npos &&
               bare.find("git clone https://github.com/Niluthon/xenithium\ncd xenithium</pre>") != std::string::npos &&
               bare.find("did not record its revision: you get the newest code") != std::string::npos &&
-              bare.find("<pre class=\"cmd\">build/xenithium-bench run \\\n  --url http://e/v1 \\\n  --suite quick \\\n  --mode medium") != std::string::npos &&
+              bare.find("<pre class=\"cmd\">build/xenithium-bench run \\\n  --url http://e/v1 \\\n  --suite quick \\\n  --seed 7") != std::string::npos &&
+              bare.find("--mode") == std::string::npos && bare.find("--corpus generic</pre>") != std::string::npos &&
+              bare.find("from before the one method (mode") == std::string::npos &&
               bare.find("git checkout") == std::string::npos,
           "html report: a row with nothing known is left out; one recorded section without what the rows show; an unrecorded server says so, the benchmark's "
           "command is rebuilt from the run, no build step without a revision");
+    b::Run moded = run;  // a run from before the one method, held with its old names (mode medium, corpus medium)
+    moded.info.method = 0, moded.info.mode = "medium", moded.info.mode_version = 1, moded.info.corpus = "medium";
+    const std::string moded_page = b::render_html(moded);
+    CHECK(moded_page.find("--mode") == std::string::npos && moded_page.find("--corpus medium") == std::string::npos &&
+              moded_page.find("  --corpus generic</pre>") != std::string::npos &&
+              moded_page.find("This run is from before the one method (mode <code>medium</code>)") != std::string::npos &&
+              moded_page.find("measures with the current method") != std::string::npos,
+          "html report: an older run's rebuilt command has no --mode, today's corpus name, and says it measures with the current method");
+    b::Run moded_typed = moded;  // the same, with the command it was typed as
+    moded_typed.info.command = {"--url", "http://e/v1", "--mode", "hard", "--corpus=hard", "--out", "/srv/runs"};
+    const std::string typed_page = b::render_html(moded_typed);
+    CHECK(typed_page.find("--mode") == std::string::npos && typed_page.find("--corpus=engine</pre>") != std::string::npos &&
+              typed_page.find("/srv/runs") == std::string::npos && typed_page.find("measures with the current method") != std::string::npos,
+          "html report: a recorded command loses --mode like --out, and an old --corpus name becomes today's");
     b::Run from_launcher = run;  // a Bench-tab run: the launcher's launch.env as notes
     from_launcher.info.notes = {{"settings_file", "~/.xenithium/launch.env"}, {"XEN_MODEL", "/m/ckpt"}, {"XEN_KV", "int8-v4"}};
     const std::string launcher_page = b::render_html(from_launcher);

@@ -618,19 +618,34 @@ std::string command_lines(const std::vector<std::string> &env, const std::string
 }
 
 // The benchmark's command: as typed (recorded since the run file kept it), else rebuilt from the run's settings.
+// The corpora's names from before the one method (hard, medium, easy), which --corpus refuses now, as today's names.
+std::string corpus_name(const std::string &name) {
+  if (name == "hard") return "engine";
+  if (name == "medium" || name == "easy") return "generic";
+  return name;
+}
+
 // Flags of the recorded command that only make sense on the machine that ran it: --out (its folder) and --api-key (its
-// key, hidden anyway); `dropped` says which were there.
+// key, hidden anyway); and --mode, which the benchmark refuses since the one method. `dropped` says which were there.
+// A --corpus with an old name gets today's.
 std::vector<std::string> portable_args(const std::vector<std::string> &args, std::vector<std::string> &dropped) {
   std::vector<std::string> out;
   for (size_t a = 0; a < args.size(); ++a) {
     bool drop = false;
-    for (const char *flag : {"--out", "--api-key"})
+    for (const char *flag : {"--out", "--api-key", "--mode"})
       if (args[a] == flag || args[a].rfind(std::string(flag) + "=", 0) == 0) {
         drop = true;
         if (std::find(dropped.begin(), dropped.end(), flag) == dropped.end()) dropped.emplace_back(flag);
         if (args[a] == flag && a + 1 < args.size()) ++a;  // its value
       }
-    if (!drop) out.push_back(args[a]);
+    if (drop) continue;
+    if (args[a] == "--corpus" && a + 1 < args.size()) {
+      out.push_back(args[a]), out.push_back(corpus_name(args[++a]));
+    } else if (args[a].rfind("--corpus=", 0) == 0) {
+      out.push_back("--corpus=" + corpus_name(args[a].substr(9)));
+    } else {
+      out.push_back(args[a]);
+    }
   }
   return out;
 }
@@ -643,14 +658,13 @@ std::string bench_command(const RunInfo &i, bool &rebuilt, std::vector<std::stri
     auto add = [&](const char *flag, const std::string &value) { args.push_back(flag), args.push_back(value); };
     add("--url", i.endpoint);
     if (i.suite != "custom") add("--suite", i.suite);
-    add("--mode", i.mode);
     add("--seed", std::to_string(i.seed));
     std::snprintf(number, sizeof number, "%g", i.sampling.temperature), add("--temperature", number);
     std::snprintf(number, sizeof number, "%g", i.sampling.top_p), add("--top-p", number);
     add("--top-k", std::to_string(i.sampling.top_k));
     if (!i.thinking.empty() && i.thinking != "default") add("--thinking", i.thinking);
     add("--reply-length", i.reply_length);
-    add("--corpus", i.corpus);
+    if (!i.corpus.empty()) add("--corpus", corpus_name(i.corpus));
   }
   return command_lines({}, "build/xenithium-bench run", args);
 }
@@ -786,6 +800,9 @@ std::string rerun_html(const Run &run, const Settings &s) {
     bench_after += " Its <code>--out</code> folder was on the machine that ran it, so it is left out: your results go to <code>~/.xenithium/bench/runs</code>.";
   if (std::find(dropped.begin(), dropped.end(), "--api-key") != dropped.end())
     bench_after += " It used an API key: add <code>--api-key YOUR_KEY</code> if your server needs one.";
+  if (i.method == 0 && !i.mode.empty())
+    bench_after += " This run is from before the one method (mode <code>" + escaped(i.mode) +
+                   "</code>): today's benchmark has no modes, so this command measures with the current method and its numbers do not repeat the old mode's exactly.";
   step("Run the benchmark", "With the same settings as this run.", bench, bench_after);
 
   // 7. the result
