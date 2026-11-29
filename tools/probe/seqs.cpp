@@ -27,7 +27,8 @@
 // kernel time per module (eager, profiled) for the 4- and 8-row shapes.
 // 5b contexts XEN_PROBE_SEQS_CTX=C,C... with XEN_PROBE_SEQS_TIME=NxR...: the shapes at C tokens of
 // context per sequence instead (slot 0 reads the prompt once per C; a shape's sequences are slots 1..N,
-// forked from it, each with a tail of its own: --seqs N + 1; time_at_contexts).
+// forked from it, each with a tail of its own: --seqs N + 1; time_at_contexts). R <= 4 rows a sequence, 8 with the
+// DFlash drafter loaded (--dflash DIR: its verify segments of 5-8 rows).
 // XEN_PROBE_PROFILING=0: queues without event profiling, as the server (the prompt reads at the
 // served rate; the eager profile is skipped).
 #include <algorithm>
@@ -154,12 +155,17 @@ struct ContextRun {
   q38::Model &m;
   const std::vector<int32_t> &text;
   int slots = 0, P = 0, G = 0;
+  int rows = 0;  // the most rows a sequence's segment carries (Model::seg_rows_max)
 };
 constexpr int64_t kPage = xenithium::model::KvPages::kPageTokens;
-constexpr int kContextRows = 4;  // rows per sequence in the context shapes
+// Rows per sequence in the context shapes: a segment holds up to kGdnRows rows, kGdnMaxRows with the DFlash drafter
+// loaded (its 5-8-row verify segments and trees; the model's rule for Model::seg_rows_max). The capacity is sized
+// before the load, so the rule is applied to the options here and the shapes are then checked against the model.
+constexpr int kContextRowsMax = xenithium::kernels::kGdnMaxRows;
+constexpr int context_rows(bool drafter) { return drafter ? xenithium::kernels::kGdnMaxRows : xenithium::kernels::kGdnRows; }
 constexpr double kContextSnapGib = 1;  // the prompt's snapshot (~0.16 GiB at four cards) with room
-// the tokens a slot needs at context C: the prompt, the longest tail (slot slots - 1) and 2 G + 2 steps of 4 rows
-int64_t context_need(int64_t C, int slots, int P, int G) { return C + P + 37LL * (slots - 1) + (2LL * G + 2) * kContextRows + kPage; }
+// the tokens a slot needs at context C: the prompt, the longest tail (slot slots - 1) and 2 G + 2 steps of `rows` rows
+int64_t context_need(int64_t C, int slots, int P, int G, int rows) { return C + P + 37LL * (slots - 1) + (2LL * G + 2) * rows + kPage; }
 double ms_since(std::chrono::steady_clock::time_point t0) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
 
 bool time_at_contexts(const ContextRun &x, const std::vector<int64_t> &contexts, const std::vector<std::pair<int, int>> &shapes) {
@@ -173,7 +179,7 @@ bool time_at_contexts(const ContextRun &x, const std::vector<int64_t> &contexts,
               steps, "context", "step", "med ms", "p90 ms", "tok/s (all)", "tok/s / seq");
   for (const int64_t asked : contexts) {
     const int64_t C = asked / kPage * kPage;  // a snapshot sits at a page boundary
-    const int64_t need = context_need(C, x.slots, x.P, x.G);
+    const int64_t need = context_need(C, x.slots, x.P, x.G, x.rows);
     if (C < kPage || need > m.capacity()) {
       std::printf("  context %lld: skipped (needs %lld tokens per slot, the capacity is %lld: --context)\n", static_cast<long long>(asked), static_cast<long long>(need),
                   static_cast<long long>(m.capacity()));
@@ -209,9 +215,10 @@ bool time_at_contexts(const ContextRun &x, const std::vector<int64_t> &contexts,
     std::printf("  context %lld: slot 0 read the prompt in %.2f ms (%.0f tok/s%s)\n", static_cast<long long>(C), read_ms, static_cast<double>(C) * 1e3 / read_ms,
                 graph_note);
     for (const auto &[n, r] : shapes) {
-      if (n >= x.slots || r > kContextRows || n * r > m.step_rows_cap()) {
-        std::printf("  %-9lld %d x %d: skipped (needs %d slots, at most %d rows per sequence and %d rows per step; --seqs, XEN_PROBE_STEP_ROWS_CAP)\n",
-                    static_cast<long long>(C), n, r, n + 1, kContextRows, n * r);
+      if (n >= x.slots || r > x.rows || n * r > m.step_rows_cap()) {
+        std::printf("  %-9lld %d x %d: skipped (needs %d slots, at most %d rows per sequence (%d with --dflash) and %d rows per step; --seqs, "
+                    "XEN_PROBE_STEP_ROWS_CAP)\n",
+                    static_cast<long long>(C), n, r, n + 1, x.rows, kContextRowsMax, n * r);
         continue;
       }
       std::vector<int32_t> next(static_cast<size_t>(n) + 1);
@@ -236,7 +243,7 @@ bool time_at_contexts(const ContextRun &x, const std::vector<int64_t> &contexts,
       }
       if (m.dec_profiling()) m.dec_profile_reset();
       std::vector<double> ms;
-      int32_t t[q38::Head::kRows][kContextRows];
+      int32_t t[q38::Head::kRows][kContextRowsMax];
       for (int i = 0; i < steps; ++i) {
         std::vector<q38::Model::SeqRows> segs;
         for (int s = 1; s <= n; ++s) {  // 1 row = the greedy pick; r rows = the sequence's text after its tail (teacher-forced)
@@ -477,7 +484,8 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   // sequence (time_at_contexts): every slot's capacity holds the largest, and one snapshot (the prompt) is kept
   const char *ctx_env = std::getenv("XEN_PROBE_SEQS_CTX");
   const std::vector<int64_t> contexts = ctx_env ? token_counts(ctx_env) : std::vector<int64_t>{};
-  for (const int64_t c : contexts) mo.context = std::max(mo.context, context_need(c, nseq, P, G));
+  const int ctx_rows = context_rows(!mo.dflash_dir.empty());
+  for (const int64_t c : contexts) mo.context = std::max(mo.context, context_need(c, nseq, P, G, ctx_rows));
   if (!contexts.empty()) mo.snap_gib = std::max(mo.snap_gib, kContextSnapGib);
   mo.kv = probe_kv(kv_bytes);
   mo.graphs = graphs;
@@ -846,7 +854,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   auto stamp_line = [&](const char *what) { print_step_stamps(m, what); };
   if (!contexts.empty()) {  // The shapes at agent contexts instead of after the short prompts
     const auto shapes = plain_shapes(time_only ? time_only : "");
-    check(!shapes.empty() && time_at_contexts({m, text, nseq, P, G}, contexts, shapes),
+    check(!shapes.empty() && time_at_contexts({m, text, nseq, P, G, std::min(ctx_rows, m.seg_rows_max())}, contexts, shapes),
           "timing at contexts: XEN_PROBE_SEQS_TIME names NxR shapes, and every context and fork found room");
   } else {
     std::printf("timing (graphs %s): ms per step after the prompts (P = %d + 37 s), median / p90 of %d steps\n", graphs ? "on" : "off", P, 2 * G);
