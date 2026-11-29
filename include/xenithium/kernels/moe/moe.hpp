@@ -90,7 +90,8 @@ struct MoeShape {
   // instructions; not the same bits as the segment kernels (fp32 sums of larger terms): a numerics choice.
   bool w4_bias = false;
   // The most rows a step of this model carries, 1..kMoeRows. It sizes h and the partials (moe_h_elems,
-  // moe_partial_elems: [slot][row] blocks, so 64 rows take four times the bytes of 32); moe_decode refuses more rows.
+  // moe_partial_elems: [slot][row] blocks up to 32 rows; the 64-row shape numbers its rows by (row, rank) and fits in
+  // the 32-row shape's blocks); moe_decode refuses more rows.
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
@@ -162,8 +163,10 @@ struct MoeScratch {
   float *logits = nullptr;  // [8][router.n]
   MoeRoute *route = nullptr;  // one record
   uint32_t *hits = nullptr;  // optional: device [experts] += 1 per expert a decode step reads (the ranking)
-  moe_bf16 *h = nullptr;  // [shape x topk + 1][shape][max(inter, shared_inter)], sized at the capacity
-  float *partial = nullptr;  // [shape x topk + 1][shape][hidden], sized at the capacity
+  // h / partial: one row per entry, [shape x topk + 1][shape][...] up to 32 rows; the 64-row shape's entry
+  // r x (topk + 1) + j is row r's j-th listed slot (the route's row_slot; j = topk: the shared one). Sized at the capacity.
+  moe_bf16 *h = nullptr;  // [entry][max(inter, shared_inter)]
+  float *partial = nullptr;  // [entry][hidden]
   float *acc = nullptr;  // [kMoeRows][hidden]: the combine's rows as fp32, for the owner sum by copies (MoeWire::copy); null = none
   moe_bf16 *xr = nullptr;  // [8][hidden]: the rotated x (MoeShape:rot only)
   // MoeShape:a8 only: int8 x [8][hidden] + scales [8][hidden / 128]; int8 h laid out as h

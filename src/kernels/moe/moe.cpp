@@ -315,6 +315,58 @@ inline int block_row0(const RowPack<kN> &pk, int hh) SYCL_ESIMD_FUNCTION {
   else return hh * kBlockRows<MC>;
 }
 
+// The h and partial scratch hold one row (max(inter, shared_inter) bf16 / hidden fp32) per entry. Up to 32 rows the
+// entry of (slot u, row r) is u x kM + r at the launch's shape kM: [slot][row] (the CPU path, rot_quant and the A8 h
+// use it). The 64-row shape numbers them by (row, rank): entry r x (topk + 1) + j is row r's j-th listed slot (the
+// route's row_slot, ascending), entry r x (topk + 1) + topk its shared slot. A [slot][row] 64-row scratch takes
+// (64 topk + 1) x 64 entries, of which a step uses at most 64 (topk + 1); by rank the 64-row shape fits in the 32-row
+// shape's entries (moe_scratch_entries), which gives the cards' VRAM back to the KV pool. Every reader loads the same
+// row from its entry, so the sums keep their bits.
+template <int kM>
+inline constexpr bool kRankedScratch = kM == kMaxShape;
+// Row r's ranked entry of its j-th listed slot (j = topk: the shared slot).
+inline int ranked_entry(int r, int j, int topk) SYCL_ESIMD_FUNCTION { return r * (topk + 1) + j; }
+// Slot u's place in row r's list (the route's row_slot: row_n ascending slot ids), with one load of the list.
+inline int listed_rank(const MoeRoute *rt, int u, int r) SYCL_ESIMD_FUNCTION {
+  static_assert(kMoeMaxTopk == 16, "a row's slot list is one 16-lane load");
+  const esimd::simd<int16_t, kMoeMaxTopk> list = esimd::block_load<int16_t, kMoeMaxTopk>(&rt->row_slot[r][0], esimd::properties{esimd::alignment<4>});
+  const esimd::simd<int16_t, kMoeMaxTopk> lane(0, 1);
+  const esimd::simd_mask<kMoeMaxTopk> before = (list < static_cast<int16_t>(u)) & (lane < static_cast<int16_t>(rt->row_n[r]));
+  return static_cast<int>(esimd::cbit(esimd::pack_mask(before)));
+}
+// The entry of (slot u, row r) at the launch's shape kM (u == slots: the shared slot).
+template <int kM>
+inline int scratch_entry(const MoeRoute *rt, int u, int r, int slots, int topk) SYCL_ESIMD_FUNCTION {
+  if constexpr (kRankedScratch<kM>) return ranked_entry(r, u == slots ? topk : listed_rank(rt, u, r), topk);
+  else return u * kM + r;
+}
+// A slot's rows are addressed as entry_base(u) + row_entry(r): [slot][row] = the slot's block + the row, ranked = 0 + the
+// row's entry. So the 1-32-row shapes keep their address arithmetic as it was.
+template <int kM>
+inline int entry_base(int u) SYCL_ESIMD_FUNCTION {
+  if constexpr (kRankedScratch<kM>) return 0;
+  else return u * kM;
+}
+template <int kM>
+inline int row_entry(const MoeRoute *rt, int u, int r, int slots, int topk) SYCL_ESIMD_FUNCTION {
+  if constexpr (kRankedScratch<kM>) return scratch_entry<kM>(rt, u, r, slots, topk);
+  else return r;
+}
+// Entries from one row of the shared slot to the next (the shared slot holds every row, so its entries are evenly spaced).
+template <int kM>
+inline int shared_entry_pitch(int topk) {
+  return kRankedScratch<kM> ? topk + 1 : 1;
+}
+// A pack's rows as row_entry values of slot u: the h / partial rows the pack names sit at (entry_base + entry) x width.
+template <int kM, int kN>
+inline RowPack<kN> entries_of(RowPack<kN> pk, const MoeRoute *rt, int u, int slots, int topk) SYCL_ESIMD_FUNCTION {
+  if constexpr (kRankedScratch<kM>) {
+#pragma unroll
+    for (int i = 0; i < kN; ++i) pk.row[i] = scratch_entry<kM>(rt, u, pk.row[i], slots, topk);
+  }
+  return pk;
+}
+
 // int8 dense tile (layout of pack_dense_i8, full groups only), calls [c0, c1) of k:
 // fp32 [kM][16] sum before the row scale.
 // The calls' loads go out NP at a time before their DPAS. The shared
@@ -578,7 +630,7 @@ inline esimd::simd<uint8_t, kW4BlockBytes> wload_block(const uint8_t *p) SYCL_ES
 // MC rows computed (1-2 for a 1-2-row step; h keeps the kM layout, rows >= MC not written), bf16 x only.
 // The operands of one gate_up launch, shared by its work-group bodies.
 struct GateUpArgs {
-  int H, I, SI, slots, tiles, tiles_i, HW, G, sgu_tiles;
+  int H, I, SI, slots, topk, tiles, tiles_i, HW, G, sgu_tiles;
   const MoeRoute *rt;
   bf16 *h;
   MoeBlobLayout lay;
@@ -685,12 +737,12 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
     const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
     const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
     esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
-    bf16 *hp = a.h + static_cast<size_t>(u) * kM * a.HW + col;
+    bf16 *hp = a.h + static_cast<size_t>(entry_base<kM>(u)) * a.HW + col;
 #pragma unroll
     for (int r = 0; r < kR; ++r) {
       if (hh * kR + r >= pk.n) continue;  // A block's tail (a repeated row) is not stored
       const esimd::simd<bf16, kW> row = hv.template select<kW, 1>(r * kW);
-      row.copy_to(hp + static_cast<size_t>(pk.row[hh * kR + r]) * a.HW);
+      row.copy_to(hp + static_cast<size_t>(row_entry<kM>(a.rt, u, pk.row[hh * kR + r], a.slots, a.topk)) * a.HW);
     }
   }
 }
@@ -739,7 +791,7 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
   constexpr int kAcc = kR * kW;
   constexpr bool kRowTiers = kR == kRowTierMax && !A8;
   GateUpArgs a{};
-  a.H = s.hidden, a.I = s.inter_local(), a.SI = s.shared_inter, a.slots = kM * s.topk;
+  a.H = s.hidden, a.I = s.inter_local(), a.SI = s.shared_inter, a.slots = kM * s.topk, a.topk = s.topk;
   // A card's shared tiles come from the route record: a fixed 1/cards.
   const int tps_max = a.SI / kW / s.cards;
   a.tiles_i = a.I / kW, a.tiles = std::max(a.tiles_i, tps_max);
@@ -978,8 +1030,9 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
     throw std::invalid_argument("moe down: tile pairs need the tp piece layout and a tile count that 16-tile work-groups divide");
   constexpr int kHS = kHalvesOf<MC>, kR = kBlockRows<MC>, kWin = kWindowsOf<MC>;  // 16 rows = two 8-row halves per item (gate_up); 32: four
   constexpr int kAcc = kR * kW;
-  const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk;
+  const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk, topk = s.topk;
   const int tiles = H / kW, HW = std::max(s.inter, SI), G = I / kGroup, NH = I / kHalf;
+  static_assert(!A8 || !kRankedScratch<kM>, "W4A8 down reads the [slot][row] h");
   const bool tp = s.tp;
   const int hg0 = s.card * NH;  // tp: this card's first global half block (A8)
   const int NP = I / PK, PG = kGroup / PK, pg0 = s.card * NP;  // tp: pieces per card, per 128-k group, this card's first
@@ -1025,9 +1078,9 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
           if (one_block) {  // a routed slot with one block, at its pair's first tile; KR rows: its row tier
             auto pair = [&]<int KR>() SYCL_ESIMD_FUNCTION {
               constexpr int kAccR = KR * kW;
-              const RowPack<KR> pk = pack.template operator()<KR>();
+              const RowPack<KR> pk = entries_of<kM>(pack.template operator()<KR>(), rt, u, slots, topk);  // h / partial entries
               constexpr int kPB = kPieceBytes<PK>;
-              const bf16 *hp = hbuf + static_cast<size_t>(u) * kM * HW;
+              const bf16 *hp = hbuf + static_cast<size_t>(entry_base<kM>(u)) * HW;
               const uint8_t *codes = blob + lay.dn_codes;
               const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
               esimd::simd<float, TW * kAccR> acc(0.f);  // [tile][KR][16]
@@ -1048,7 +1101,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
               if (round_y) acc = esimd::simd<bf16, TW * kAccR>(acc);  // y_e in bf16 (MoeShape:down_bf16)
 #pragma unroll
               for (int tt = 0; tt < TW; ++tt) {
-                float *pp = part + static_cast<size_t>(u) * kM * H + (t + tt) * kW;
+                float *pp = part + static_cast<size_t>(entry_base<kM>(u)) * H + (t + tt) * kW;
 #pragma unroll
                 for (int r = 0; r < KR; ++r) {
                   if (r >= pk.n) continue;  // the stored pack entries only
@@ -1066,7 +1119,8 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
         // kernel: as a function over an operand struct (gate_up's form) the 1-item down groups ran +0.4 us each (micro).
         auto group = [&]<int NB, int kN>(const RowPack<kN> &pk) SYCL_ESIMD_FUNCTION {
         const uint32_t hm = pack_blocks<kR>(pk.n);  // The packed blocks to compute
-        const bf16 *hp = hbuf + static_cast<size_t>(u) * kM * HW;
+        const RowPack<kN> ek = entries_of<kM>(pk, rt, u, slots, topk);  // pk's rows as row entries (ranked: the rows' entries)
+        const bf16 *hp = hbuf + static_cast<size_t>(entry_base<kM>(u)) * HW;
         esimd::simd<float, NB * kAcc> acc(0.f);  // [half][kR][16]
         if (!shared) {
           const uint8_t *codes = blob + lay.dn_codes;
@@ -1117,10 +1171,10 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
               const int row = (pg0 + g) / PG - pg0 / PG;  // the piece's 128-k group, from this card's first
               const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(row) * H + t * kW);
               if constexpr (NB == 1) {
-                w4::apply_scale<kR>(acc, piece_dot<kR, PK>(raw, a_piece<kR, PK>(hp, HW, g * PK, pk)), scale);
+                w4::apply_scale<kR>(acc, piece_dot<kR, PK>(raw, a_piece<kR, PK>(hp, HW, g * PK, ek)), scale);
               } else {  // Each call's B once for every block
                 esimd::simd<float, NB * kAcc> gsum(0.f);
-                dot_calls<kR, NB, PK / kKCall>(gsum, b_calls<PK / kKCall>(raw, 0), hp, HW, g * PK, hm, pk);
+                dot_calls<kR, NB, PK / kKCall>(gsum, b_calls<PK / kKCall>(raw, 0), hp, HW, g * PK, hm, ek);
 #pragma unroll
                 for (int hh = 0; hh < NB; ++hh) {
                   if (!((hm >> hh) & 1u)) continue;
@@ -1135,11 +1189,11 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
               const auto raw = wload_block(codes + (static_cast<size_t>(g) * tiles + t) * kW4BlockBytes);
               const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * H + t * kW);
               if constexpr (NB == 1) {
-                w4::apply_scale<kR>(acc, w4::group_dot<kR>(raw, a_group<kR>(hp, HW, g * kGroup, pk)), scale);
+                w4::apply_scale<kR>(acc, w4::group_dot<kR>(raw, a_group<kR>(hp, HW, g * kGroup, ek)), scale);
               } else {  // Each call's B once for every block
                 esimd::simd<float, NB * kAcc> gsum(0.f);
 #pragma unroll
-                for (int kk = 0; kk < 2; ++kk) dot_calls<kR, NB, 4>(gsum, b_calls<4>(raw, kk * 4), hp, HW, g * kGroup + kk * 4 * kKCall, hm, pk);
+                for (int kk = 0; kk < 2; ++kk) dot_calls<kR, NB, 4>(gsum, b_calls<4>(raw, kk * 4), hp, HW, g * kGroup + kk * 4 * kKCall, hm, ek);
 #pragma unroll
                 for (int hh = 0; hh < NB; ++hh) {
                   if (!((hm >> hh) & 1u)) continue;
@@ -1152,10 +1206,11 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
           }
         } else {
           const int s_lo = rt->shared_lo, n_sh = rt->shared_hi - s_lo;  // k calls (16 shared columns each)
+          const int pitch = shared_entry_pitch<kM>(topk) * HW;  // from one row's h to the next
 #pragma unroll
           for (int hh = 0; hh < NB; ++hh)
-            acc.template select<kAcc, 1>(hh * kAcc) =
-                i8_dot<kR>(sdn, tiles, t, hp + static_cast<size_t>(block_row0<MC>(pk, hh)) * HW, HW, s_lo + pt * n_sh / KS, s_lo + (pt + 1) * n_sh / KS);
+            acc.template select<kAcc, 1>(hh * kAcc) = i8_dot<kR>(sdn, tiles, t, hp + static_cast<size_t>(block_row0<MC>(ek, hh)) * HW, pitch, s_lo + pt * n_sh / KS,
+                                                                 s_lo + (pt + 1) * n_sh / KS);
         }
         if constexpr (KS > 1) {
 #pragma unroll
@@ -1181,12 +1236,12 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
         } else if (round_y) {
           acc = esimd::simd<bf16, NB * kAcc>(acc);  // y_e in bf16 (MoeShape:down_bf16)
         }
-        float *pp = part + static_cast<size_t>(u) * kM * H + t * kW;
+        float *pp = part + static_cast<size_t>(entry_base<kM>(u)) * H + t * kW;
 #pragma unroll
         for (int r = 0; r < NB * kR; ++r) {
           if (r >= pk.n) continue;  // The stored pack entries only (a block's tail repeats a row)
           const esimd::simd<float, kW> row = acc.template select<kW, 1>(r * kW);
-          row.copy_to(pp + static_cast<size_t>(pk.row[r]) * H);
+          row.copy_to(pp + static_cast<size_t>(ek.row[r]) * H);
         }
         };
         // The body by the slot's row count, as gate_up.
@@ -1243,6 +1298,7 @@ constexpr int kWaitItems = 16;
 constexpr int kWaitHMax = 1024;  // inter_local columns the fallback's SLM h holds
 template <int kM>
 sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, MoeCpuLink cpu) {
+  static_assert(!kRankedScratch<kM>, "the CPU path writes the [slot][row] partial");
   const int H = s.hidden, Ic = s.inter_local(), tic = Ic / kW, tiles = H / kW, NH = Ic / kHalf, G = H / kGroup, hg0 = s.card * NH;
   const MoeRoute *rt = sc.route;
   float *part = sc.partial;
@@ -1350,7 +1406,7 @@ template <int kM, CombineSum SUM>
 sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, MoeWire wire, int parity, bf16 *out) {
   constexpr int COLS = SUM == CombineSum::owner || SUM == CombineSum::fp32 ? kOwnerCombineCols : kCombineCols;  // the item's columns
   static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
-  const int H = s.hidden, slots = kM * s.topk, chunks = H / COLS;
+  const int H = s.hidden, slots = kM * s.topk, topk = s.topk, chunks = H / COLS;
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
   const mail::QuadPeers qp = SUM == CombineSum::quad ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
@@ -1370,14 +1426,20 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
         const int16_t *rs = &rt->row_slot[r][0];
         const float *wrow = &rt->weight[r][0];
         esimd::simd<float, COLS> acc(0.f);
-        const float *pr = part + static_cast<size_t>(r) * H + c0;
+        // the row's j-th listed term (slot u): [slot][row] at the launch's shape, or the ranked entry j (no list load)
+        const float *pr = part + (kRankedScratch<kM> ? 0 : static_cast<size_t>(r) * H) + c0;
+        auto term = [&](int j, int u) SYCL_ESIMD_FUNCTION {
+          if constexpr (kRankedScratch<kM>) return pr + static_cast<size_t>(ranked_entry(r, j, topk)) * H;
+          else return pr + static_cast<size_t>(u) * kM * H;
+        };
         for (int k0 = 0; k0 < n; k0 += 8) {
           esimd::simd<float, COLS> pv[8];
           float wv[8];
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
-            const int u = rs[k0 + j < n ? k0 + j : n - 1];
-            pv[j] = esimd::block_load<float, COLS>(pr + static_cast<size_t>(u) * kM * H);
+            const int jj = k0 + j < n ? k0 + j : n - 1;
+            const int u = rs[jj];
+            pv[j] = esimd::block_load<float, COLS>(term(jj, u));
             wv[j] = k0 + j < n ? wrow[u] : 0.f;
           }
 #pragma unroll
@@ -1386,7 +1448,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
         }
         {
           const float g = rt->shared_gate[r];
-          const esimd::simd<float, COLS> p = esimd::block_load<float, COLS>(part + (static_cast<size_t>(slots) * kM + r) * H + c0);
+          const esimd::simd<float, COLS> p = esimd::block_load<float, COLS>(term(topk, slots));
           acc = p * g + acc;
         }
         if constexpr (SUM == CombineSum::fp32) {  // the row's fp32 sum as the mailbox would carry it
@@ -1521,10 +1583,19 @@ sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *
   return sh == 4 ? route_shape<4>(q, s, rows, logits, ld, blobs, rt) : sh == 8 ? route_shape<8>(q, s, rows, logits, ld, blobs, rt) : route_shape<16>(q, s, rows, logits, ld, blobs, rt);
 }
 
-// [slot][row] blocks at the model's largest step (MoeShape:rows_cap; a launch lays them out by its own shape)
-size_t moe_h_elems(const MoeShape &s) { return static_cast<size_t>(s.slots() + 1) * s.rows_cap * std::max(s.inter, s.shared_inter); }
+// The h / partial entries (scratch_entry): [slot][row] blocks at the model's largest step up to 32 rows (MoeShape:rows_cap;
+// a launch lays them out by its own shape), or the 64-row shape's ranked entries where those are more
+namespace {
+size_t moe_scratch_entries(const MoeShape &s) {
+  const size_t sparse_rows = static_cast<size_t>(std::min(s.rows_cap, kStepRows32));
+  const size_t sparse = (sparse_rows * static_cast<size_t>(s.topk) + 1) * sparse_rows;
+  const size_t ranked = s.rows_cap > kStepRows32 ? static_cast<size_t>(kMaxShape) * static_cast<size_t>(s.topk + 1) : 0;
+  return std::max(sparse, ranked);
+}
+}  // namespace
+size_t moe_h_elems(const MoeShape &s) { return moe_scratch_entries(s) * static_cast<size_t>(std::max(s.inter, s.shared_inter)); }
 size_t moe_hs_elems(const MoeShape &s) { return static_cast<size_t>(s.slots()) * s.rows_cap * std::max(1, s.inter_local() / kHalf); }
-size_t moe_partial_elems(const MoeShape &s) { return static_cast<size_t>(s.slots() + 1) * s.rows_cap * s.hidden; }
+size_t moe_partial_elems(const MoeShape &s) { return moe_scratch_entries(s) * static_cast<size_t>(s.hidden); }
 size_t moe_wire_words(const MoeShape &s) { return 2ull * kMoeRows * s.hidden * wire_hops(s.cards); }
 
 sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox) { return q.fill(inbox, kMoeMailEmpty, moe_wire_words(s)); }
