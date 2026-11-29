@@ -331,6 +331,141 @@ bool routes_equal(sycl::queue &q, const k::MoeRoute *rt, const k::MoeShape &s, i
   return ok;
 }
 
+// The route launch's record, built on the host from the same logits: every row's top-k (exact: the bf16 value, then the
+// lower expert id; NaN lowest, -0 == +0), the list of this card's experts in ascending id with their row masks and
+// blobs, each row's slots in ascending order, the weight per (row, slot) and the zeros of the unrouted rows of a slot
+// (the 64-row shape writes a row's own slots only), byte for byte; topw and the shared gate within 1e-5 (device exp).
+// Bytes the launch must not write keep their fill. Shapes 4 / 8 / 16 / 32 / 64, TP and EP, a width that is not a whole
+// number of lanes, and 1,024 experts.
+uint32_t route_ordered16(uint32_t b) {
+  b = b == 0x8000u ? 0u : b;
+  const uint32_t o = (b & 0x8000u) ? (~b & 0xffffu) : (b | 0x8000u);
+  return (b & 0x7fffu) > 0x7f80u ? 0u : o;
+}
+void test_route_record(xenithium::Fabric &f) {
+  sycl::queue &q = f.compute(0);
+  struct Layout {
+    int experts, cards, card;
+    bool tp;
+    const char *name;
+  };
+  constexpr Layout kLayouts[] = {{512, 4, 0, true, "512 experts, TP"},
+                                 {512, 2, 1, false, "512 experts, EP card 1 of 2"},
+                                 {392, 1, 0, true, "392 experts (not whole lanes)"},
+                                 {1024, 4, 2, true, "1,024 experts, TP"}};
+  constexpr int kTopk = 10;
+  constexpr uint8_t kFill = 0xA5;
+  std::mt19937 rng(337u);
+  std::normal_distribution<float> nd(0.f, 2.f);
+  k::MoeRoute *drt = sycl::aligned_alloc_device<k::MoeRoute>(4096, 1, q);
+  auto want = std::make_unique<k::MoeRoute>(), got = std::make_unique<k::MoeRoute>();
+  for (const Layout &ly : kLayouts) {
+    k::MoeShape s;
+    s.hidden = 256, s.inter = 64, s.experts = ly.experts, s.topk = kTopk, s.shared_inter = 64;
+    s.cards = ly.cards, s.card = ly.card, s.tp = ly.tp;
+    const int E = ly.experts, ld = E + 1, per = ly.tp ? E : E / ly.cards;
+    const int l0 = ly.tp ? 0 : ly.card * per, l1 = l0 + per;
+    std::vector<const uint8_t *> hb(static_cast<size_t>(per));
+    for (int e = 0; e < per; ++e) hb[static_cast<size_t>(e)] = reinterpret_cast<const uint8_t *>(0x7000000000ull + 0x1000ull * static_cast<uint64_t>(e));
+    const uint8_t **blobs = sycl::aligned_alloc_device<const uint8_t *>(4096, hb.size(), q);
+    q.memcpy(blobs, hb.data(), hb.size() * sizeof(void *)).wait();
+    for (int rows : {1, 3, 4, 7, 8, 13, 16, 29, 32, 40, 64}) {
+      const int shape = k::row_shape(rows);
+      std::vector<float> lg(static_cast<size_t>(shape) * ld);
+      for (size_t j = 0; j < lg.size(); ++j) {
+        const float v = nd(rng);
+        lg[j] = j % 3 == 0 ? std::round(v * 2.f) / 2.f : v;  // a third on a coarse grid: bf16 ties broken by the id
+      }
+      lg[5] = std::nanf("");
+      lg[7] = -0.f;
+      lg[9] = 0.f;
+      float *dl = sycl::aligned_alloc_device<float>(4096, lg.size(), q);
+      q.memcpy(dl, lg.data(), lg.size() * 4).wait();
+      q.memset(drt, kFill, sizeof(k::MoeRoute)).wait();
+      k::moe_route(q, s, rows, dl, ld, blobs, drt).wait();
+      q.memcpy(got.get(), drt, sizeof(k::MoeRoute)).wait();
+      sycl::free(dl, q);
+      std::memset(want.get(), kFill, sizeof(k::MoeRoute));
+      k::MoeRoute &w = *want;
+      std::vector<std::vector<int>> listed_rows(static_cast<size_t>(E));  // expert -> its routed rows
+      for (int r = 0; r < shape; ++r) {
+        std::vector<std::pair<uint32_t, int>> keys(static_cast<size_t>(E));
+        for (int e = 0; e < E; ++e) {
+          const uint32_t b = sycl::bit_cast<uint16_t>(bf16(lg[static_cast<size_t>(r) * ld + e]));
+          keys[static_cast<size_t>(e)] = {(route_ordered16(b) << 16) | (0xffffu - static_cast<uint32_t>(e)), e};
+        }
+        std::partial_sort(keys.begin(), keys.begin() + kTopk, keys.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        auto value = [](uint32_t key) {
+          const uint32_t o = key >> 16;
+          const uint16_t vb = static_cast<uint16_t>((o & 0x8000u) ? (o ^ 0x8000u) : (~o & 0xffffu));
+          return static_cast<float>(sycl::bit_cast<bf16>(vb));
+        };
+        float z = 0.f, ex[kTopk];
+        for (int j = 0; j < kTopk; ++j) z += ex[j] = std::exp(value(keys[static_cast<size_t>(j)].first) - value(keys[0].first));
+        int n_in = 0;
+        for (int j = 0; j < kTopk; ++j) {
+          const int e = keys[static_cast<size_t>(j)].second;
+          w.ids[r][j] = e;
+          w.topw[r][j] = ex[j] / z;
+          if (r < rows && e >= l0 && e < l1) {
+            listed_rows[static_cast<size_t>(e)].push_back(r);
+            ++n_in;
+          }
+        }
+        w.row_n[r] = n_in;
+        w.shared_gate[r] = 1.f / (1.f + std::exp(-static_cast<float>(bf16(lg[static_cast<size_t>(r) * ld + E]))));
+      }
+      std::vector<int> slot_of(static_cast<size_t>(E), -1);
+      int u = 0;
+      for (int e = l0; e < l1; ++e) {
+        const auto &rs = listed_rows[static_cast<size_t>(e)];
+        if (rs.empty()) continue;
+        uint32_t lo = 0u, hi = 0u;
+        for (int r : rs) (r < 32 ? lo : hi) |= 1u << (r & 31);
+        w.expert[u] = e;
+        w.blob[u] = hb[static_cast<size_t>(e - l0)];
+        w.mask[u] = lo;
+        if (shape > k::kStepRows32) w.mask_hi[u] = hi;
+        if (shape <= k::kStepRows32)
+          for (int r = 0; r < shape; ++r) w.weight[r][u] = 0.f;
+        slot_of[static_cast<size_t>(e)] = u++;
+      }
+      w.count = u;
+      w.shared_lo = ly.card * (s.shared_inter / 16) / ly.cards;
+      w.shared_hi = (ly.card + 1) * (s.shared_inter / 16) / ly.cards;
+      for (int r = 0; r < rows; ++r) {
+        std::vector<int> slots;
+        for (int j = 0; j < kTopk; ++j) {
+          const int e = w.ids[r][j];
+          if (e < l0 || e >= l1) continue;
+          const int sl = slot_of[static_cast<size_t>(e)];
+          w.weight[r][sl] = got->topw[r][j];  // a routed pair's weight is its topw, bit for bit
+          slots.push_back(sl);
+        }
+        std::sort(slots.begin(), slots.end());
+        for (size_t j = 0; j < slots.size(); ++j) w.row_slot[r][j] = static_cast<int16_t>(slots[j]);
+      }
+      // topw and the shared gate come from the device's exp: within 1e-5, then the device's bits for the byte check
+      bool close = true;
+      for (int r = 0; r < shape; ++r) {
+        for (int j = 0; j < kTopk; ++j) {
+          close &= std::fabs(got->topw[r][j] - w.topw[r][j]) <= 1e-5f;
+          w.topw[r][j] = got->topw[r][j];
+        }
+        close &= std::fabs(got->shared_gate[r] - w.shared_gate[r]) <= 1e-5f;
+        w.shared_gate[r] = got->shared_gate[r];
+      }
+      const bool bytes = std::memcmp(got.get(), want.get(), sizeof(k::MoeRoute)) == 0;
+      char what[200];
+      std::snprintf(what, sizeof what, "route record, %s, rows %d (shape %d): %d experts listed, record == host %s", ly.name, rows, shape, u,
+                    bytes && close ? "byte for byte (topw within 1e-5)" : bytes ? "but topw off" : "DIFFERS");
+      expect(bytes && close, what);
+    }
+    sycl::free(blobs, q);
+  }
+  sycl::free(drt, q);
+}
+
 // One card, cards = 1: every expert lives here.
 void test_one(xenithium::Fabric &f, const Model &m, const char *tag) {
   Card d = make_card(f, 0, m, 1);
@@ -1781,6 +1916,7 @@ int main() {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
+    test_route_record(f);
     {
       const Model small = make_model(512, 256, 256, 32, 4, 6, 7u);
       test_one(f, small, "small (h 512, inter 256, 32 experts, top-4)");

@@ -62,6 +62,51 @@ inline uint32_t ordered16(uint32_t b) {  // Selects only (the early return cost 
   return (b & 0x7fffu) > 0x7f80u ? 0u : o;
 }
 
+// The route's selection key of expert e's logit: ordered16(bf16 bits) << 16 | (0xffff - e). Keys are unique, so one
+// unsigned maximum is the larger bf16 value, then the lower expert id.
+inline uint32_t route_key(float logit, int e) {
+  return (ordered16(sycl::bit_cast<uint16_t>(bf16(logit))) << 16) | (0xffffu - static_cast<uint32_t>(e));
+}
+inline int route_key_expert(uint32_t key) { return static_cast<int>(0xffffu - (key & 0xffffu)); }
+inline float route_key_value(uint32_t key) {  // the bf16 value back (ordered16's inverse on non-NaN values)
+  const uint32_t o = key >> 16;
+  const uint16_t vb = static_cast<uint16_t>((o & 0x8000u) ? (o ^ 0x8000u) : (~o & 0xffffu));
+  return static_cast<float>(sycl::bit_cast<bf16>(vb));
+}
+
+// The largest of N keys as a tree (log2 N dependent steps; an in-order loop is N - 1). Exact in any order.
+template <int N>
+inline uint32_t tree_max(const uint32_t (&k)[N]) {
+  static_assert((N & (N - 1)) == 0, "tree_max: a power of two");
+  uint32_t t[N];
+#pragma unroll
+  for (int x = 0; x < N; ++x) t[x] = k[x];
+#pragma unroll
+  for (int w = N / 2; w >= 1; w /= 2)
+#pragma unroll
+    for (int x = 0; x < w; ++x) t[x] = t[x] > t[x + w] ? t[x] : t[x + w];
+  return t[0];
+}
+
+// A bitmap's set bits below bit n (n < N x 32), and all of them.
+template <int N>
+inline int bits_below(const uint32_t (&w)[N], int n) {
+  int c = 0;
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    const uint32_t keep = k < (n >> 5) ? ~0u : k == (n >> 5) ? (1u << (n & 31)) - 1u : 0u;
+    c += static_cast<int>(sycl::popcount(w[k] & keep));
+  }
+  return c;
+}
+template <int N>
+inline int bits_total(const uint32_t (&w)[N]) {
+  int c = 0;
+#pragma unroll
+  for (int k = 0; k < N; ++k) c += static_cast<int>(sycl::popcount(w[k]));
+  return c;
+}
+
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
@@ -308,24 +353,29 @@ inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, con
 }
 
 // ---- launch 2: route ----------------------------------------------------------------------------
-// One work-group, one 16-lane sub-group per row; latency-bound, so no dependent chains:
-// - each lane loads its keys as contiguous vectors (experts [lane PER, lane PER + PER));
-// - every lane derives each pass's winner from the reduced key itself, lane j keeps pass j;
-// - the list is built through a presence table in SLM indexed by expert id: lane j of row r ORs
-// bit r into mask[e] and stores w into wt[e][r] (a row names an expert once); after one
-// barrier, item i owns experts [i P, i P + P) and the list order is ascending expert id over
-// this card's list range: u = exclusive scan of present-expert counts over the work-group. A per-slot
-// first-appearance scan over SLM or over sub-group broadcasts is slower than this table + scan.
-// Hits (optional, device [experts]) += 1 per expert of the list: the decode reads the server's hot-expert
-// ranking counts (one read per expert per step). Each list entry has one owner item, so a plain add is race-free.
-// Per-row rule a row hands the layer's pool experts
-// it routes to (cold[] == 2) to the host pool when it routes to at least cpu.min_cold of them (a sub-group sum over its
-// top-k lanes), so a (row, expert) pair's unit is a function of that row alone. Experts with pool rows go to cpu_slot /
-// cpu_blob / cpu_mask (the pool's rows) and the mailbox in list order; an expert whose every row is the pool's gets a null
-// blob[] entry (gate_up / down skip it), one that other rows need stays on the card (the wait launch overwrites only the
-// pool's rows of its partial). Then x's rows to cpu.x and the request number (a device counter: unique per graph replay)
-// to the mailbox after a system-scope release fence. A per-row rule keeps a sequence's bits from depending on its
-// batch-mates' routes.
+// One work-group, one 16-lane sub-group per row. The launch is one chain of latencies (an item per hardware thread, no
+// work to spread), so each phase keeps its dependent chain short and nothing waits on a global round trip it could
+// have issued earlier:
+// - lane l holds experts l, l + 16, l + 32, ... as keys (route_key: order-preserving bf16 value << 16 | 0xffff - id):
+//   one load message reads 16 adjacent logits. Keys are unique, so a maximum is the larger value, then the lower id;
+// - K passes: the lane's tree maximum, the sub-group maximum, the winner cleared; lane j keeps pass j's key;
+// - the softmax over lanes < K: one sub-group sum, the same lanes in the same order whatever the layout;
+// - the list is ascending expert id over this card's list range. Lane j of row r ORs bit r into the expert's row mask
+//   and the expert's bit into a presence bitmap (SLM); after one barrier an expert's slot is the count of present
+//   experts below it (bits_below), so every lane knows its slot without a work-group scan. The expert's first row
+//   writes its list entry (id, blob, row mask, hits, the zeros of the rows not routed to it), every lane its own
+//   weight and its row slot (its expert's rank among the row's listed experts, from the sub-group's other lanes);
+// - the lane's expert's blob pointer and hit counter are read right after the selection, so their round trip runs
+//   under the barriers. Hits (optional, device [experts]) += 1 per expert of the list: the decode reads the server's
+//   hot-expert ranking counts. Each expert has one writer (its first row), so a plain add is race-free.
+// Per-row rule for the CPU path: a row hands the layer's pool experts it routes to (cold[] == 2) to the host pool when
+// it routes to at least cpu.min_cold of them (a sub-group sum over its top-k lanes), so a (row, expert) pair's unit is
+// a function of that row alone. Experts with pool rows (a second bitmap) go to cpu_slot / cpu_blob / cpu_mask (the
+// pool's rows) and the mailbox in list order (index = pool experts below it); an expert whose every row is the pool's
+// gets a null blob[] entry (gate_up / down skip it), one that other rows need stays on the card (the wait launch
+// overwrites only the pool's rows of its partial). Then x's rows to cpu.x and the request number (a device counter:
+// unique per graph replay) to the mailbox after a system-scope release fence. A per-row rule keeps a sequence's bits
+// from depending on its batch-mates' routes.
 template <int kM, int PER, bool kCpu, bool kFull>
 sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                   uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, MoeCpuLink cpu = {}) {
@@ -333,183 +383,147 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
   const int E = s.experts, K = s.topk, card = s.card, cards = s.cards, per_ep = E / s.cards;
   const int l0 = s.tp ? 0 : card * per_ep, l1 = s.tp ? E : (card + 1) * per_ep;  // the list's experts
   const int T = s.shared_inter / kW;
-  const int m0 = l0, m1 = l1;  // the presence table covers the list's experts
   constexpr int kItems = kM * kRouteLanes;
-  // The 64-row shape (kWide): an expert's rows are two mask words (rows 0-31, 32-63), and the table of
-  // weights per (expert, row) is gone - 512 experts x 64 rows would be all of the SLM - so each lane writes its own
-  // weight into the record once its expert's slot is known (rt->weight then holds a row's own slots only).
+  // The 64-row shape (kWide): an expert's rows are two mask words (rows 0-31, 32-63). Each lane writes its own weight
+  // into the record; the other shapes also write the zeros of a slot's unrouted rows (the 64-row record holds a row's
+  // own slots only: the combine reads no others).
   constexpr bool kWide = kM > kStepRows32;
   constexpr int kMaskWords = kWide ? 2 : 1;
   static_assert(!kWide || !kCpu, "moe route: the CPU path stops at 32 rows");
+  constexpr int kEntries = PER * kRouteLanes;  // the experts an instance can list (>= l1 - l0)
+  constexpr int kPerItem = std::max(1, kEntries / kItems);  // table entries an item zeroes
+  constexpr int kBitWords = kEntries / 32;
   return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> mask(sycl::range<1>(kMoeMaxExperts * kMaskWords), h);  // [expert][word]
-    sycl::local_accessor<uint32_t, 1> cmask(sycl::range<1>(kCpu ? kMoeMaxExperts : 1), h);  // The pool's rows per expert
-    // The list's experts x kM (32 rows x 1,024 experts would be all of the SLM)
-    sycl::local_accessor<float, 1> wt(sycl::range<1>(kWide ? 1 : static_cast<size_t>(m1 - m0) * kM), h);
-    sycl::local_accessor<int16_t, 1> slot_of(sycl::range<1>(kMoeMaxExperts), h);  // A listed expert's slot
+    sycl::local_accessor<uint32_t, 1> mask(sycl::range<1>(kEntries * kMaskWords), h);  // [expert][word]: its rows
+    sycl::local_accessor<uint32_t, 1> present(sycl::range<1>(kBitWords), h);  // bit e: expert e is listed
+    sycl::local_accessor<uint32_t, 1> cmask(sycl::range<1>(kCpu ? kEntries : 1), h);  // the pool's rows per expert
+    sycl::local_accessor<uint32_t, 1> pooled(sycl::range<1>(kCpu ? kBitWords : 1), h);  // bit e: expert e has pool rows
     h.parallel_for<MoeRouteK<kM, PER, kCpu, kFull>>(
         sycl::nd_range<1>(kItems, kItems), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kRouteLanes)]] {
           const auto sg = it.get_sub_group();
           const int r = static_cast<int>(sg.get_group_linear_id());
           const int lane = static_cast<int>(sg.get_local_linear_id());
           const int i = static_cast<int>(it.get_local_linear_id());
-          const int P = (m1 - m0 + kItems - 1) / kItems;  // table entries per item
-          for (int x = 0; x < P; ++x) {
-            const int e = i * P + x;
-            if (e < m1 - m0) {
+#pragma unroll
+          for (int x = 0; x < kPerItem; ++x) {
+            const int e = i * kPerItem + x;
+            if (e < l1 - l0) {
               mask[e * kMaskWords] = 0u;
               if constexpr (kWide) mask[e * kMaskWords + 1] = 0u;
               if constexpr (kCpu) cmask[e] = 0u;
             }
           }
-          uint32_t key[PER];
-          const float *lr = logits + static_cast<size_t>(r) * ld + lane * PER;
-          if constexpr (kFull) {  // E == kRouteLanes x PER, every lane's PER keys exist: no guards, -1.7 us per launch
-#pragma unroll
-            for (int x = 0; x < PER; x += 4) {
-              const sycl::vec<float, 4> v4 = *reinterpret_cast<const sycl::vec<float, 4> *>(lr + x);
-#pragma unroll
-              for (int c = 0; c < 4; ++c)
-                key[x + c] = (ordered16(sycl::bit_cast<uint16_t>(bf16(v4[c]))) << 16) | (0xffffu - static_cast<uint32_t>(lane * PER + x + c));
-            }
-          } else {
-#pragma unroll
-            for (int x = 0; x < PER; x += 4) {
-              const int e0 = lane * PER + x;
-              sycl::vec<float, 4> v4(0.f);
-              if (e0 + 3 < E) v4 = *reinterpret_cast<const sycl::vec<float, 4> *>(lr + x);
-#pragma unroll
-              for (int c = 0; c < 4; ++c) {
-                const int e = e0 + c;
-                const uint32_t b = sycl::bit_cast<uint16_t>(bf16(v4[c]));
-                key[x + c] = e < E ? ((ordered16(b) << 16) | (0xffffu - static_cast<uint32_t>(e))) : 0u;
-              }
-            }
+          if (i < kBitWords) {
+            present[i] = 0u;
+            if constexpr (kCpu) pooled[i] = 0u;
           }
-          int my_e = 0;
-          float my_v = 0.f, top = 0.f;
-          for (int j = 0; j < K; ++j) {
-            uint32_t m = 0;
+          const float *lr = logits + static_cast<size_t>(r) * ld + lane;
+          uint32_t key[PER];
 #pragma unroll
-            for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
-            m = sycl::reduce_over_group(sg, m, sycl::maximum<uint32_t>());
+          for (int x = 0; x < PER; ++x) {  // (kFull: every lane's PER keys exist; else a clamped load, then a select)
+            const int e = x * kRouteLanes + lane;
+            const bool live = kFull || e < E;
+            key[x] = live ? route_key(lr[live ? x * kRouteLanes : 0], e) : 0u;
+          }
+          const float gate_logit = logits[static_cast<size_t>(r) * ld + E];  // the shared expert's, read with the keys
+          uint32_t mine = 0u, top = 0u;  // lane j < K: the j-th largest key; top: the largest
+          for (int j = 0; j < K; ++j) {
+            const uint32_t m = sycl::reduce_over_group(sg, tree_max(key), sycl::maximum<uint32_t>());
 #pragma unroll
             for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
-            const uint32_t o = m >> 16;
-            const uint16_t vb = static_cast<uint16_t>((o & 0x8000u) ? (o ^ 0x8000u) : (~o & 0xffffu));
-            const float v = static_cast<float>(sycl::bit_cast<bf16>(vb));
-            if (j == 0) top = v;
-            if (lane == j) {
-              my_e = static_cast<int>(0xffffu - (m & 0xffffu));
-              my_v = v;
-            }
+            if (j == 0) top = m;
+            if (lane == j) mine = m;
           }
-          const float ex = lane < K ? sycl::exp(my_v - top) : 0.f;
+          const int my_e = lane < K ? route_key_expert(mine) : 0;
+          const float my_v = lane < K ? route_key_value(mine) : 0.f;
+          const float ex = lane < K ? sycl::exp(my_v - route_key_value(top)) : 0.f;
           const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
           const float wv = ex / z;
           if (lane < K) {
             rt->ids[r][lane] = my_e;
             rt->topw[r][lane] = wv;
           }
-          if (lane == 0) {
-            const float g = static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + E]));
-            rt->shared_gate[r] = 1.f / (1.f + sycl::exp(-g));
-          }
-          sycl::group_barrier(it.get_group());  // mask zeroed
+          if (lane == 0) rt->shared_gate[r] = 1.f / (1.f + sycl::exp(-static_cast<float>(bf16(gate_logit))));
+          // The list covers this card's experts (EP) or all of them (TP).
+          const bool in = lane < K && r < rows && my_e >= l0 && my_e < l1;
+          const int el = in ? my_e - l0 : 0;
+          const uint8_t *blob = in && blobs ? blobs[el] : nullptr;
+          const uint32_t hit = in && hits ? hits[my_e] : 0u;
           // the CPU path (uniform: every item reads the same words)
           const bool cpu_on = kCpu && cpu.mail != nullptr && rows >= cpu.min_rows && cpu.state[1] != 0u;
-          // The list covers this card's experts (EP) or all of them (TP).
-          const bool in = lane < K && r < rows && my_e >= m0 && my_e < m1;
-          const bool pool_e = cpu_on && in && my_e >= l0 && my_e < l1 && cold[my_e - l0] == 2;
-          const int n_pool = cpu_on ? sycl::reduce_over_group(sg, pool_e ? 1 : 0, sycl::plus<int>()) : 0;  // this row's pool experts (cpu_on uniform)
+          const bool pool_e = cpu_on && in && cold[el] == 2;
+          const int n_pool = cpu_on ? sycl::reduce_over_group(sg, pool_e ? 1 : 0, sycl::plus<int>()) : 0;  // this row's pool experts
           // The row's listed experts' count (its slot list: below, the combine's)
           const int n_in = sycl::reduce_over_group(sg, in ? 1 : 0, sycl::plus<int>());
           if (lane == 0) rt->row_n[r] = n_in;
-          if (in) {
-            const int el = my_e - m0;
-            const int word = kWide ? r >> 5 : 0;
-            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
-                mask[el * kMaskWords + word])
-                .fetch_or(1u << (kWide ? r & 31 : r));
-            if constexpr (kCpu) {
-              if (pool_e && n_pool >= cpu.min_cold)
-                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(cmask[el])
-                    .fetch_or(1u << r);
-            }
-            if constexpr (!kWide) wt[el * kM + r] = wv;
+          int rank = 0;  // among the row's listed experts: ascending id = ascending slot
+          for (int k2 = 0; k2 < K; ++k2) {
+            const int o = sycl::select_from_group(sg, in ? my_e : -1, k2);
+            rank += in && o >= 0 && o < my_e ? 1 : 0;
           }
-          sycl::group_barrier(it.get_group());
-          int cnt = 0, ncold = 0;  // ncold: experts with pool rows
-          // an expert's rows: its mask word(s) from the table
-          auto rows_lo = [&](int e) { return mask[(e - m0) * kMaskWords]; };
-          auto rows_hi = [&](int e) { return kWide ? mask[(e - m0) * kMaskWords + kMaskWords - 1] : 0u; };
-          for (int x = 0; x < P; ++x) {
-            const int e = m0 + i * P + x;
-            if (e < m1 && (rows_lo(e) | rows_hi(e)) != 0u) {
-              ++cnt;
-              if constexpr (kCpu) {
-                if (cmask[e - m0] != 0u) ++ncold;
+          sycl::group_barrier(it.get_group());  // the tables zeroed
+          auto atomic_or = [](uint32_t &word, uint32_t bit) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(word)
+                .fetch_or(bit);
+          };
+          if (in) {
+            atomic_or(mask[el * kMaskWords + (kWide ? r >> 5 : 0)], 1u << (kWide ? r & 31 : r));
+            atomic_or(present[el >> 5], 1u << (el & 31));
+            if constexpr (kCpu) {
+              if (pool_e && n_pool >= cpu.min_cold) {
+                atomic_or(cmask[el], 1u << r);
+                atomic_or(pooled[el >> 5], 1u << (el & 31));
               }
             }
           }
-          int u = sycl::exclusive_scan_over_group(it.get_group(), cnt, sycl::plus<int>());
-          if (i == kItems - 1) rt->count = u + cnt;
+          sycl::group_barrier(it.get_group());
+          uint32_t listed[kBitWords];
+#pragma unroll
+          for (int w = 0; w < kBitWords; ++w) listed[w] = present[w];
           if (i == 0) {
+            rt->count = bits_total(listed);
             rt->shared_lo = card * T / cards;
             rt->shared_hi = (card + 1) * T / cards;
           }
-          int cr = 0, n_cpu = 0;
-          if (cpu_on) {
-            cr = sycl::exclusive_scan_over_group(it.get_group(), ncold, sycl::plus<int>());
-            n_cpu = sycl::group_broadcast(it.get_group(), cr + ncold, kItems - 1);  // <= rows x topk <= kMoeCpuMax (setup checks)
-          }
-          for (int x = 0; x < P; ++x) {
-            const int e = m0 + i * P + x;
-            if (e >= l1) break;
-            if (e < l0) continue;
-            const uint32_t mk = rows_lo(e), mk_hi = rows_hi(e);
-            if (!(mk | mk_hi)) continue;
-            const uint8_t *b = blobs ? blobs[e - l0] : nullptr;
-            uint32_t cm = 0u;
-            if constexpr (kCpu) cm = cmask[e - m0];
-            if (kCpu && cm != 0u && cr < kMoeCpuMax) {  // the pool's rows of it
-              rt->cpu_slot[cr] = u;
-              rt->cpu_blob[cr] = b;
-              rt->cpu_mask[cr] = cm;
-              cpu.mail->mask[cr] = cm;
-              cpu.mail->blob[cr] = reinterpret_cast<uint64_t>(b);
-              ++cr;
-              if (cm == mk) b = nullptr;  // every row the pool's: the card skips it
-            }
-            rt->expert[u] = e;
-            rt->blob[u] = b;
-            rt->mask[u] = mk;
-            if constexpr (kWide) rt->mask_hi[u] = mk_hi;
-            if (hits) hits[e] += 1u;
-            if constexpr (!kWide) {
+          int n_cpu = 0, cpu_index = kMoeCpuMax;  // the expert's index among the pool's experts (kMoeCpuMax: none)
+          if constexpr (kCpu) {
+            uint32_t pool_bits[kBitWords];
 #pragma unroll
-              for (int rr = 0; rr < kM; ++rr) rt->weight[rr][u] = (mk >> rr) & 1u ? wt[(e - m0) * kM + rr] : 0.f;
-            }
-            slot_of[e - m0] = static_cast<int16_t>(u);
-            ++u;
+            for (int w = 0; w < kBitWords; ++w) pool_bits[w] = cpu_on ? pooled[w] : 0u;
+            n_cpu = sycl::min(bits_total(pool_bits), kMoeCpuMax);  // <= rows x topk <= kMoeCpuMax (setup checks)
+            if (in && cmask[el] != 0u) cpu_index = bits_below(pool_bits, el);
           }
-          // Each row's slots in ascending order: lane k's slot at its expert's rank among the row's listed
-          // experts (ascending id = ascending slot), the ranks from the sub-group's other lanes
-          sycl::group_barrier(it.get_group());
-          {
-            const int me = in ? my_e : -1;
-            int rank = 0;
-            for (int k2 = 0; k2 < K; ++k2) {
-              const int o = sycl::select_from_group(sg, me, k2);
-              rank += o >= 0 && o < me ? 1 : 0;
-            }
-            if (in) {
-              const int slot = slot_of[my_e - m0];
-              rt->row_slot[r][rank] = static_cast<int16_t>(slot);
-              if constexpr (kWide) rt->weight[r][slot] = wv;
+          if (in) {
+            const int slot = bits_below(listed, el);
+            rt->row_slot[r][rank] = static_cast<int16_t>(slot);
+            rt->weight[r][slot] = wv;
+            const uint32_t mk = mask[el * kMaskWords], mk_hi = kWide ? mask[el * kMaskWords + 1] : 0u;
+            const int first = mk != 0u ? sycl::ctz(mk) : 32 + sycl::ctz(mk_hi | 0x80000000u);
+            if (r == first) {  // the expert's list entry
+              const uint8_t *b = blob;
+              if constexpr (kCpu) {
+                if (cpu_index < kMoeCpuMax) {  // the pool's rows of it
+                  const uint32_t cm = cmask[el];
+                  rt->cpu_slot[cpu_index] = slot;
+                  rt->cpu_blob[cpu_index] = b;
+                  rt->cpu_mask[cpu_index] = cm;
+                  cpu.mail->mask[cpu_index] = cm;
+                  cpu.mail->blob[cpu_index] = reinterpret_cast<uint64_t>(b);
+                  if (cm == mk) b = nullptr;  // every row the pool's: the card skips it
+                }
+              }
+              rt->expert[slot] = my_e;
+              rt->blob[slot] = b;
+              rt->mask[slot] = mk;
+              if constexpr (kWide) rt->mask_hi[slot] = mk_hi;
+              if (hits) hits[my_e] = hit + 1u;
+              if constexpr (!kWide) {
+#pragma unroll
+                for (int rr = 0; rr < kM; ++rr)
+                  if (!((mk >> rr) & 1u)) rt->weight[rr][slot] = 0.f;
+              }
             }
           }
-          n_cpu = sycl::min(n_cpu, kMoeCpuMax);
           if (cpu.mail && i == 0) rt->cpu_n = n_cpu;
           if (kCpu && n_cpu > 0) {  // uniform: x's rows to the pool, then the request
             using v4 = sycl::vec<uint32_t, 4>;
