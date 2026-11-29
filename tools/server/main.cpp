@@ -53,8 +53,6 @@ namespace {
 
 xenithium::server::Server *g_server = nullptr;
 
-using xenithium::server::secret_name;
-
 // The oneAPI compiler this server was built with ("2025.3.0" from __INTEL_LLVM_COMPILER = 20250300), else the
 // compiler's own version string.
 std::string oneapi_version() {
@@ -70,7 +68,6 @@ std::string oneapi_version() {
 // The XEN_ variables as the server was started with them, taken first thing in main: the server sets some of its own
 // later (XEN_EMU_CARD), which are not part of how it was started.
 std::vector<std::string> g_start_env;
-
 
 void on_signal(int) {
   if (g_server) g_server->stop();
