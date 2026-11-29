@@ -171,19 +171,32 @@ std::vector<PowerPoint> PowerMeter::trace(double from_s, size_t max_points) cons
   const size_t begin = static_cast<size_t>(std::ranges::lower_bound(samples_, from_s, {}, &PowerSample::at_s) - samples_.begin());
   if (samples_.size() < begin + 2 || max_points == 0) return points;
   const size_t stride = std::max<size_t>(1, (samples_.size() - begin - 1 + max_points - 1) / max_points);
+  // The points' ends: every stride-th reading, but none closer than half a sampling period to the one before. A mark
+  // lands between two periodic readings, and the energy counters step in coarse increments: one step over a few
+  // milliseconds reads as kilowatts. A short span joins the next one; the last one joins the span before it.
+  constexpr double kMinPointSeconds = 0.5 / kSamplesPerSecond;
+  std::vector<size_t> ends{begin};
   for (size_t at = begin + stride; at < samples_.size(); at += stride) {
-    const PowerSample &from = samples_[at - stride], &to = samples_[at];
+    if (samples_[at].at_s - samples_[ends.back()].at_s >= kMinPointSeconds) ends.push_back(at);
+    else if (at + stride >= samples_.size()) {  // the last end: it replaces the one before when that is not the start
+      if (ends.size() > 1) ends.back() = at;
+      else ends.push_back(at);
+    }
+  }
+  for (size_t e = 1; e < ends.size(); ++e) {
+    const PowerSample &from = samples_[ends[e - 1]], &to = samples_[ends[e]];
     const double seconds = to.at_s - from.at_s;
     if (seconds <= 0) continue;
     PowerPoint point{.at_s = to.at_s - from_s, .watts = {}, .mhz = 0};
     double mhz_sum = 0;
+    int mhz_cards = 0;
     for (size_t card = 0; card < cards_.size(); ++card) {
       point.watts.push_back(static_cast<double>(delta(from.energy_uj[card], to.energy_uj[card])) * kMicro / seconds);
-      mhz_sum += to.mhz[card];
+      if (to.mhz[card] > 0) mhz_sum += to.mhz[card], ++mhz_cards;  // an idle card's 0 is no clock, as in use()
     }
-    point.mhz = mhz_sum / static_cast<double>(cards_.size());
+    point.mhz = mhz_cards ? mhz_sum / mhz_cards : 0;
     // the hottest reading and every throttle reason of the samples since the previous point
-    for (size_t s = at - stride + 1; s <= at; ++s)
+    for (size_t s = ends[e - 1] + 1; s <= ends[e]; ++s)
       for (size_t card = 0; card < cards_.size(); ++card) {
         point.temp_c = std::max(point.temp_c, samples_[s].temp_c[card]);
         std::string word;

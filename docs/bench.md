@@ -172,7 +172,10 @@ clock (`rp0_freq`). No root is needed.
   efficient stream count is visible. Tokens per joule is the same number as tok/s per watt.
 - The run file keeps a trace of power over time and the power before the first scenario (`idle_watts`); the HTML page
   draws it under the run's timeline with the cards' power limit. Beside it, per trace point, the hottest card's
-  package temperature (`trace_temp_c`) and every throttle reason seen since the point before (`trace_throttle`).
+  package temperature (`trace_temp_c`) and every throttle reason seen since the point before (`trace_throttle`). A
+  point spans at least half a sampling period: a scenario's start or end lands between two readings, and the energy
+  counters step in coarse increments, so a span of a few milliseconds would read as kilowatts. Its clock is the mean
+  of the cards that report one (an idle card reads 0).
 - The counters cover the whole card: anything else running on it is counted, an idle second card too. The host's CPU
   and the rest of the machine are not counted, so this is not the wall-socket figure.
 - It says nothing about an endpoint on another machine; `auto` leaves it off there.

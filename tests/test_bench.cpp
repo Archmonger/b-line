@@ -344,6 +344,23 @@ void test_power() {
       const auto hot = meter->trace(0, 1);
       CHECK(hot.size() == 1 && hot[0].temp_c == 88 && hot[0].throttle == "pl1 thermal", "power: a point keeps the hottest reading and every throttle reason since the previous one ('%s')",
             hot.empty() ? "" : hot[0].throttle.c_str());
+      // a mark a few milliseconds after another, across one energy-counter step: no point of its own (it would read as
+      // kilowatts), and the clock is the mean of the cards that report one (card1 has none), not of every card
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      write_text(root / "card0/device/hwmon/hwmon3/energy1_input", "1000000\n");
+      write_text(root / "card1/device/hwmon/hwmon3/energy1_input", "1000000\n");
+      const double quiet_s = meter->mark();
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      meter->mark();
+      write_text(root / "card0/device/hwmon/hwmon3/energy1_input", "4000000\n");  // +3 J in one step
+      meter->mark();
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      meter->mark();
+      double peak = 0;
+      const auto points = meter->trace(quiet_s, 100);
+      for (const b::PowerPoint &pt : points) peak = std::max(peak, pt.watts[0]);
+      CHECK(!points.empty() && peak < 30 && points.back().mhz == 2400, "power: a span of a few ms joins the next one (peak %g W); the clock of the cards that report one (%g MHz)",
+            peak, points.empty() ? 0.0 : points.back().mhz);
     }
   }
   fs::remove_all(root);

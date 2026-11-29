@@ -96,7 +96,7 @@ struct PowerCard {
 struct PowerPoint {
   double at_s = 0;  // since the run's first scenario began
   std::vector<double> watts;  // per card, mean since the previous point
-  double mhz = 0;  // actual GPU clock, mean over the cards
+  double mhz = 0;  // actual GPU clock, mean over the cards that report one (an idle card reads 0)
   double temp_c = 0;  // the hottest card's GPU package since the previous point (0 = not readable)
   std::string throttle = {};  // what limited a card's clock since the previous point ("pl1 thermal"); empty = nothing (or not readable)
 };
