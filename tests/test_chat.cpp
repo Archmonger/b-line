@@ -290,6 +290,23 @@ void recovery_cases(const text::ChatFormat &fmt) {
                 want_of("", "Set a=foo> b and\n=terminal> is the arrow\n=terminal>\nno param\n=", {}));
   recovery_case(fmt, "prose_mid_line", false, t, "x =terminal>\n<parameter=command>\nls\n</parameter>",
                 want_of("", "x =terminal>\n<parameter=command>\nls\n</parameter>", {}));
+  // (C) inside <tool_call>, a `<function=` that lost its `<` (or `<function`): the call is returned; with no
+  // parameters it is an empty call (the tool reports the missing argument instead of the turn ending silently).
+  recovery_case(fmt, "preamble_function_lost_lt", true, t,
+                "r</think>Testing:\n\n<tool_call>\nfunction=execute_code>\n<parameter=code>\nprint(1 > 0)\n</parameter>\n</function>\n</tool_call>",
+                want_of("r", "Testing:", {{"execute_code", "{\"code\": \"print(1 > 0)\"}"}}));
+  recovery_case(fmt, "preamble_eq_name", false, t,
+                "<tool_call>\n=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "", {{"terminal", "{\"command\": \"ls\"}"}}));
+  recovery_case(fmt, "preamble_function_lost_lt_no_params", false, t,
+                "Checking:\n<tool_call>\nfunction=execute_code>\n</function>\n</tool_call>",
+                want_of("", "Checking:", {{"execute_code", "{}"}}));
+  recovery_case(fmt, "preamble_lost_lt_then_call", false, t,
+                "<tool_call>\nfunction=terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=execute_code>\n<parameter=code>\ny\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "", {{"terminal", "{\"command\": \"pwd\"}"}, {"execute_code", "{\"code\": \"y\"}"}}));
+  recovery_case(fmt, "preamble_unknown_name", false, t,
+                "a<tool_call>\nfunction=execute_cod>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "a", {}));
   // With no tools in the request the prefix-less form stays text.
   recovery_case(fmt, "missing_prefix_no_tools", false, nullptr, "=terminal>\n<parameter=command>\nls\n</parameter>",
                 want_of("", "=terminal>\n<parameter=command>\nls\n</parameter>", {}));

@@ -110,6 +110,18 @@ class Qwen3Parser final : public text::OutputParser {
         if (k == kThinkEnd) return;
         return text(t);
       case kPreamble:
+        if (k == kParamStart || k == kFuncEnd) {  // `<tool_call>` then `function=NAME>` (the `<` lost) or `=NAME>`
+          std::string nm;
+          if (preamble_name(nm)) {
+            pre_.clear();
+            name_ = nm;
+            if (k == kFuncEnd) return end_call(), void(s2_ = kBetween);  // no parameters: an empty call
+            s2_ = kArgs;
+            in_param_ = true;
+            args_ += t;
+            return;
+          }
+        }
         if (k == kToolEnd) end_call(), s2_ = kContent, line_start_ = false;
         else if (k == kFuncPrefix) s2_ = kName, pre_.clear();
         else pre_ += t;
@@ -150,6 +162,20 @@ class Qwen3Parser final : public text::OutputParser {
     for (const auto &x : names_)
       if (x == n) return true;
     return false;
+  }
+  // The preamble of a <tool_call> whose `<function=` lost its `<` (or all of `<function`): `function=NAME>` or
+  // `=NAME>` alone, then <parameter= or </function>. NAME must be one of the request's tools when it lists any.
+  bool preamble_name(std::string &out) const {
+    std::string_view s = py_strip(pre_);
+    if (s.substr(0, 8) == "function") s.remove_prefix(8);
+    if (s.size() < 3 || s.front() != '=' || s.back() != '>') return false;
+    s = s.substr(1, s.size() - 2);
+    for (const char c : s)
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+        return false;
+    if (!names_.empty() && !known_name(s)) return false;
+    out.assign(s.data(), s.size());
+    return true;
   }
   bool name_prefix(std::string_view n) const {
     for (const auto &x : names_)
