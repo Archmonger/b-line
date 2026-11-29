@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string_view>
 
@@ -280,17 +281,38 @@ class Backend final : public serve::Backend {
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
-    // tokens (131,072, ...) does not record them. Bucket by bucket, ascending, while the tighter card keeps
-    // kGraphVramFloorGiB free: the graphs hold VRAM outside the placement budget. Buckets past the floor record on
-    // first use.
+    // tokens (131,072, ...) does not record them. With --conf-rows the layout set comes between: first the buckets
+    // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the
+    // floors leave thus goes to the layouts that every step of an agent conversation can take before graphs that only
+    // steps past kLayoutBoundMax replay (those record on first use once the floor is reached).
+    const auto buckets = m.bound_buckets();
+    const bool conf_layouts = o_.conf_rows != 0;
+    const auto split = conf_layouts ? std::upper_bound(buckets.begin(), buckets.end(), kLayoutBoundMax) : buckets.begin();
+    record_buckets_ahead({buckets.begin(), split});
+    if (conf_layouts) record_conf_layouts();
+    record_buckets_ahead({split, buckets.end()});
+  }
+
+ private:
+  // The layouts' buckets: the first (2,048 tokens: rows that select every block) and the one up to 65,536 tokens
+  // (Model::bound_bucket), which together hold every step whose rows sit within 64K tokens.
+  static constexpr int64_t kLayoutBoundMax = 65536;
+
+  // The step and drafter graphs of these bound buckets for every key recorded so far, recorded ahead without running.
+  // Bucket by bucket, ascending, while the tighter card keeps kGraphVramFloorGiB free: the graphs hold VRAM outside the
+  // placement budget. Buckets past the floor record on first use.
+  void record_buckets_ahead(std::span<const int64_t> buckets) {
+    if (buckets.empty()) return;
     constexpr double kGraphVramFloorGiB = 0.125;
+    Model &m = *model_;
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
     const auto tb = std::chrono::steady_clock::now();
     int nb = 0;
+    size_t done = 0;
     int64_t upto = 0;
     bool floor_hit = false;
-    for (const int64_t b : m.bound_buckets()) {
+    for (const int64_t b : buckets) {
       const double f = serve::vram_free_gib(*loader_, *fab_);
       if (f >= 0 && f < kGraphVramFloorGiB) {
         floor_hit = true;
@@ -298,19 +320,18 @@ class Backend final : public serve::Backend {
       }
       nb += m.record_bucket_graphs(b);
       upto = b;
+      ++done;
     }
-    std::fprintf(stderr, "server: bound-bucket graphs recorded ahead: %d (step %d, drafter %d) in %.0f ms, up to %lld of %lld tokens%s; VRAM free %.3f -> %.3f GiB\n", nb,
-                 m.graphs_recorded() - g1, m.mtp_graphs_recorded() - d1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(),
-                 static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at the VRAM floor)" : "", v0,
+    std::fprintf(stderr, "server: bound-bucket graphs recorded ahead: %d (step %d, drafter %d) in %.0f ms, %zu of %zu buckets, up to %lld of %lld tokens%s; VRAM free %.3f -> %.3f GiB\n",
+                 nb, m.graphs_recorded() - g1, m.mtp_graphs_recorded() - d1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(), done,
+                 buckets.size(), static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at the VRAM floor)" : "", v0,
                  serve::vram_free_gib(*loader_, *fab_));
-    if (o_.conf_rows != 0) record_conf_layouts();
   }
 
- private:
-  // --conf-rows: the step graphs of the layouts the steps may take (StepModelAdapter::conf_layouts) at the first bound
-  // bucket, recorded now so that no step records one while serving (a layout without its graph is not taken). They
-  // stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use recordings keep
-  // (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
+  // --conf-rows: the step graphs of the layouts the steps may take (StepModelAdapter::conf_layouts) at the bound
+  // buckets up to kLayoutBoundMax, recorded now so that no step records one while serving (a layout without its graph
+  // is not taken). They stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use
+  // recordings keep (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
   void record_conf_layouts() {
     constexpr double kLayoutGraphFloorMiB = kGraphRoomMiB + 32;
     Model &m = *model_;
@@ -321,9 +342,10 @@ class Backend final : public serve::Backend {
     }
     const auto t0 = std::chrono::steady_clock::now();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
-    const int n = m.record_layout_graphs(layouts, kLayoutGraphFloorMiB);
-    std::fprintf(stderr, "server: rows by the drafts' confidence: %zu layouts, %d step graphs recorded in %.0f ms; VRAM free %.3f -> %.3f GiB\n", layouts.size(), n,
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0, serve::vram_free_gib(*loader_, *fab_));
+    const int n = m.record_layout_graphs(layouts, kLayoutBoundMax, kLayoutGraphFloorMiB);
+    std::fprintf(stderr, "server: rows by the drafts' confidence: %zu layouts, %d step graphs (bound buckets up to %lld tokens) recorded in %.0f ms; VRAM free %.3f -> %.3f GiB\n",
+                 layouts.size(), n, static_cast<long long>(kLayoutBoundMax), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0,
+                 serve::vram_free_gib(*loader_, *fab_));
   }
   serve::Options o_;
   std::unique_ptr<l0::Loader> loader_;

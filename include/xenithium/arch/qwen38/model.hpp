@@ -648,15 +648,16 @@ class Model {
   int64_t pf_graphs_replayed() const { return pf_graphs_replayed_; }
   void set_prefill_graphs(bool on) { opt_.prefill_graphs = on; }
   // Records, without running them, the step and drafter pass graphs of every QSA bound bucket up to max_bound (default:
-  // the capacity) for every key recorded so far (call after a warm-up has recorded the first bucket's). Host state
-  // unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
+  // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
+  // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
   int record_bucket_graphs(int64_t max_bound = -1);
   // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
-  // verify_batch makes it) at the first QSA bound bucket, from every step start state a recorded graph holds (its
-  // parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For layouts the
-  // engine may take only when their graph is there (StepModel::conf_replays). Host state unchanged; returns the graphs
-  // recorded.
-  int record_layout_graphs(std::span<const std::pair<int, int>> layouts, double min_free_mib);
+  // verify_batch makes it) at every QSA bound bucket up to max_bound, from every step start state a recorded graph
+  // holds (its parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For
+  // layouts the engine may take only when their graph is there (StepModel::conf_replays). Layout by layout, each at
+  // every bucket before the next. These keys stay out of record_bucket_graphs' record-ahead. Host state unchanged;
+  // returns the graphs recorded.
+  int record_layout_graphs(std::span<const std::pair<int, int>> layouts, int64_t max_bound, double min_free_mib);
   std::vector<int64_t> bound_buckets() const;  // every bucket a need up to the capacity maps to, ascending
   // Card 0's GPU span of the last step: embed start -> pick end (ms).
   double gpu_span_ms() const;

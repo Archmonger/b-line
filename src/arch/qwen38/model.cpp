@@ -86,6 +86,9 @@ struct Model::Graphs {
     std::vector<std::pair<int, int>> smarks[kMaxCards];  // the stamps it carries (XEN_DEC_PROFILE), [card] (part, word)
     uint64_t used = 0;  // Model::graph_tick_ at the last replay (graph_room's LRU order)
     int launches[kMaxCards][StepProfile::kParts] = {};  // its launches per module (stamps excluded)
+    // Recorded by record_layout_graphs for a few chosen buckets: not a key the bucket record-ahead copies to every
+    // bucket (record_bucket_graphs), which would hold the whole layout set at every longer context too.
+    bool layout = false;
   };
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
@@ -2155,6 +2158,7 @@ int Model::record_bucket_graphs(int64_t max_bound) {
     for (const auto &[key, e] : graphs_->map) {
       const auto &[rows, sr, sp, pp, mp, bound] = key;
       (void)bound;
+      if (e.layout) continue;
       bases.try_emplace(std::make_tuple(rows, sr, sp, pp, mp), Base{rows, sr, sp, pp, mp, e.start_hc});
     }
     const int sp0 = step_parity_, pp0 = pair_parity_, mp0 = moe_parity_;
@@ -2188,10 +2192,11 @@ void Model::set_step_start(int step_parity, int pair_parity, int moe_parity, con
 // The start states come from the graphs recorded so far: a step's start state is a function of its parities (keys
 // leave the HC indices out; run_graph refuses a mismatch), so one state per parity triple. A triple whose recorded
 // graphs disagree on the HC indices is skipped rather than guessed.
-int Model::record_layout_graphs(std::span<const std::pair<int, int>> layouts, double min_free_mib) {
+int Model::record_layout_graphs(std::span<const std::pair<int, int>> layouts, int64_t max_bound, double min_free_mib) {
   if (!opt_.graphs || !graphs_ || layouts.empty()) return 0;
   const int n0 = graphs_n_;
-  const int64_t bound = bound_buckets().front();
+  std::vector<int64_t> bounds = bound_buckets();
+  std::erase_if(bounds, [&](int64_t b) { return b > max_bound; });
   std::map<std::tuple<int, int, int>, std::vector<GraphHc>> starts;
   std::set<std::tuple<int, int, int>> mixed;
   for (const auto &[key, e] : graphs_->map) {
@@ -2206,19 +2211,26 @@ int Model::record_layout_graphs(std::span<const std::pair<int, int>> layouts, do
   std::vector<GraphHc> hc0;
   for (int c = 0; c < nc_; ++c) hc0.push_back({head_->state(c).cur, head_->state(c).lcur, head_->state(c).lora_ld});
   bool room = true;
-  for (size_t i = 0; i < layouts.size() && room; ++i) {  // layout by layout (the caller's order: the most wanted first)
+  // Layout by layout (the caller's order: the most wanted first), each at every bucket before the next layout, so a
+  // set the VRAM floor cuts short keeps its most wanted layouts at every context it covers.
+  for (size_t i = 0; i < layouts.size() && room; ++i) {
     const auto [rows, code] = layouts[i];
     const int sk = seg_key(code, false);
-    for (const auto &[st, hc] : starts) {
-      const auto [sp, pp, mp] = st;
-      if (mixed.count(st) || graphs_->map.count(std::make_tuple(rows, sk, sp, pp, mp, bound))) continue;
-      const double f = vram_free_mib();
-      if (f >= 0 && f <= min_free_mib) {
-        room = false;
-        break;
+    for (size_t j = 0; j < bounds.size() && room; ++j) {
+      const int64_t bound = bounds[j];
+      for (const auto &[st, hc] : starts) {
+        const auto [sp, pp, mp] = st;
+        const auto key = std::make_tuple(rows, sk, sp, pp, mp, bound);
+        if (mixed.count(st) || graphs_->map.count(key)) continue;
+        const double f = vram_free_mib();
+        if (f >= 0 && f <= min_free_mib) {
+          room = false;
+          break;
+        }
+        set_step_start(sp, pp, mp, hc);
+        record_step_graph(rows, sk, bound);
+        graphs_->map.at(key).layout = true;
       }
-      set_step_start(sp, pp, mp, hc);
-      record_step_graph(rows, sk, bound);
     }
   }
   set_step_start(sp0, pp0, mp0, hc0);

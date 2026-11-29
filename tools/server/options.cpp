@@ -192,7 +192,8 @@
 // than the drafter, skipping the drafter's pass. The output is unchanged.
 // --conf-rows 0|1 [1] (qwen38 with the DFlash drafter alone; with --unequal-segments 1): where every stream drafts a
 // 4-row block (13-16 streams, 7-8), each step gives its rows to the drafts the drafter is surest of: half the streams
-// or so verify 4 rows, the rest 2, from a few layouts whose step graphs the warm-up records. The output is unchanged.
+// or so verify 4 rows, the rest 2, from a few layouts whose step graphs the warm-up records (contexts up to 64K tokens,
+// before the longest contexts' graphs). The output is unchanged.
 
 #include "options.hpp"
 

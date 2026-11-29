@@ -424,7 +424,9 @@ const char *brief_of(std::string_view key) {
        "`off`  every stream checks all its guesses\n"
        "\n"
        "Gives: + 2 % total tokens per second at 16 streams, + 3 % at 8 (four cards, sampled traffic).\n"
-       "Takes: - ~0.1 GiB of graph memory per card and ~2 s of warm-up (the layouts' step graphs).\n"
+       "Gives: + 2.8 % decode a stream, + 1 % total with 16 agents on 32K-token documents.\n"
+       "Takes: - ~0.2 GiB of graph memory per card and ~4.5 s of warm-up (the layouts' step graphs, contexts up to 64K tokens).\n"
+       "Note: that memory comes from the graphs recorded ahead for the longest contexts (past ~850K tokens they record on first use).\n"
        "Applies: qwen38 with the DFlash drafter alone.\n"
        "Output: the same."},
       {"XEN_MTP_DEPTH",
