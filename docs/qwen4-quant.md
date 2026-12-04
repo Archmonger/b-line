@@ -24,6 +24,8 @@ next token.
 | Sergio's XeBit4, complete model ([SergiioB](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit4)), HC + lm_head int8 | int4 g16 + 4-bit trunk | 0.056 | 91.4 % |
 | Sergio's XeBit4, experts only (rest as live) | int4 g16 | 0.039 | 93.1 % |
 
+![Same top token as BF16 for five 4-bit versions of Qwen4-35B-A3B: SergiioB XeBit4 experts only 93.1 % (KL 0.039), ours rotated group-16 generic calibration 92.7 % (KL 0.040), ours rotated group-16 best 92.5 % (KL 0.043), live build int4 group 128 91.6 % (KL 0.061), SergiioB XeBit4 complete model 91.4 % (KL 0.056)](images/quant-quality.png)
+
 What we learned:
 
 - **The experts decide most of the error.** Keeping the hyper-connection mixers or the whole trunk in BF16 instead

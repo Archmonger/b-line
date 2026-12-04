@@ -17,6 +17,13 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-04: new image set
+
+- What changed: docs only. New phone-readable images in `docs/images/`: `hero.png` (README), `drafter-on-off.png`
+  (README, drafting.md), `drafter-tap.png` (drafting.md), `intel-vs-nvidia.png` (cookbook; replaces `ceiling.png`,
+  same numbers) and `quant-quality.png` (qwen4-quant.md). Every number in them is already in these docs; no result
+  changed.
+
 ## 2026-12-04: first public release
 
 - What changed: one commit on top of upstream Xenithium `8cabdb1e` (2 Dec 2026). It holds the Qwen4-35B-A3B port, the

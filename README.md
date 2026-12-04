@@ -8,6 +8,8 @@
 
 ## Qwen4-35B-A3B on Intel Arc Pro B70 (this fork)
 
+![Qwen4-35B-A3B on Intel Arc Pro B70: 439 tok/s for 1 user on 2 cards (439-443 over runs), 322 tok/s median for 1 user on 1 card (141 with the drafter off), 1,122 tok/s total for 16 users on 2 cards, and a 1M-token prompt tested on 2 cards](docs/images/hero.png)
+
 **Credit:** Xenithium is Niluthon's engine (Apache-2.0); this repository is our Qwen4 port and patches on it. The
 DFlash2 drafter is RadixArk's ([Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2); not
 included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). No weights are shipped.
@@ -28,7 +30,9 @@ included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). 
 - [proof/PROOF.md](proof/PROOF.md): the one-card numbers with raw stream logs and a script to recompute them.
 - [scripts/b70/](scripts/b70): the cookbook's scripts. [UPDATES.md](UPDATES.md): later results, newest first.
 
-![Qwen4-35B-A3B on ONE Intel Arc Pro B70](proof/proof.png)
+![Drafter on vs off on one Intel Arc Pro B70, tokens per second: chat 249 vs 141, code 377 vs 141, maths 419 vs 141, story 186 vs 141; median of all 18 runs 322 vs 141, with the same text either way](docs/images/drafter-on-off.png)
+
+The full proof image, with the greedy rows, min-max ranges and the one-card evidence: [proof/proof.png](proof/proof.png).
 
 ---
 
