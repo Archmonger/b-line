@@ -184,6 +184,27 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 python3 scripts/b70/injection-check.py http://127.0.0.1:8000     # should print PASS
 ```
 
+### 6b. Card clock and PCIe power settings (root, optional)
+
+All the numbers in this cookbook were measured with two host settings that are not the defaults:
+
+- **GPU minimum clock = maximum clock.** On our cards the B70's `min_freq` was 1,200 MHz by default; we set it to
+  the card's `rp0_freq` (2,800 MHz), so the card does not drop its clock between the short kernels of a decode step.
+- **PCIe ASPM policy `performance`**, so the links do not go into power-saving states between transfers.
+
+```bash
+# as root; not persistent (a reboot resets them)
+for d in /sys/class/drm/card*/device/tile*/gt*/freq0; do
+  [ -w "$d/min_freq" ] && cat "$d/rp0_freq" > "$d/min_freq"
+done
+echo performance > /sys/module/pcie_aspm/parameters/policy
+# undo: echo 1200 > .../min_freq (your card's old value) ; echo default > /sys/module/pcie_aspm/parameters/policy
+```
+
+We did not measure these two settings on their own, so we cannot say how much each one adds, or what they cost in
+power. Check the sysfs paths on your system first: the layout differs between kernel and driver versions (ours:
+kernel 7.3.7, xe driver).
+
 ### 7. Bench
 
 Concurrency and 64K rows (Xenithium's `xenithium-bench`, a client only; it can measure any OpenAI-compatible server
