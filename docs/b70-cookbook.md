@@ -39,6 +39,16 @@ off, one card gives 141 tok/s for one user ([proof](../proof/PROOF.md)).
 **Kernel.** Upstream Xenithium lists the stock Ubuntu 26.04 kernel (7.0) for B70 cards. Every number here ran on 7.3.7;
 we have not run this port on 7.0.
 
+**The kernel 7.3.7 crash and its fix.** On kernel 7.3.7 with runtime 26.35 or 26.44, our first multi-card Xenithium
+servers crashed about 30 seconds after launch: a card read a GPU address that was not mapped, the driver logged a
+CAT error and the device was lost. The cause: on these versions the runtime may compress device memory, and the
+mailboxes that the *other* card writes into (for the cross-card sums) were compressed. A peer card's writes do not go
+through the owner's compression, so the owner read them back wrong. The fix in this fork: those peer mailboxes are
+allocated uncompressed (`XEN_UNCOMPRESSED=peer`, the default; `all` and `none` exist for testing; see
+[server-env.md](server-env.md)). Everything else keeps compression. With it, 2-card serving ran clean on 7.3.7 in all
+our runs. We reported the root cause upstream:
+[Niluthon/Xenithium#28](https://github.com/Niluthon/Xenithium/issues/28#issuecomment-7386107390).
+
 **Why the 26.44 runtime.** The engine compiles its GPU code ahead of time with the `ocloc` it finds. We build with
 the 26.44 `ocloc` and run on 26.44. Our first runs used Ubuntu 26.04's own runtime (26.05) instead, and kernels that
 handle an odd number of rows gave wrong results: prompts of odd length came out as garbage (perplexity 2,264 instead
