@@ -132,6 +132,9 @@ SRC=~/models-src/Qwen4-35B-A3B OUT=~/models/qwen4-35b-a3b-w4 scripts/b70/bake.sh
 | `pack-native` | two-card expert packs (without them the server packs at load) | 14 s |
 | `xenithium-inspect --cards 2 --context 1048576` | checks the layout and prints the 2-card memory budget | <1 s |
 
+Why these formats, and what we measured against them (group-16 GPTQ, Sergio's XeBit4, BF16 trunk): see
+[qwen4-quant.md](qwen4-quant.md).
+
 The steps took about 2.5 minutes, about 4 minutes wall clock in all (NVMe disks). The output folder also gets the
 model's `LICENSE`, `README.md` and tokenizer files.
 

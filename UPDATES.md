@@ -31,3 +31,6 @@ Template for a new entry:
 - Replaces: nothing.
 - Known: `thinking-budget-host` fails 4 checks (as before the port); a structured-output request that hits a thinking
   budget gets the whole close string. See CHANGES.md.
+
+## 4 Dec 2026 - quantization notes
+- Added [docs/qwen4-quant.md](docs/qwen4-quant.md): the live formats, KL / top-token on real Qwen4 chat text for live, our group-16 versions and Sergio's XeBit4, and why the live build keeps round-to-nearest group 128 (group-16 was closer to BF16 but not better on our question bank and 14 % slower).
