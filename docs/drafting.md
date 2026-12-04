@@ -75,6 +75,8 @@ for temperature 0.6 runs with the same seed.
 
 ## Acceptance
 
+![How the drafter is fed: at target layers 19, 23, 27, 31 and 35, tap 0 gives it the mean of the 4 residual streams after layer L, tap 1 gives it the input the next layer's attention reads. With tap 1 the big model keeps 77 / 63 / 58 % of guesses at draft positions 1 / 2 / 3 instead of 66 / 48 / 40 %, and 1 user on 2 cards goes from 305 to 386 tok/s](images/drafter-tap.png)
+
 How often the big model keeps the drafter's guesses (a probe run over one fixed prompt set; the last column is the
 served speed on 2 cards):
 
@@ -104,6 +106,8 @@ thinking off, 3 runs per row:
 | Maths / reasoning | temp 0.6 | 419 | 141 | 3.0x |
 | Prose story | temp 0.6 | 186 | 141 | 1.3x |
 | **All 18 runs** | | **322** | **141** | **2.3x** |
+
+![Drafter on vs off on one Intel Arc Pro B70, temp 0.6 rows, tokens per second: chat 249 vs 141, code 377 vs 141, maths 419 vs 141, story 186 vs 141; median of all 18 runs 322 vs 141, same text either way](images/drafter-on-off.png)
 
 The drafter-off server is the same build with `XEN_DRAFTER=0`, no drafter model, no prompt lookup (`XEN_LOOKUP=0`) and
 no tap. Its launcher is `proof/RAW/launch-off.sh`.

@@ -350,11 +350,11 @@ same top token vs BF16); a rotated 4-bit version passed it but was slower when s
 
 ### Next to NVIDIA cards
 
-![Qwen4-35B-A3B on 1 and 2 B70 cards next to NVIDIA setups](images/ceiling.png)
+![Qwen4-35B-A3B on 1 and 2 Intel Arc Pro B70 cards next to NVIDIA setups. 1 user, tok/s: 2 x B70 439, 1 x B70 334, RTX 4090 + 3090 Ti + 3090 199 (code 321), RTX 4090 + 3090 Ti 193 (code 311), RTX 4090 alone 299 (code 355). 16 users at once, tok/s each (total / 16): 2 x B70 70, 1 x B70 48, 3 NVIDIA cards 71, 2 NVIDIA cards 73, RTX 4090 alone n/a](images/intel-vs-nvidia.png)
 
 The NVIDIA rows are our own runs of other engines on other machines (vLLM with our patches, which are not part of this
 repository, and Strata's `alesha-pro` fork). They are there for context, and their raw logs are not in this
-repository. In this image, "16 people" counts every row the same way: total tokens per second ÷ 16. That gives
+repository. In this image, "16 users at once" counts every row the same way: total tokens per second ÷ 16. That gives
 70 (2 cards) and 48 (1 card) for the B70s. The tables above give the decode speed each stream sees while it streams:
 80 and 56. Both come from the same runs (1,122 / 16 and 773 / 16 for the image).
 
