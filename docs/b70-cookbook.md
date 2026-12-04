@@ -1,0 +1,371 @@
+# Qwen4-35B-A3B on one or two Intel Arc Pro B70
+
+<sub>Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).</sub>
+
+A cookbook: what we ran, how to build it, how to serve it on 1 card or 2 cards, and how we measured it.
+
+**Credit:** Xenithium is Niluthon's engine (Apache-2.0); this is our Qwen4 port and patches on it. DFlash2 drafter by
+RadixArk (not included; see [drafting.md](drafting.md)). Qwen4 by Qwen.
+
+This is an unofficial port. It is not made or endorsed by Niluthon and is not part of upstream Xenithium
+(<https://github.com/Niluthon/Xenithium>). Upstream is adding its own Qwen4 support; when that ships, prefer it.
+
+## What you get
+
+| | 2 cards (TP2) | 1 card (TP1) |
+|---|---:|---:|
+| 1 user, decode | 439-443 tok/s | 334 tok/s |
+| 16 users at once, total | 1,122 tok/s | 773 tok/s |
+| longest prompt tested | 1M tokens | 192K tokens (the KV cache has room for one 1M chat; not run) |
+| quality vs the BF16 model (2,048 tokens) | KL 0.0445, same top token 92.0 % | not measured separately |
+
+Same model on both: 4-bit experts, int8 dense weights at run time, KV cache with int8 keys and int4 values, 16 slots,
+1M context, vision on, RadixArk's DFlash2 draft model. The full tables are in [Results](#results). With the drafter
+off, one card gives 141 tok/s for one user ([proof](../proof/PROOF.md)).
+
+## What we ran on
+
+| Part | Version |
+|---|---|
+| GPUs | 2 x Intel Arc Pro B70, 32 GB each (Battlemage G31) |
+| Host | AMD EPYC 7713 (64 cores, PCIe 4.0), 512 GiB RAM |
+| OS | Ubuntu 26.04.1 LTS, kernel 7.3.7 (mainline build) with its in-tree `xe` driver |
+| GPU user-space driver | Intel compute-runtime **26.44.40734.8** (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`), IGC 2.43.9, gmmlib 22.10.2: Intel's release `.deb` files, unpacked into a folder, **not installed** |
+| Level Zero loader | 1.34.0, built from source |
+| Compiler | Intel oneAPI 2026.2.0 DPC++/C++ (`icpx` 2026.2.0.20261001), oneDNN 3.13 |
+| Build tools | CMake 4.2, Ninja 1.13 |
+| Engine | Xenithium upstream master `8cabdb1e` (2 Dec 2026) + our patches + our Qwen4 port: this repository. Its engine code is the build we measured on 4 Dec; only comments, docs, notices, one log message and one test changed since. |
+
+**Kernel.** Upstream Xenithium lists the stock Ubuntu 26.04 kernel (7.0) for B70 cards. Every number here ran on 7.3.7;
+we have not run this port on 7.0.
+
+**Why the 26.44 runtime.** The engine compiles its GPU code ahead of time with the `ocloc` it finds. We build with
+the 26.44 `ocloc` and run on 26.44. Our first runs used Ubuntu 26.04's own runtime (26.05) instead, and kernels that
+handle an odd number of rows gave wrong results: prompts of odd length came out as garbage (perplexity 2,264 instead
+of 1.95 on the same prompts). On 26.44 they are right. Xenithium's own install script pins runtime 26.35; we have not
+tested this port on 26.35.
+
+The 26.44 files are unpacked, not installed, so only the server process uses them and the rest of the machine stays
+on its system driver. If the box is yours alone you can install the same `.deb` files system-wide instead.
+
+**Host memory and disk.** The server copies the model's 21 GB engram table (per-layer embeddings) into RAM at load
+and refuses to start with less than that + 8 GiB available. Baking needs about 190 GB of disk (source 106 GB, work
+folder 21 GB, output 58 GB).
+
+## Steps
+
+The scripts are in [`scripts/b70/`](../scripts/b70). Run them from the repo root unless noted. Server-side steps run on
+the machine with the cards.
+
+### 1. Toolchain
+
+```bash
+sudo apt install -y git curl build-essential pipx
+git clone https://github.com/nxtlvlyt/qwen4-b70-xenithium ~/qwen4-port && cd ~/qwen4-port
+scripts/install-deps.sh                     # Xenithium's: oneAPI 2026.2, oneDNN, Level Zero, the GPU runtime, cmake, ninja, ffmpeg
+sudo usermod -aG render,video "$USER"       # GPU access; log out and in again
+```
+
+After logging in again: `cd ~/qwen4-port` and check that the cards show up (`ls /dev/dri/renderD*`).
+
+`install-deps.sh` installs Xenithium's pinned GPU runtime (26.35) system-wide. That is not the runtime we measured;
+step 2 is required, not optional. A oneAPI 2026.2 installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
+
+### 2. The 26.44 GPU runtime (no sudo)
+
+```bash
+scripts/b70/get-neo-26.44.sh       # downloads 6 .debs into ~/neo-26.44.40734.8, checks sha256, unpacks
+scripts/b70/build-ze-loader.sh     # optional: the loader our numbers used, into ~/ze-loader-1.34.0
+```
+
+`scripts/b70/env-neo.sh` is what the other scripts source. It puts the unpacked libraries first, points the Level Zero
+loader at the unpacked driver only (`ZE_ENABLE_ALT_DRIVERS`) and gives OpenCL (which oneDNN uses) its own vendors
+folder, because the packaged `intel.icd` names the system driver's path. It finds both folders above by default; if
+you put them elsewhere, export `NEO_DIR` / `ZE_LOADER_DIR` in every shell that builds or serves.
+
+### 3. Build
+
+```bash
+cd ~/qwen4-port && scripts/b70/build.sh --test
+```
+
+This is Xenithium's normal build (icpx, Release, Ninja, ahead-of-time code for Battlemage) with one change: a small
+`ocloc` wrapper goes first on `PATH`, so the device code is compiled by the 26.44 compiler. `--test` runs the CPU-only
+gates (`ctest -L host`). Expected: all pass except `thinking-budget-host` (fails 4 checks, the same as on the base
+before the port) and sometimes `launch-host` on a fresh tree ("MoE ranking none yet").
+
+### 4. Weights
+
+```bash
+pipx install huggingface_hub && pipx ensurepath     # the `hf` command; open a new shell after ensurepath
+hf download Qwen/Qwen4-35B-A3B --local-dir ~/models-src/Qwen4-35B-A3B                    # BF16, ~106 GB
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 \
+  --local-dir ~/models-src/Qwen4-35B-A3B-Dflash2                                         # 395M params, BF16
+```
+
+The drafter's repository publishes no licence yet; read [drafting.md](drafting.md) before you use or share it.
+
+### 5. Bake the 4-bit model (CPU only)
+
+```bash
+cd ~/qwen4-port
+SRC=~/models-src/Qwen4-35B-A3B OUT=~/models/qwen4-35b-a3b-w4 scripts/b70/bake.sh
+```
+
+| Step | What it makes | Our time |
+|---|---|---|
+| `ple` | the engram table as int8 rows (19.7 GiB) | 68 s |
+| `rtn` | 40 layers x 256 experts, int4, group 128, round-to-nearest | 57 s |
+| `assemble --act-bits 16 --natives optional` | the checkpoint the server loads | 9 s |
+| `pack-native` | two-card expert packs (without them the server packs at load) | 14 s |
+| `xenithium-inspect --cards 2 --context 1048576` | checks the layout and prints the 2-card memory budget | <1 s |
+
+The steps took about 2.5 minutes, about 4 minutes wall clock in all (NVMe disks). The output folder also gets the
+model's `LICENSE`, `README.md` and tokenizer files.
+
+### 6. Serve
+
+Find your card numbers first (Level Zero indices, flat hierarchy):
+
+```bash
+cd ~/qwen4-port
+source scripts/oneapi-env.sh && source scripts/b70/env-neo.sh
+LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT build/xenithium-probe devices
+```
+
+**Two cards:**
+
+```bash
+CARDS=0,1 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-2card.sh
+```
+
+**One card:**
+
+```bash
+CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-1card.sh
+```
+
+The server runs in the foreground and is ready when it logs `serving on` (about 20-30 s on 2 cards). Use a second
+terminal for everything after this. The scripts write `models/qwen4-35b-a3b.env`, a copy of the shipped preset that
+names your `MODEL` folder. Any `XEN_*` setting in the table below can be overridden from the environment
+(e.g. `XEN_VISION=0`), and extra arguments go to the server (e.g. `--api-key-file FILE`).
+
+On one card `XEN_RESERVE=1.6` is required (the script sets it). With the default 0.25 GiB kept free, the KV cache,
+the experts and the vision tower left 0.04 GiB, and the first 64K-token prompt crashed the server. With 1.6 GiB it ran
+the whole bench and three 192K prompts at the same speed. Turning vision off (`XEN_VISION=0`) is the other way out.
+
+What the settings are:
+
+| Setting | Value | Why |
+|---|---|---|
+| `XEN_MODEL_ENV` | `qwen4-35b-a3b` | the preset: 1M context, int8-v4 KV, engram table in RAM, no hot-expert set (on 2 cards every expert fits in VRAM) |
+| `XEN_Q38_TP` | 2 or 1 | cards; Qwen4 runs on the engine's `qwen38` path (the Qwen3.8 Flash-Next graph, at Qwen4's sizes) |
+| `XEN_KV` | `int8-v4` | int8 keys, int4 values |
+| `XEN_KV_POOL_TOKENS` | `auto` | all VRAM the weights leave: 3.96M tokens on 2 cards, 1.05M on 1 |
+| `XEN_SLOTS` | 16 | conversations at once |
+| `XEN_VISION` | 1 | image input on (~1 GiB) |
+| `XEN_DRAFTER_MODEL` | the DFlash2 folder | speculative decoding ([drafting.md](drafting.md)) |
+| `XEN_DRAFTER_CUT` | 0 | check every draft token (faster here than skipping low-confidence ones: 411 vs 386 tok/s) |
+| `XEN_QWEN38_MROPE` | 1 | the multimodal position layout for image rows (already on by default for Qwen4 in this build) |
+| `--drafter-feat-tap 1` | | feed the drafter the input the next layer's attention reads ([drafting.md](drafting.md)) |
+| `--step-rows 32` | | 8-16 users each verify 2-3 drafts per step instead of about 1 |
+| `--decode-wire bf16` | | 2 cards: decode partial sums cross between the cards as bf16 (half the bytes) |
+| `XEN_EFFORT_RAISE` | 0 | 1 = `high` and an unset reasoning effort think at `xhigh`; 0 = the official template |
+
+The server listens on `127.0.0.1:8000` and serves the name `qwen4-35b-a3b`. It has no API key by default: add
+`--api-key-file FILE` or put an authenticating proxy in front before you open it to a network. Try it:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello in five words."}],
+       "max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}'
+python3 scripts/b70/injection-check.py http://127.0.0.1:8000     # should print PASS
+```
+
+### 7. Bench
+
+Concurrency and 64K rows (Xenithium's `xenithium-bench`, a client only; it can measure any OpenAI-compatible server
+the same way):
+
+```bash
+cd ~/qwen4-port && URL=http://127.0.0.1:8000/v1 scripts/b70/bench.sh my-run
+```
+
+1 / 4 / 8 / 16 streams in a closed loop with fixed 600-800-token replies, thinking off, sampled; then a 64,000-token
+document per agent for 1 and 4 agents, 2,000 tokens of answers each.
+
+Long-context rows (prompt read, needles and one-user decode at 64K / 128K / 192K). Needs the `tokenizers` Python
+package (`python3 -m venv ~/lc && ~/lc/bin/pip install tokenizers`) and a folder of source code to cut documents from:
+
+```bash
+~/lc/bin/python scripts/b70/long-context.py http://127.0.0.1:8000 \
+  ~/models-src/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json <folder of source code> lc.jsonl 64000,128000,192000
+```
+
+A quick one-user check from any machine: [`scripts/b70/reproduce.sh`](../scripts/b70/reproduce.sh) (Python standard
+library only; six cases from four prompts, greedy and temperature 0.6). It times the stream on the client; the token
+count is the server's `usage` block. An earlier copy of it ([proof/reproduce.sh](../proof/reproduce.sh)) ran the
+[one-card proof](../proof/PROOF.md).
+
+```bash
+BASE_URL=http://127.0.0.1:8000/v1 MODEL=qwen4-35b-a3b scripts/b70/reproduce.sh
+```
+
+Optional quality check against the BF16 model (needs a `transformers` with Qwen4 support in its own venv; CPU is
+enough): the repo's `tools/qwen4_ref/qwen4_ref.py` writes reference log-probs and `build/xenithium-probe model ...
+--lp-ref` compares (KL, same-top-token rate, perplexity).
+
+## The DFlash2 drafter
+
+RadixArk's DFlash2 drafter is what takes one user from 186 to 439 tok/s on two cards. Its credit, licence status, the
+download with a pinned revision, our changes around it (loader, feature tap, serving settings), acceptance rates and
+numbers with it on and off are in [drafting.md](drafting.md).
+
+## The prompt-injection fix
+
+Builds of this port before the fix turned chat markup typed **inside a message** (`<|im_end|>`,
+`<|im_start|>system`, `<think>`, `<tool_call>`) into real control tokens. A user message could close its own turn and
+open a fake system turn. Qwen's reference encoder keeps such text as plain text. This repository has the fix.
+
+The fix tokenizes the prompt in segments, like the reference encoder: template scaffolding with control tokens,
+message text without them. Checked against the reference encoder (`encoding_qwen4.py`): 37 of 37 markup probes give the
+reference token ids (10 of 37 before), and the host gate `xenithium-test-qwen4-segments-host` compares 373 reference
+cases (tool calls, images, odd whitespace, random conversations). Ordinary chat prompts give the same token ids as
+before. Tool results that end in a newline, and messages split into several text parts, now match the reference too
+(one token different from older builds). `scripts/b70/injection-check.py` checks a running server.
+
+Still true after the fix:
+- `/v1/completions` takes a raw prompt and parses control tokens in it, by design (as vLLM and llama.cpp do). Don't
+  pass untrusted text there.
+- Clients may still send `system` / `developer` messages. A gateway that forwards untrusted `messages` must strip them.
+- A custom chat template whose text differs from the built-in one falls back to the old plain tokenization (logged
+  once).
+
+## Results
+
+Measured 4 Dec 2026 on the setup above, with our build of this engine code (only comments, docs, notices, one log
+message and one test differ), or with the build just before the injection fix (same GPU code; rerun with the fix:
+1 user 442-443, 16 users 1,123 total).
+
+How to read them: **each** = the decode speed one request sees (tokens per second while it streams). **Total** = all
+tokens of all streams over the wall-clock time of the round, which also counts first-token waits and streams that
+finish at different times, so N x each is more than total. Replies of 600-800 tokens, thinking off, sampled. Rows with
+64K-192K prompt reads, needles and decode at depth come from `long-context.py`; the rest from `bench.sh`.
+
+**2 cards (TP2)**
+
+| | 4 Dec 2026 |
+|---|---:|
+| 1 user | 439-443 (4.04 tokens per step) |
+| 4 users, each / total | 197 / 706-785 (two runs) |
+| 8 users, each / total | 143 / 952 |
+| 16 users, each / total | 80 / 1,122 |
+| first token, median at 1 / 16 users | 28 / 98 ms |
+| 64K-token document, 1 agent | 453-478 |
+| 64K-token document, 4 agents, each / total | 204 / 614-647 |
+| prompt read at 64K / 128K / 192K tokens | 8,120 / 7,880 / 7,630 tok/s |
+| 1 user decoding at 64K / 128K / 192K (1,024 tokens, temp 0.6) | 314 / 329 / 328 |
+| passphrase in a code document at 10 / 50 / 90 %, 64K / 128K / 192K | 9 of 9 found |
+| 1M-token prompt (one passphrase at 35 %) | found, 288 s to the first token |
+| KV cache | 3,961,664 tokens: 15 chats of 262K, or 3 of 1M, at once |
+
+**1 card (TP1)**
+
+| | 4 Dec 2026 |
+|---|---:|
+| 1 user | 334 (4.05 tokens per step) |
+| 4 users, each / total | 153 / 522 |
+| 8 users, each / total | 103 / 670 |
+| 16 users, each / total | 56 / 773 |
+| first token, median at 1 / 16 users | 31 / 161 ms |
+| 64K-token document, 1 agent | 356 |
+| 64K-token document, 4 agents, each / total | 143 / 439 |
+| prompt read at 64K / 128K / 192K tokens | 6,180 / 4,930-5,970 / 4,800-5,210 tok/s |
+| 1 user decoding at 64K / 128K / 192K | 245 / 186 / 211 |
+| passphrase at 10 / 50 / 90 %, 64K / 128K / 192K | 9 of 9 found |
+| KV cache | 1,048,576 tokens (725,440 while spare experts still sit in it): 4 chats of 262K; one 1M chat by memory, not run |
+
+At 4 / 8 / 16 users one card gives 38-48 % more total tokens than half of a pair (first 4-user run). A pair is 31 %
+faster for one user and holds about twice the context per card.
+
+**One user on one card, by prompt type, drafter on and off:** 141 tok/s with no drafter on every prompt; with it,
+186 (free prose) to 426 (greedy code), median 322 over 18 runs, same text either way. Raw stream logs, the recompute
+script and the client are in [proof/](../proof/PROOF.md).
+
+**How we got here** (2 cards, same bench):
+
+| Change | 1 user | 16 users, total |
+|---|---:|---:|
+| no drafter | 186 | 879 |
+| the model's own MTP layer, best depth (2) | 285 | - |
+| DFlash2, features = mean of the 4 streams | 305 | - |
+| DFlash2, features = the next layer's attention input | 386 | 929 |
+| + check every draft token (`XEN_DRAFTER_CUT=0`) | 411-414 | 931-946 |
+| + 32-row steps + bf16 partial sums between the cards | 436-443 on chat prompts; code and 64K unchanged | 1,122 |
+
+The one-user number moves with the text the model writes, because that changes how many drafts land: we saw 400-504
+tok/s on 2 cards across seeds and prompt types; code runs faster (~470).
+
+**Quality** (2 cards): against the BF16 model in `transformers` (2,048 tokens), KL 0.0445 and the same top token
+92.0 % of the time. Against llama.cpp (SYCL, the UD-Q4_K_XL GGUF) on 608 positions of 19 prompts, our top token
+equals llama.cpp's 93.4 % of the time. Code, chat and reasoning answers are coherent with thinking on and off; tool calls
+and image input work. 4-bit for the largest dense matrices was tried and dropped: plain 4-bit fell below our bar (91 %
+same top token vs BF16); a rotated 4-bit version passed it but was slower when served.
+
+### Next to NVIDIA cards
+
+![Qwen4-35B-A3B on 1 and 2 B70 cards next to NVIDIA setups](images/ceiling.png)
+
+The NVIDIA rows are our own runs of other engines on other machines (vLLM with our patches, which are not part of this
+repository, and Strata's `alesha-pro` fork). They are there for context, and their raw logs are not in this
+repository. In this image, "16 people" counts every row the same way: total tokens per second ÷ 16. That gives
+70 (2 cards) and 48 (1 card) for the B70s. The tables above give the decode speed each stream sees while it streams:
+80 and 56. Both come from the same runs (1,122 / 16 and 773 / 16 for the image).
+
+## Known limits
+
+- **One or two cards only.** Four cards are refused at load (the attention kernel is built for 8 query heads per KV
+  head on 1 or 2 cards). `--step-rows 64` needs four cards.
+- **Plain round-to-nearest 4-bit experts.** No calibrated quantization yet.
+- **Long prompts are read one at a time.** A 262K-token prompt holds the prompts behind it for about 39 s; a 1M prompt
+  takes about 5 minutes to the first token.
+- **The drafter costs ~1 GiB per card** of KV cache: on 2 cards, 15 chats of 262K fit at once instead of 16.
+- **One card needs `XEN_RESERVE` >= 1.6** with vision on (above). One card was tested to 192K-token prompts.
+- **Runtime and kernel:** measured on runtime 26.44 and kernel 7.3.7 only. Runtime 26.05 gives wrong results; 26.35
+  and kernel 7.0 are untested.
+- **Vision** was checked with simple images only (a colour; left/right and top/bottom layout).
+- **Thinking:** at `high` Qwen4 thinks briefly and sometimes skips thinking on counting tasks. `XEN_EFFORT_RAISE=1`
+  maps `high` to `xhigh`. There is no thinking budget unless you set one.
+- **KV cache in NVFP4** (the format the model was trained with) is not built. `XEN_KV_FP4_QAT=1` applies the FP4 round
+  trip to int8-v4 KV, off by default, not measured yet.
+- **Tests:** a few bit-exact GPU checks at Qwen4 sizes fail in the `moe` and `gdn` gates while their error-bound
+  checks pass; one upstream-size `gdn` test hit a device loss on our cards (serving never did).
+- **Not tested:** other hosts and CPUs, Arc Pro B60 / B65, the Docker image, more than 16 slots.
+
+## Credit and licence
+
+Xenithium is Niluthon's engine (Apache-2.0); this is our Qwen4 port and patches on it. DFlash2 drafter by RadixArk.
+Qwen4 by Qwen.
+
+- **Engine:** Apache-2.0, Copyright 2026 Niluthon. The port's `NOTICE` keeps Niluthon's notices and states what we
+  changed; `CHANGES.md` lists the changes.
+- **Qwen4-35B-A3B:** by Qwen, Apache-2.0 (its model card). The 4-bit bake is a modified copy: if you share it, keep the
+  model's `LICENSE` (the bake copies it) and say that it was quantized.
+- **Qwen4-35B-A3B-Dflash2:** by RadixArk, <https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2>. Its repository
+  publishes no licence as of 4 Dec 2026, which by default grants no rights. We do not re-host its weights or config;
+  the cookbook gives the download with a pinned revision. Check with RadixArk before you use it commercially or share
+  it. Details: [drafting.md](drafting.md).
+- **DDTree** (the draft-tree idea): Liran Ringel and Yaniv Romano, arXiv:2604.12989; the engine's own implementation,
+  credited in `NOTICE`.
+- **This cookbook, `scripts/b70/` and `proof/`:** Apache-2.0, Copyright 2026 nxtlvltech (the repository's `LICENSE`).
+
+No weights are shipped in this repository.
+
+**What any copy of the port must keep (Apache-2.0, sections 4 and 6):**
+1. `LICENSE`, unchanged.
+2. `NOTICE`, with Niluthon's copyright line, the model-licence paragraph and the DDTree attribution, unchanged. Our own
+   notes go in a separate, clearly marked part of it.
+3. Every copyright, patent, trademark and attribution notice in the source files.
+4. A prominent notice in each file we changed, saying that we changed it (section 4(b)).
+5. No use of Niluthon's name or the Xenithium name that suggests they made or endorse this port (section 6 grants no
+   trademark rights). Call it "our Qwen4 port of Xenithium", not "Xenithium for Qwen4".

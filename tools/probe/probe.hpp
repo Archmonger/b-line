@@ -1,6 +1,7 @@
 // xenithium-probe internals: the subcommands (one.cpp per op family / model, dispatched by main.cpp) and the
 // run-wide flags main.cpp's parser sets (defined in flags.cpp). Every probe file includes this instead of declaring
 // its own externs.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>
@@ -66,6 +67,7 @@ extern bool g_pf_moe_fast;
 extern int g_pf_dense_a8;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC on W8A16
 // --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
 extern bool g_q38_pf_wire_bf16;
+extern bool g_q38_dec_wire_bf16;
 extern int g_q38_moe_dn_ks;  // --moe-dn-ks N for every qwen38 model command
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -84,6 +86,7 @@ extern bool g_kv_lend_idle;  // --kv-lend-idle 1: probe model refills (Model:len
 extern int g_moe_gu_ks;
 extern std::string g_w4_tensors;
 extern int g_w4_mse;  // model --w4-mse 1
+extern int g_w4_rot;  // model --w4-rot 1
 extern int g_gdn_w4;  // model --gdn-w4 0..3 (ModelOptions:gdn_w4): bit 1 qkv | z, bit 2 out_proj from the dir's int4 GPTQ tensors
 extern std::string g_gdn_cap;  // model --gdn-cap FILE: the GDN trunk's calibration inputs (XGC1)
 extern int g_gdn_cap_rows, g_gdn_cap_every;  // model --w4 PAT.., int8 plan matrices loaded as int4 RTN (ModelOptions:w4_tensors)
@@ -187,4 +190,4 @@ void dflash_check(DfCheckTarget &m, const std::string &target_dir, const std::ve
                   const std::function<void(bool, const std::string &)> &check);
 // dflash38.cpp: the DFlash 2 drafter on qwen38 (spec greedy == plain greedy, acceptance, timing)
 int cmd_dflash38(const std::string &model, const std::string &dflash, const std::string &ppl, int prompt_len, int prompts, int generate, int depth, int64_t context,
-                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift);  // rank.cpp: a hot-expert ranking (XRC1) for a MoE checkpoint
+                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift, int tap = 0);  // rank.cpp: a hot-expert ranking (XRC1) for a MoE checkpoint

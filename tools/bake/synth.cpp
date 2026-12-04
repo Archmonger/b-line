@@ -5,6 +5,7 @@
 // top-k routing with softmax weights, target T = the bf16 experts' exact routed sum on the
 // unquantised x (what the BF16 model computes). Prints the eval loss of RTN and of the tuned
 // parameters on held-out samples: the gate is tuned < RTN. (GPU vs the CPU reference: the test.)
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -55,7 +56,7 @@ std::vector<std::unique_ptr<q::ArWorker>> make_workers(const Args &a) {
 int cmd_synth(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next");
   const int layer = static_cast<int>(a.num("layer", 0));
-  q::ArShape s;
+  q::ArShape s = expert_shape(src);  // hidden / inter from the source's config; experts / top-k: the synthetic set's
   s.experts = static_cast<int>(a.num("experts", 16));
   s.topk = static_cast<int>(a.num("topk", 4));
   const int samples = static_cast<int>(a.num("samples", 24)), seqlen = static_cast<int>(a.num("seqlen", 512));

@@ -5,6 +5,7 @@
 // xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR [--layer 0] [--experts 8]
 // Dequantised weights vs BF16 per expert: ours (RTN from BF16, through the export) and the
 // reference checkpoint's. Both must be a few % off BF16; a layout error reads ~100 %.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -95,13 +96,16 @@ void read_mtp_experts_any(const m::Checkpoint &ck, const std::string &P, const q
 }
 
 int cmd_rtn(const Args &a) {
-  const auto ck = m::Checkpoint::open(a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored"));
+  const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored");
+  const auto ck = m::Checkpoint::open(src);
   const std::string out = a.str("out");
   if (out.empty()) throw std::runtime_error("--out DIR is required");
   std::filesystem::create_directories(out);
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
-  q::ArShape s;
-  const auto [l0, l1] = layer_range(a, 48);
+  int layers = 0;
+  const q::ArShape s = expert_shape(src, &layers);  // the source's config.json (Qwen3.8 48 x 512 x 640, Qwen4 40 x 256 x 512)
+  std::printf("rtn: %s: %d layers x %d experts, hidden %d, inter %d\n", src.c_str(), layers, s.experts, s.hidden, s.inter);
+  const auto [l0, l1] = layer_range(a, layers);
   std::vector<uint16_t> gu, dn;
   for (int l = l0; l < l1; ++l) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -123,10 +127,11 @@ int cmd_rtn(const Args &a) {
 }
 
 int cmd_check_layout(const Args &a) {
-  const auto src = m::Checkpoint::open(a.str("src", home() + "/models/Qwen3.8-Flash-Next"));
+  const std::string src_dir = a.str("src", home() + "/models/Qwen3.8-Flash-Next");
+  const auto src = m::Checkpoint::open(src_dir);
   const auto ref = m::Checkpoint::open(a.str("ref", home() + "/models/qwen38-w4a16"));
   const int layer = static_cast<int>(a.num("layer", 0)), n_ex = static_cast<int>(a.num("experts", 8));
-  q::ArShape s;
+  const q::ArShape s = expert_shape(src_dir);
   const int H = s.hidden, I = s.inter;
   std::vector<uint16_t> gu, dn;
   read_layer_experts(src, layer, s, gu, dn);

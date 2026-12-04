@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/gemm/mlp.hpp"
 
@@ -7,6 +8,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "xenithium/kernels/tile/rot_quant.hpp"  // rot_block<128> (ZP 3, rotated matrices)
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/rt/card.hpp"
 #include "w4a16_c32.hpp"
@@ -23,7 +25,8 @@ int g_min_items = kW4MinWorkItems;  // w4a16_set_min_items
 
 
 // One 128-k block's group terms into acc: ZP 0 = symmetric g128 (one fp16 scale), 1 = zero points (four 32-k groups),
-// 2 = affine (two 64-k groups; `sc` holds bf16 scale bits, `zp` the bf16 biases).
+// 2 = affine (two 64-k groups; `sc` holds bf16 scale bits, `zp` the bf16 biases), 3 = symmetric g128 of a rotated matrix
+// (w4_set_rotated): each row's 128 A values rotated in registers first, bf16(H128 a) as w4_rotate_rows writes it.
 template <int kRows, int ZP>
 inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t *w, const sycl::half *sc, const uint8_t *zp, const bf16 *a, int n,
                        int k, int ntiles, int tile, int g) SYCL_ESIMD_FUNCTION {
@@ -54,6 +57,17 @@ inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t 
     zb.template select<kW4Width, 1>(0) = esimd::block_load<uint8_t, kW4Width>(zp + static_cast<size_t>(2 * g) * n + tile * kW4Width);
     zb.template select<kW4Width, 1>(kW4Width) = esimd::block_load<uint8_t, kW4Width>(zp + static_cast<size_t>(2 * g + 1) * n + tile * kW4Width);
     w4::block_dot_zp<kRows>(acc, raw, a_rows(), zb, scs);
+  } else if constexpr (ZP == 3) {  // rotated symmetric g128, in the order block, scale, A (rotated)
+    static_assert(kW4Group == kW4RotBlock, "a rotation block is one W4 group");
+    const esimd::simd<float, kW4Width> scale = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile * kW4Width);
+    esimd::simd<bf16, kRows * kW4Group> a_rot;
+#pragma unroll
+    for (int row = 0; row < kRows; ++row) {
+      esimd::simd<float, kW4Group> v = esimd::block_load<bf16, kW4Group>(a + static_cast<size_t>(row) * k + g * kW4Group);
+      rot_block<kW4Group>(v);  // bf16(H128 v): exact in bf16 below
+      a_rot.template select<kW4Group, 1>(row * kW4Group) = esimd::simd<bf16, kW4Group>(v);
+    }
+    w4::apply_scale<kRows>(acc, w4::group_dot<kRows>(raw, a_rot), scale);
   } else {  // symmetric g128, in the order block, scale, A
     const esimd::simd<float, kW4Width> scale = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile * kW4Width);
     w4::apply_scale<kRows>(acc, w4::group_dot<kRows>(raw, a_rows()), scale);
@@ -448,6 +462,24 @@ int w4a16_min_items() { return g_min_items; }
 sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, float *c, int n, int k,
                             int ksplit) {
   if (rows < 1 || rows > kStepRows32) throw std::invalid_argument("w4a16_gemm_rows: rows 1..32");
+  if (w4_rotated(w_packed)) {  // a block-Hadamard rotated matrix (w4_set_rotated)
+    if (w4_affine(w_packed) || w4_zero_points(w_packed) || a8_rows(w_packed, n, k) || n % kW4Width || k % kW4Group)
+      throw std::logic_error("w4a16_gemm_rows: a rotated matrix is plain symmetric g128 W4A16 only (no zero points, affine groups or W4A8)");
+    if (rows > 2 * kGemmM4Rows) {  // 9-32 rows: A' into the scratch (64-byte aligned: the 2D bodies take it), then the plain bodies
+      bf16 *ar = w4_rot_scratch(q, rows, k);
+      w4_rotate_rows(q, rows, k, k, a, ar);
+      return rows > kStepRows16 ? gemm32(q, rows, ar, w_packed, scales, c, n, k, ksplit)
+                                : rows <= 12 ? gemm16<4>(q, rows, ar, w_packed, scales, c, n, k, ksplit) : gemm16<8>(q, rows, ar, w_packed, scales, c, n, k, ksplit);
+    }
+    // 1-8 rows: A rotated in registers per 128-k group as it loads (no launch); the live rows' DPAS shape as below
+    if (rows == 1) return gemm_mz<1, 3>(q, a, w_packed, scales, nullptr, c, n, k, ksplit);
+    if (rows == 2) return gemm_mz<2, 3>(q, a, w_packed, scales, nullptr, c, n, k, ksplit);
+    if (rows > kGemmM4Rows && g_rows8) return gemm_mz<2 * kGemmM4Rows, 3>(q, a, w_packed, scales, nullptr, c, n, k, ksplit);
+    sycl::event e = gemm_mz<kGemmM4Rows, 3>(q, a, w_packed, scales, nullptr, c, n, k, ksplit);
+    if (rows > kGemmM4Rows)
+      e = gemm_mz<kGemmM4Rows, 3>(q, a + static_cast<size_t>(kGemmM4Rows) * k, w_packed, scales, nullptr, c + static_cast<size_t>(kGemmM4Rows) * n, n, k, ksplit);
+    return e;
+  }
   if (a8_rows(w_packed, n, k)) {  // A's codes into the device's scratch, then the W4A8 body
     int8_t *codes = nullptr;
     float *as = nullptr;
@@ -504,6 +536,7 @@ sycl::event glu_m(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, con
 sycl::event w4a16_gemm_rows_swiglu(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, const float *silu_tab,
                                    bf16 *h, int n_half, int k, int ksplit) {
   if (rows < 1 || rows > kStepRows32) throw std::invalid_argument("w4a16_gemm_rows_swiglu: rows 1..32");
+  if (w4_rotated(w_packed)) throw std::logic_error("w4a16_gemm_rows_swiglu: a rotated matrix (w4_set_rotated) has no swiglu form");
   if (silu_tab && a8_rows(w_packed, 2 * n_half, k) && n_half % kW4Width == 0) {  // W4A8 decode
     int8_t *codes = nullptr;
     float *as = nullptr;

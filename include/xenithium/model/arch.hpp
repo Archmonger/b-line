@@ -4,6 +4,7 @@
 // naming, shapes, how components spread over the cards, the byte budget) lives in one
 // arch module under src/arch/<id>/. Adding a model = one new module + one line in
 // src/model/registry.cpp.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>
@@ -144,6 +145,9 @@ struct DenseSpec {
   std::vector<std::pair<int64_t, int64_t>> row_ranges;
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
+  // w4r: each row's 128-k blocks rotated by the normalised Hadamard H128 before RTN (kernels::hadamard128_bf16_row);
+  // the store registers the matrix (kernels::w4_set_rotated) so its GEMMs rotate their input the same way
+  bool w4_rot = false;
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
 };
 

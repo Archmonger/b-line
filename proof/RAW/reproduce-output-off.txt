@@ -1,0 +1,29 @@
+server http://<server>/v1  model qwen4-35b-a3b  label off  max_tokens 512  repeats 3
+warm-up done (not counted)
+chat-t06     run 1:  512 tokens  decode  140.9 tok/s  end-to-end  139.4 tok/s  first token    40 ms  (length)
+chat-t06     run 2:  512 tokens  decode  141.1 tok/s  end-to-end  139.7 tok/s  first token    36 ms  (length)
+chat-t06     run 3:  512 tokens  decode  140.4 tok/s  end-to-end  139.0 tok/s  first token    35 ms  (length)
+chat-greedy  run 1:  512 tokens  decode  143.1 tok/s  end-to-end  141.8 tok/s  first token    35 ms  (length)
+chat-greedy  run 2:  512 tokens  decode  143.2 tok/s  end-to-end  141.8 tok/s  first token    35 ms  (length)
+chat-greedy  run 3:  512 tokens  decode  143.3 tok/s  end-to-end  141.9 tok/s  first token    35 ms  (length)
+code-t06     run 1:  512 tokens  decode  140.9 tok/s  end-to-end  139.5 tok/s  first token    35 ms  (length)
+code-t06     run 2:  512 tokens  decode  141.2 tok/s  end-to-end  139.8 tok/s  first token    36 ms  (length)
+code-t06     run 3:  512 tokens  decode  141.6 tok/s  end-to-end  140.2 tok/s  first token    35 ms  (length)
+code-greedy  run 1:  512 tokens  decode  143.1 tok/s  end-to-end  141.7 tok/s  first token    34 ms  (length)
+code-greedy  run 2:  512 tokens  decode  142.9 tok/s  end-to-end  141.5 tok/s  first token    35 ms  (length)
+code-greedy  run 3:  512 tokens  decode  142.8 tok/s  end-to-end  141.4 tok/s  first token    35 ms  (length)
+maths-t06    run 1:  512 tokens  decode  141.6 tok/s  end-to-end  139.8 tok/s  first token    48 ms  (length)
+maths-t06    run 2:  512 tokens  decode  140.2 tok/s  end-to-end  138.4 tok/s  first token    48 ms  (length)
+maths-t06    run 3:  512 tokens  decode  141.3 tok/s  end-to-end  139.5 tok/s  first token    48 ms  (length)
+story-t06    run 1:  512 tokens  decode  141.1 tok/s  end-to-end  139.9 tok/s  first token    31 ms  (length)
+story-t06    run 2:  512 tokens  decode  141.4 tok/s  end-to-end  140.2 tok/s  first token    31 ms  (length)
+story-t06    run 3:  512 tokens  decode  141.2 tok/s  end-to-end  140.0 tok/s  first token    31 ms  (length)
+
+case          decode tok/s: median (min-max)    end-to-end median
+chat-t06       140.9 (140.4-141.1)              139.4
+chat-greedy    143.2 (143.1-143.3)              141.8
+code-t06       141.2 (140.9-141.6)              139.8
+code-greedy    142.9 (142.8-143.1)              141.5
+maths-t06      141.3 (140.2-141.6)              139.5
+story-t06      141.2 (141.1-141.4)              140.0
+all runs       141.4 median of 18 runs

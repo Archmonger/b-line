@@ -1,0 +1,38 @@
+{
+ "label": "on",
+ "name": "on-chat-t06-r2",
+ "request_sent_utc": "2026-12-04T14:49:40.230056Z",
+ "request": {
+  "model": "qwen4-35b-a3b",
+  "messages": [
+   {
+    "role": "user",
+    "content": "I live in a cold climate (winters often reach -25 C) and I am thinking about replacing my gas furnace with a heat pump. Explain in detail how a heat pump works, what COP means and how it changes with the outdoor temperature, how defrost cycles work, how to size one for a house, what backup heat is for, and how the running costs compare with gas. Be thorough: write at least 800 words."
+   }
+  ],
+  "max_tokens": 512,
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "seed": 2,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "completion_tokens": 512,
+ "prompt_tokens": 115,
+ "finish_reason": "length",
+ "ttft_s": 0.0385,
+ "decode_s": 2.0839,
+ "total_s": 2.1225,
+ "decode_tok_s": 245.7,
+ "decode_tok_s_excl_first": 245.2,
+ "end_to_end_tok_s": 241.2,
+ "content_chunks": 202,
+ "case": "chat-t06",
+ "repeat": 2
+}

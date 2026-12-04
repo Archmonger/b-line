@@ -1,5 +1,8 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen38/qsa.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -13,6 +16,18 @@ QsaSet QsaSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
                              "sigmoid output gate");
   QsaSet g;
   g.shape = kernels::QsaShape{cfg.hidden, cfg.q_heads, cfg.kv_heads, cards, 0, static_cast<float>(cfg.rms_eps), kv, split};
+  // XEN_KV_FP4_QAT=1 (qwen4_moe only: the checkpoint trained with QAT NVFP4 K / V) = the FP4 round-trip in prep before
+  // the store, for the target's layers and the MTP layer (mtp_shape copies this shape). Off by default until a KL A/B on
+  // the cards; refused on a qwen4_exp checkpoint (not trained that way).
+  if (const char *e = std::getenv("XEN_KV_FP4_QAT"); e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0)) {
+    if (cfg.family != Family::qwen4_moe) throw std::runtime_error("qwen38 qsa: XEN_KV_FP4_QAT=1 is for Qwen4 (qwen4_moe) checkpoints, trained with QAT NVFP4 K / V");
+    g.shape.fp4_qat = true;
+  }
+  for (int c = 0; c < cards; ++c)
+    if (!kernels::qsa_heads_built(g.shape_of(c)))
+      throw std::runtime_error("qwen38 qsa: " + std::to_string(cfg.q_heads) + " q / " + std::to_string(cfg.kv_heads) + " kv heads on " +
+                               std::to_string(cards) + " card(s)" + (split == kernels::QsaKvSplit::tokens ? " with the KV split by tokens" : "") +
+                               ": no attention kernel instance (built: 12 q per kv head on 1 / 2 / 4 cards, 8 q per kv head on 1 / 2 cards)");
   g.w.assign(static_cast<size_t>(cards), std::vector<kernels::QsaWeights>(static_cast<size_t>(cfg.layers)));
   for (int l = 0; l < cfg.layers; ++l) {
     if (!cfg.full_attention[l]) continue;

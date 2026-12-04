@@ -21,6 +21,7 @@
 // q pass 2 every sample: q state(l-1) -> layer l with the tuned experts -> q state(l)
 // States live in WORK/{fp,q}.state (one record per sample, updated in place: ~52 MB per sample
 // per path at 2,048 tokens). --resume continues after the last layer WORK/progress records.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -109,6 +110,18 @@ void pack_tp_regions(const q38::Config &cfg, const std::vector<q::ExpertQuant> &
 }
 
 q38::Config config_of(const std::string &dir) { return q38::Config::parse(m::ModelConfig::load(dir)); }
+
+}  // namespace
+
+q::ArShape expert_shape(const std::string &dir, int *layers) {
+  const q38::Config c = config_of(dir);
+  q::ArShape s;
+  s.hidden = c.hidden, s.inter = c.moe_inter, s.experts = c.experts, s.topk = c.topk;
+  if (layers) *layers = c.layers;
+  return s;
+}
+
+namespace {
 
 // ---- the per-row tuning data from a capture and the target state (autoround.hpp's derivation) ------
 inline float sig(float x) { return 1.f / (1.f + std::exp(-x)); }
@@ -334,7 +347,8 @@ int cmd_selftest_calib(const Args &a) {
     const q38::ExpertLayout lay = q38::ExpertLayout::of(cfg);
     const int H = cfg.hidden, I = cfg.moe_inter;
     bool same = true;
-    for (const auto [l, e] : {std::pair{0, 0}, {7, 311}, {47, 511}}) {
+    // the first, a middle and the last (layer, expert) of this checkpoint (Qwen3.8: 48 x 512, Qwen4: 40 x 256)
+    for (const auto [l, e] : {std::pair{0, 0}, {std::min(7, cfg.layers - 1), std::min(311, cfg.experts - 1)}, {cfg.layers - 1, cfg.experts - 1}}) {
       std::vector<const m::TensorInfo *> ts = q38::expert_tensors(ck, l, e);
       const auto buf = m::bulk_read(ck, ts);
       std::vector<uint8_t> ref(lay.stride), mine(lay.stride);

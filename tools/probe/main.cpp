@@ -59,11 +59,12 @@
 // checkpoint (qwen38) from the decode routes of chat prompts (rank.cpp; scripts/make-hot-rank.sh)
 // model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
-// [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
+// [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-wire fp32|bf16] [--w4-rot 0|1] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
 // the whole model on both cards (model.cpp): teacher-forced perplexity on a token file at
 // each row count, then greedy decode timing; one load for everything
 // Every timed loop warms the card by wall time first (warmup.hpp), uses full-entropy data and
 // (w4) rotates weight copies totalling > 4x the 24 MiB L2 so the number is a DRAM number.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <filesystem>
 #include <cmath>
@@ -168,7 +169,7 @@ struct Options {
   std::string pf_sweep;  // model: --rows pf, prefill calls of these row counts timed
   std::string mtp, drafts_ref;  // mtp: the drafter checkpoint, mtp-ref --drafts-out records
   int prompt_len = 0, depth = 3, mtp_kv_bytes = 2;
-  int prompts = 0, dflash_shift = 0;
+  int prompts = 0, dflash_shift = 0, dflash_tap = 0;
   // model35: --spec N speculative tokens per prompt with the MTP drafter; --mtp-dense-bytes its
   // matrices (1 int8, 2 bf16); --mtp-vocab its draft vocabulary (0 = the target's lm_head); --mtp-kv-bytes its KV when
   // given (else the model's default, int8)
@@ -1613,6 +1614,7 @@ int cmd_store(const Options &o) {
   p.context = o.context;
   p.seqs = o.seqs;
   p.kv_bytes = o.kv_bytes;
+  p.kv_v4 = o.kv_bytes == 1 && g_kv_v4 != 0;  // int8-v4 KV is budgeted as the server runs it
   p.drafter = o.drafter != 0;
   const auto loader = xenithium::l0::Loader::open();
   // Placement from the live free VRAM of the tighter card (sysman), not a constant.
@@ -1623,7 +1625,16 @@ int cmd_store(const Options &o) {
   }
   if (free_gib < 1e29) p.vram_gib = free_gib;
   const m::Budget b = arch->budget(ck, p);
-  int64_t hot = o.hot >= 0 ? o.hot : b.hot_experts_fit;
+  // the budget counts whole experts per card, the store blobs per card (the expert TP layout: a
+  // half / quarter of every expert, per_card() = every expert of a layer). Convert the budget's count to blobs, so TP2
+  // places all 10,240 Qwen4 halves when they fit instead of 5,120 (half of them cold in host RAM).
+  // (ExpertStore's own per_card / stride, without the store: it is made once the Fabric is up)
+  constexpr int kStoreCards = 2;
+  size_t blob_stride = q38::ExpertLayout::of(cfg).stride;
+  if (o.moe_tp) xenithium::kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, kStoreCards, &blob_stride);
+  const int64_t blobs_all = static_cast<int64_t>(cfg.layers) * (o.moe_tp ? cfg.experts : cfg.experts / kStoreCards);
+  const double blobs_per_expert = b.experts_per_card > 0 ? static_cast<double>(blobs_all) / static_cast<double>(b.experts_per_card) : 1.0;
+  int64_t hot = o.hot >= 0 ? o.hot : std::min<int64_t>(blobs_all, static_cast<int64_t>(static_cast<double>(b.hot_experts_fit) * blobs_per_expert));
 
   auto vram_line = [&](const char *when) {
     for (size_t c = 0; c < loader.size(); ++c) {
@@ -1658,22 +1669,24 @@ int cmd_store(const Options &o) {
       }
       const double kv = b.kv_bytes_per_token * static_cast<double>(p.context) * p.seqs;
       const double room = free_now - kv - p.reserve_gib * 1073741824.0;
-      hot = std::max<int64_t>(0, std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / q38::ExpertLayout::of(cfg).stride)));
+      hot = std::max<int64_t>(0, std::min<int64_t>(blobs_all, static_cast<int64_t>(room / static_cast<double>(blob_stride))));  // blobs
       std::printf("placement (measured): %.3f GiB free - KV %.3f GiB - reserve %.2f GiB -> %lld hot experts per card (budget said %lld)\n",
                   free_now / 1073741824.0, kv / 1073741824.0, p.reserve_gib, static_cast<long long>(hot),
                   static_cast<long long>(b.hot_experts_fit));
     }
   }
   q38::ExpertStore store(fab, cfg, o.moe_tp);
+  if (store.per_card() * static_cast<int64_t>(cfg.layers) != blobs_all || store.stride() != blob_stride)
+    throw std::logic_error("store: the placement's blob count / stride differ from the store's");
   q38::ExpertStoreOptions so;
   so.hot_per_card = hot;
   so.pack_threads = o.threads;
   so.hash = o.verify != 0;
   if (o.moe_tp) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model).value_or("");
   std::printf("experts: %s, %s\n", o.moe_tp ? "TP (1/2 of every expert per card)" : "EP", so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
-  std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld experts hot per card%s\n",
+  std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld expert blobs hot per card%s\n",
               p.vram_gib, p.reserve_gib, static_cast<long long>(p.context), p.seqs, p.kv_bytes == 1 ? "8-bit" : "bf16", p.drafter ? " + drafter" : "",
-              b.resident_non_expert / 1073741824.0, static_cast<long long>(hot), static_cast<long long>(b.experts_per_card),
+              b.resident_non_expert / 1073741824.0, static_cast<long long>(hot), static_cast<long long>(blobs_all),
               o.hot >= 0 ? " (--hot)" : "");
   store.load(ck, so);
   const auto &s = store.stats();
@@ -1784,7 +1797,7 @@ int main(int argc, char **argv) {
     }
   }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
+    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-wire fp32|bf16] [--w4-rot 0|1] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -1856,6 +1869,7 @@ int main(int argc, char **argv) {
     else if (a == "--pf-moe-fast") g_pf_moe_fast = v != 0;
     else if (a == "--pf-dense-a8") g_pf_dense_a8 = static_cast<int>(v);
     else if (a == "--pf-wire") g_q38_pf_wire_bf16 = std::string(val) == "bf16";
+    else if (a == "--dec-wire") g_q38_dec_wire_bf16 = std::string(val) == "bf16";
     else if (a == "--dec-moe-a8") g_dec_moe_a8 = v != 0 ? 1 : 0;
     else if (a == "--kv-lend") g_kv_lend = std::atoi(val) != 0;
     else if (a == "--kv-lend-keep") g_kv_lend_keep = std::atoll(val);
@@ -1863,6 +1877,7 @@ int main(int argc, char **argv) {
     else if (a == "--moe-gu-ks") g_moe_gu_ks = v;
     else if (a == "--w4") g_w4_tensors = val;
     else if (a == "--w4-mse") g_w4_mse = v;
+    else if (a == "--w4-rot") g_w4_rot = v;
     else if (a == "--gdn-w4") g_gdn_w4 = v;
     else if (a == "--gdn-cap") g_gdn_cap = val;
     else if (a == "--gdn-cap-rows") g_gdn_cap_rows = v;
@@ -1894,6 +1909,7 @@ int main(int argc, char **argv) {
     else if (a == "--prompt-len") o.prompt_len = v;
     else if (a == "--prompts") o.prompts = v;
     else if (a == "--dflash-shift") o.dflash_shift = v;
+    else if (a == "--dflash-tap") o.dflash_tap = v;
     else if (a == "--depth") o.depth = v;
     else if (a == "--mtp-kv-bytes") o.mtp_kv_bytes = v, o.mtp_kv_bytes_set = true;
     else if (a == "--spec") o.spec = v;
@@ -2010,7 +2026,7 @@ int main(int argc, char **argv) {
                            o.pf_sweep);
     if (cmd == "dflash")
       return cmd_dflash38(o.model, g_dflash, o.ppl, o.prompt_len, o.prompts, o.generate > 0 ? o.generate : 256, o.depth, o.context, o.graphs, o.hot_rank, o.reserve,
-                          o.threads, o.dflash_shift);
+                          o.threads, o.dflash_shift, o.dflash_tap);
     if (cmd == "mtp")
       return cmd_mtp_run(o.model, o.mtp, o.ppl, o.prompt_len, o.generate, o.depth, o.drafts_ref, o.context, o.graphs, o.hot_rank, o.reserve, o.threads, o.mtp_kv_bytes,
                          o.pf_prompt_len, o.pf_only, o.pf_chunk);

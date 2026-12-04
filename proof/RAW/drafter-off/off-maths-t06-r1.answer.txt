@@ -1,0 +1,37 @@
+# Complete Solutions
+
+---
+
+## Problem 1: Birthday Problem
+
+**Setup:** 23 people, 365 equally likely birthdays.
+
+**Complementary approach:** Find P(no shared birthday), then subtract from 1.
+
+$$P(\text{all different}) = \frac{365}{365}\cdot\frac{364}{365}\cdot\frac{363}{365}\cdots\frac{343}{365} = \frac{365!}{(365-23)!\cdot 365^{23}}$$
+
+**Exact expression:**
+
+$$\boxed{P = 1 - \prod_{k=0}^{22}\frac{365-k}{365} = 1 - \frac{365!}{343!\cdot 365^{23}}}$$
+
+**Computing the product** (taking the product of $(1 - k/365)$ for $k=1$ to $22$):
+
+$$P(\text{no match}) = \exp\!\left(\sum_{k=1}^{22}\ln\!\left(1-\frac{k}{365}\right)\right) \approx e^{-0.6984}\approx 0.4970$$
+
+$$P(\text{at least one match}) = 1 - 0.4970 = 0.5030$$
+
+$$\boxed{P \approx 0.5030}$$
+
+**Verification:** The well-known result for 23 people is ≈50.3%, confirming our answer. ✓
+
+---
+
+## Problem 2: Sum of Integers Divisible by 3 or 5 (1 to 1000)
+
+**Inclusion-Exclusion:**
+
+$$S = S_3 + S_5 - S_{15}$$
+
+**Multiples of 3:** $3, 6, \ldots, 999$ → $n_3 = \lfloor 1000/3\rfloor = 333$
+
+$$S_3 = 3\cdot\frac{333\cdot 334}{2} = 3\cdot 55611 = 1668

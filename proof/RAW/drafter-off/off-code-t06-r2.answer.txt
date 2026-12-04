@@ -1,0 +1,73 @@
+```python
+"""ttl_cache.py — Thread-safe LRU cache with per-entry TTL expiry."""
+
+from __future__ import annotations
+
+import threading
+import time
+import functools
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Hashable, TypeVar, Generic
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+@dataclass
+class CacheStats:
+    """Counters describing cache activity."""
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    expired: int = 0
+
+    def __str__(self) -> str:
+        total = self.hits + self.misses
+        hit_rate = self.hits / total if total else 0.0
+        return (
+            f"CacheStats(hits={self.hits}, misses={self.misses}, "
+            f"evictions={self.evictions}, expired={self.expired}, "
+            f"hit_rate={hit_rate:.2%})"
+        )
+
+
+@dataclass
+class _Entry(Generic[Any]):
+    """Internal cache entry holding a value and its expiry timestamp."""
+
+    value: Any
+    expires_at: float  # absolute monotonic time; math.inf means no expiry
+
+
+class TTLCache:
+    """A thread-safe LRU cache with per-entry time-to-live (TTL) expiry.
+
+    Parameters
+    ----------
+    maxsize : int
+        Maximum number of entries.  Must be positive.
+    ttl : float
+        Default time-to-live in seconds for entries.  Must be positive.
+    clock : callable, optional
+        A function returning the current time (defaults to ``time.monotonic``).
+        Useful for testing with a controllable clock.
+
+    Raises
+    ------
+    ValueError
+        If *maxsize* or *ttl* is not positive.
+    """
+
+    def __init__(
+        self,
+        maxsize: int,
+        ttl: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if maxsize <= 0:
+            raise ValueError("maxsize must be a positive integer")
+        if ttl <= 0:
+            raise ValueError("ttl must be a positive number")
+        self._maxsize: int = maxsize
+        self._ttl: float =

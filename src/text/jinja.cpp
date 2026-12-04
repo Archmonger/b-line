@@ -1,6 +1,7 @@
 // The chat-template Jinja interpreter (jinja.hpp). One pass splits the source into text and tags (with the
 // environment's whitespace rules), a recursive-descent parser builds statement and expression trees, and a tree-walking
 // evaluator renders them over Python-like values.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/text/jinja.hpp"
 
 #include <algorithm>
@@ -2360,6 +2361,8 @@ std::string load_chat_template(const std::string &model_dir, json::Value *global
       }
   }
   if (read(model_dir + "/chat_template.jinja", tpl)) return tpl;
+  // Qwen4 (qwen4_moe) ships its Jinja template only under tokenizer-compat/ (next to the HF tokenizer.json)
+  if (read(model_dir + "/tokenizer-compat/chat_template.jinja", tpl)) return tpl;
   std::string js;
   json::Value j;
   if (read(model_dir + "/chat_template.json", js) && json::parse(js, j) && j.get_string("chat_template")) return *j.get_string("chat_template");

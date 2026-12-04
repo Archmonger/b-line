@@ -1,6 +1,7 @@
 // Xenithium · BPE tokenizer over tokenizer.json: byte-level (the Qwen family) or
 // SentencePiece-style (Metaspace + byte fallback: Llama-family checkpoints such as Nanbeige4.3).
 // Golden ids: tests/data/tokenizer_golden.json / tokenizer_golden_sp.json.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/text/tokenizer.hpp"
 
 #include <algorithm>
@@ -419,9 +420,15 @@ struct Tokenizer::Impl {
 bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   std::string text;
   std::string path = dir + "/tokenizer.json";
+  // Qwen4 (qwen4_moe) ships its HF tokenizer.json only under tokenizer-compat/ (the root holds tiktoken.model for its own
+  // Qwen4Tokenizer class): the root file first, then that one
   if (!read_file(path, text)) {
-    err = "cannot read " + path;
-    return false;
+    const std::string compat = dir + "/tokenizer-compat/tokenizer.json";
+    if (!read_file(compat, text)) {
+      err = "cannot read " + path + " (nor " + compat + ")";
+      return false;
+    }
+    path = compat;
   }
   json::Value root;
   std::string perr;
@@ -579,6 +586,13 @@ bool Tokenizer::Impl::load_added(const json::Value &root, const std::string &pat
   piece_off[n_ids] = static_cast<uint32_t>(piece_bytes.size());
   special.assign(n_ids, 0);
   for (const auto &s : added_special) special[s.first] = s.second;
+  // The chat markup the output parsers read stays in decoded text even when special tokens are skipped (special = 2:
+  // is_special, but decode_piece keeps it). Qwen4's tokenizer.json marks <think>, </think>, <tool_call> and </tool_call>
+  // special (Qwen3.8's does not): skipping them would put the whole answer in the reasoning and lose every tool call.
+  for (const auto &e : added_entries)
+    if (special[e.first] && (e.second == "<think>" || e.second == "</think>" || e.second == "<tool_call>" || e.second == "</tool_call>" ||
+                             e.second == "<tool_response>" || e.second == "</tool_response>"))
+      special[e.first] = 2;
   if (sp) {
     byte_of.resize(n_ids, -1);
     for (const auto &e : added_entries) byte_of[e.first] = -1;  // an added token is never a byte
@@ -884,11 +898,37 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text) const {
   return out;
 }
 
+std::vector<int32_t> Tokenizer::encode_plain(std::string_view text) const {
+  std::vector<int32_t> out;
+  impl_->segment(text, out, true);
+  return out;
+}
+
+std::vector<int32_t> Tokenizer::encode_spans(std::string_view text, const std::vector<TextSpan> &spans) const {
+  if (spans.empty() || spans.front().begin != 0) return encode(text);
+  for (size_t k = 1; k < spans.size(); ++k)
+    if (spans[k].begin < spans[k - 1].begin || spans[k].begin > text.size()) return encode(text);
+  std::vector<int32_t> out;
+  out.reserve(text.size() / 3 + 8);
+  for (size_t k = 0; k < spans.size(); ++k) {
+    const size_t b = spans[k].begin, e = k + 1 < spans.size() ? spans[k + 1].begin : text.size();
+    if (e == b) continue;
+    const std::string_view piece = text.substr(b, e - b);
+    if (spans[k].special) {
+      const std::vector<int32_t> ids = encode(piece);
+      out.insert(out.end(), ids.begin(), ids.end());
+    } else {
+      impl_->segment(piece, out, b == 0);  // only the text's first piece may take a leading-space prefix (SentencePiece / Metaspace)
+    }
+  }
+  return out;
+}
+
 int32_t Tokenizer::vocab_size() const { return impl_->n_ids; }
 
 void Tokenizer::decode_piece(int32_t id, std::string &out, bool skip_special) const {
   const Impl &m = *impl_;
-  if (id < 0 || id >= m.n_ids || (skip_special && m.special[id])) return;
+  if (id < 0 || id >= m.n_ids || (skip_special && m.special[id] == 1)) return;  // (2: chat markup, kept: load_added)
   out.append(m.piece_bytes, m.piece_off[id], m.piece_off[id + 1] - m.piece_off[id]);
 }
 
@@ -921,6 +961,7 @@ int32_t Tokenizer::token_id(std::string_view token) const {
 }
 
 bool Tokenizer::is_special(int32_t id) const { return id >= 0 && id < impl_->n_ids && impl_->special[id]; }
+bool Tokenizer::is_markup(int32_t id) const { return id >= 0 && id < impl_->n_ids && impl_->special[id] == 2; }
 
 bool Tokenizer::byte_fallback() const { return impl_->sp; }
 
@@ -942,7 +983,7 @@ void Detokenizer::push(int32_t id) {
     tok_->decode_piece(id, pending_, skip_special_);
     return;
   }
-  if (id < 0 || id >= tok_->vocab_size() || (skip_special_ && tok_->is_special(id))) return;
+  if (id < 0 || id >= tok_->vocab_size() || (skip_special_ && tok_->is_special(id) && !tok_->is_markup(id))) return;
   const int b = tok_->byte_value(id);
   if (b >= 0) {
     run_.push_back(static_cast<char>(b));

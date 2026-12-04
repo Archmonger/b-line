@@ -2,6 +2,8 @@
 // rounding, the quantiser, RTN == a zero-step tune, the CPU AutoRound reference beating RTN on
 // held-out rows, the calibration file round trip, and the parquet reader on a real dataset file
 // when ~/ai/datasets is present.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/kernels/pack.hpp"  // hadamard128_bf16_row
 #include "xenithium/quant/autoround.hpp"
 #include "xenithium/quant/calib.hpp"
 #include "xenithium/quant/parquet.hpp"
@@ -169,9 +172,52 @@ void test_parquet_real() {
   }
 }
 
+// the host rotation of the --w4-rot matrices (kernels::hadamard128_bf16_row) is H128 / sqrt(128) of the
+// Sylvester matrix (natural order) per 128-block: compared with the dense matrix product, applied twice ~ identity
+// (H symmetric orthonormal), and blocks rotate independently (a 256-wide row = two 128-wide rows).
+void test_hadamard_rot() {
+  namespace kk = xenithium::kernels;
+  constexpr int N = 128, K = 256;
+  auto bval = [](uint16_t b) {  // (local: this gate links the quant library only)
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto bbits = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return static_cast<uint16_t>(((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu);
+  };
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<uint16_t> x(K), y(K), z(K), y2(N);
+  for (auto &b : x) b = bbits(nd(rng));
+  kk::hadamard128_bf16_row(x.data(), K, y.data());
+  double worst = 0;
+  for (int b = 0; b < K / N; ++b)
+    for (int i = 0; i < N; ++i) {
+      double acc = 0;
+      for (int j = 0; j < N; ++j) acc += (__builtin_popcount(static_cast<unsigned>(i & j)) & 1 ? -1.0 : 1.0) * bval(x[b * N + j]);
+      acc /= std::sqrt(static_cast<double>(N));
+      worst = std::max(worst, std::fabs(acc - bval(y[b * N + i])) / (std::fabs(acc) + 1e-3));
+    }
+  expect(worst < 1e-2, "hadamard128: == the Sylvester H128 / sqrt(128) product within bf16 rounding (" + std::to_string(worst) + ")");
+  kk::hadamard128_bf16_row(y.data(), K, z.data());
+  double e2 = 0, n2 = 0;
+  for (int i = 0; i < K; ++i) {
+    const double d = bval(z[i]) - bval(x[i]);
+    e2 += d * d, n2 += static_cast<double>(bval(x[i])) * bval(x[i]);
+  }
+  expect(std::sqrt(e2 / n2) < 1e-2, "hadamard128: applied twice = identity within bf16 rounding (H symmetric, orthonormal)");
+  kk::hadamard128_bf16_row(x.data() + N, N, y2.data());
+  expect(std::memcmp(y2.data(), y.data() + N, N * 2) == 0, "hadamard128: 128-blocks rotate independently");
+}
+
 }  // namespace
 
 int main() {
+  test_hadamard_rot();
   test_snappy();
   test_pylit();
   test_half();

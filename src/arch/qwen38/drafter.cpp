@@ -6,6 +6,7 @@
 //   -> mlp mixer -> moe_decode (own experts, the MoE wire) -> the MTP final mixer -> lm_head + pick
 // Pass 1 takes the target's state after its final combine (Head::residual) at the verify step's
 // rows; pass k >= 2 takes pass k - 1's state at one row and its pick.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
@@ -464,7 +465,7 @@ void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden
     if (slot < 0 || slot >= slots() || pos < 0 || pos + nr > cap_) throw std::invalid_argument("qwen38 mtp: slot / position out of range");
     kv_need(slot, pos + nr);  // the drafter KV rows this pass writes (shared pages with the target's)
     w[i * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos);
-    w[i * k::kSegRec + k::kSegRope] = static_cast<int32_t>(seqs_[static_cast<size_t>(slot)].rope_delta);  // its YaRN tier
+    w[i * k::kSegRec + k::kSegRope] = static_cast<int32_t>(seqs_[static_cast<size_t>(slot)].rope_delta + seqs_[static_cast<size_t>(slot)].mrope_d);  // its YaRN tier (+ M-RoPE delta)
     w[i * k::kSegRec + k::kSegSlot] = slot;
     need = std::max(need, pos + nr);
   }
@@ -688,8 +689,11 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
     k::hc_mixer_rows(q, hs_.shape, m, d, nullptr, X.attn, K.pf.hc, K.pf.xa);
     k::QsaRowsScratch qrs = K.pf.qsa;
     qrs.pair_parity = pf_kv_parity_;
-    k::qsa_rows(q, mtp_shape(qs_, opt_.mtp_kv, c), m, K.pf.xa, X.qw, X.qc, K.rope, K.pf.words, k::kSegRec, pos0, K.qsc, qrs, wire_of(K.pf.pw), pf_pair_parity_,
-                K.pf.ya);
+    k::QsaShape qsh = mtp_shape(qs_, opt_.mtp_kv, c);
+    // a chunk with image rows (M-RoPE on) gives the drafter's attention the target's 3-D rope rows,
+    // as the target's own QSA layers take them (prefill.cpp), not the record's single delta (the chunk-start M-RoPE delta)
+    if (pf_run_ && pf_run_->mrope_rows && K.pf.rope_rows) qsh.rope_rows = K.pf.rope_rows;
+    k::qsa_rows(q, qsh, m, K.pf.xa, X.qw, X.qc, K.rope, K.pf.words, k::kSegRec, pos0, K.qsc, qrs, wire_of(K.pf.pw), pf_pair_parity_, K.pf.ya);
   }
   pf_pair_parity_ ^= 1;
   pf_kv_parity_ ^= 1;

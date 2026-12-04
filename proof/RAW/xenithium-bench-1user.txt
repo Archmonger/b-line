@@ -1,0 +1,18 @@
+# xenithium-bench (Xenithium's own bench tool), concurrency 1, thinking off, its mixed chat/code/reasoning prompts, 600-800-token replies, sampled;
+# the same bench that gave 334 tok/s on 4 Dec. NOTE: its 'power W' / 'tok/J' columns add up every GPU in the machine (12 cards, other servers
+# were running), not this card. This card's own power is in power-memory-on.tsv (~216 W while decoding).
+== run 1
+== Concurrent streams (closed loop, sampled)   [concurrency: 55 s, 32 requests]
+  streams  decode tok/s  TTFT ms (median / max)  tok/update  update gap ms (median / max)  total tok/s  power W  efficiency tok/J
+  1        333           30.9 / 47.4             4.05        12.1 / 12.4                   289          693      0.42
+  note: server: 3.30 tokens per speculative step over 4783 steps
+== run 2
+== Concurrent streams (closed loop, sampled)   [concurrency: 55 s, 32 requests]
+  streams  decode tok/s  TTFT ms (median / max)  tok/update  update gap ms (median / max)  total tok/s  power W  efficiency tok/J
+  1        324           31.2 / 47.7             3.96        12.0 / 12.6                   288          697      0.41
+  note: server: 3.40 tokens per speculative step over 4636 steps
+== run 3
+== Concurrent streams (closed loop, sampled)   [concurrency: 55 s, 32 requests]
+  streams  decode tok/s  TTFT ms (median / max)  tok/update  update gap ms (median / max)  total tok/s  power W  efficiency tok/J
+  1        333           31.3 / 46.9             4.03        12.1 / 12.6                   291          697      0.42
+  note: server: 3.43 tokens per speculative step over 4603 steps

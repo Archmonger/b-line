@@ -1,4 +1,5 @@
 // xenithium-bake: shared pieces of the tool's subcommands.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdlib>
@@ -23,6 +24,10 @@ inline std::string home() {
   const char *h = std::getenv("HOME");
   return h ? h : ".";
 }
+
+// The routed experts' shape of a checkpoint directory (its config.json: hidden, moe_intermediate_size, num_experts,
+// num_experts_per_tok; Qwen3.8 2560 / 640 / 512 / 10, Qwen4-35B-A3B 2048 / 512 / 256 / 8) and its decoder layer count.
+quant::ArShape expert_shape(const std::string &dir, int *layers = nullptr);
 
 // Bytes [off, off + bytes) of a tensor's data (pread on its shard).
 void read_tensor_range(const model::Checkpoint &ck, const model::TensorInfo &t, uint64_t off, uint64_t bytes, void *dst);

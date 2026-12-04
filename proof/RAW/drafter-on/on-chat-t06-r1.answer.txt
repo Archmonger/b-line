@@ -1,0 +1,21 @@
+# Heat Pumps in Cold Climates: A Comprehensive Guide
+
+## How a Heat Pump Works
+
+A heat pump is fundamentally a machine that moves heat from one place to another rather than generating heat by burning fuel. The system you're considering likely uses the vapor-compression cycle, which is the same principle behind your refrigerator — only reversed and scaled up dramatically.
+
+The core components are four: an evaporator coil, a compressor, a condenser coil, and an expansion valve. They form a closed loop through which a refrigerant circulates continuously. Here's what happens step by step:
+
+1. **Evaporation (heat absorption):** Outside air passes over the evaporator coil, which contains refrigerant at very low pressure and therefore very low temperature — even colder than -25°C in many systems. Because the refrigerant is colder than the outdoor air, heat flows *into* the refrigerant from the air, causing it to boil and turn into a gas. This is the crucial insight: even at -25°C, outdoor air still contains thermal energy, and the heat pump can extract it.
+
+2. **Compression:** The gaseous refrigerant is drawn into the compressor, which squeezes it to a much higher pressure. Compressing a gas raises its temperature significantly — often to 80–120°C or more — because of the thermodynamic relationship between pressure and temperature in a gas.
+
+3. **Condensation (heat release):** This hot, high-pressure gas flows through the condenser coil inside your home. Because the refrigerant is now much hotter than your indoor air (typically 20–22°C), heat flows *from* the refrigerant *into* your living space. The refrigerant condenses back to a liquid as it gives up its heat.
+
+4. **Expansion:** The liquid refrigerant passes through the expansion valve, which drops its pressure abruptly. This causes a sharp temperature drop, and the cold liquid refrigerant returns to the evaporator to repeat the cycle.
+
+The net effect is that the heat pump absorbs low-grade heat from outdoors and delivers higher-temperature heat indoors, using a modest amount of electrical energy to drive the compressor.
+
+## What COP Means and How It Changes with Outdoor Temperature
+
+**COP** stands for **Coefficient of Performance**. It is the ratio of useful heat delivered to electrical energy consumed. A COP of 3.0 means you get 3 kW of heat output for every 1 kW of electricity going in. A

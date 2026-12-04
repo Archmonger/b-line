@@ -1,0 +1,17 @@
+# Heat Pumps in Cold Climates: A Comprehensive Guide
+
+## How a Heat Pump Works
+
+A heat pump is fundamentally a machine that moves heat from one place to another rather than generating heat by burning fuel. The core principle relies on the thermodynamic property that any liquid, when allowed to evaporate, absorbs heat from its surroundings. A heat pump exploits this by circulating a refrigerant through a closed loop consisting of four main components: an evaporator, a compressor, a condenser, and an expansion valve.
+
+In heating mode, the outdoor coil acts as the evaporator. Even when the air outside feels frigid to you, it still contains thermal energy. At -25°C, the refrigerant inside the coil—boiling point far below that temperature—absorbs heat from the outdoor air and evaporates into a low-pressure gas. This gas then travels to the compressor, which squeezes it to a much higher pressure. The act of compression raises the refrigerant's temperature dramatically, often to 60–80°C or more. This hot, high-pressure gas then flows through the indoor coil (now acting as the condenser), where it releases its thermal energy into your home's air or hydronic system. Having given up its heat, the refrigerant condenses back to a liquid, passes through the expansion valve where its pressure drops sharply, and returns to the outdoor coil to repeat the cycle.
+
+The net effect is that you are using a modest amount of electrical energy to drive the compressor and fans, and in exchange you are "harvesting" free thermal energy from the outdoor air and delivering it indoors. This is why heat pumps can achieve efficiencies that seem impossible at first glance—far more heat energy delivered than electrical energy consumed.
+
+## What COP Means and How It Changes with Outdoor Temperature
+
+COP stands for Coefficient of Performance. It is the ratio of useful heat output to electrical energy input. A COP of 3.0 means that for every 1 kWh of electricity you feed to the heat pump, you get 3 kWh of heat into your home. A COP of 4.0 means four units of heat per unit of electricity.
+
+The COP of an air-source heat pump is not a fixed number. It depends heavily on the temperature difference between the outdoor air (the heat source) and the indoor air (the heat sink). The greater the temperature lift the compressor must perform, the more work it must do, and the lower the COP becomes.
+
+At a mild

@@ -1,0 +1,129 @@
+# CHANGES
+
+This branch is an unofficial, modified copy of [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon
+(Apache-2.0), based on upstream commit `8cabdb1e278e73b4b810a7d1b480d49462a5cb46` (2 December 2026). It adds
+Qwen4-35B-A3B support and a set of serving changes made while running Xenithium on Intel Arc Pro B70 cards.
+`git diff 8cabdb1e278e73b4b810a7d1b480d49462a5cb46` shows every change; each changed upstream file also carries a
+short notice saying so (Apache-2.0, section 4(b)). Nothing here has been contributed upstream or is endorsed by
+Niluthon.
+
+New options are off by default. What applies by default: the Qwen4 behaviour (it only exists for Qwen4 folders:
+renderer, span-by-span tokenization, the tokenizer-compat fallback, the markup decode rule, M-RoPE positions for image
+rows), the reasoning-field rules
+(`"off"`, JSON `false` and `enable_thinking=false` mean no thinking), the uncompressed peer mailboxes
+(`XEN_UNCOMPRESSED=peer`), and bug fixes (the spill restore position, the reasoning block handed to the engine). Host
+tests (`ctest -L host`, CPU only) cover the items below, except where noted under Tests; the GPU gates were extended
+for the new shapes. The flags are listed here and in `xenithium-server --help`; `docs/server-env.md` covers the
+settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_QAT`, `XEN_UNCOMPRESSED`,
+`XEN_OTHER_SERVER_OK`). Other new settings are passed as extra arguments or environment variables.
+
+## Qwen4-35B-A3B (`model_type qwen4_moe`)
+
+Served by the existing `qwen38` arch module (the same graph as Qwen3.8 Flash-Next at smaller sizes); every size is read
+from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
+
+- Arch gate: `qwen4_moe` / `Qwen4Moe*` accepted (`src/arch/qwen38/arch.cpp`, `src/text/chat_registry.cpp`).
+- Attention: a group-8 QSA kernel instance (16 q / 2 kv heads) for one or two cards; other head shapes are refused at
+  load with a message (`qsa_heads_built`).
+- Hyper-connections: the register norm for hidden 2048.
+- Chat format: a built-in Qwen4 renderer (`src/text/chat/template_qwen4.cpp`) that matches the official template byte
+  for byte (effort turn, compact thinking, tool turns, `preserve_thinking`), effort aliases (none/false/0/disabled = off,
+  minimal = low, medium = high, max/ultra = xhigh), and `enable_thinking=false` wins over any effort.
+- Tokenizer: reads `tokenizer-compat/tokenizer.json` when the root has none; keeps Qwen4's six markup tokens (`<think>`,
+  `<tool_call>`, `<tool_response>` and their closers) when decoding with special tokens skipped, so reasoning and tool
+  calls are parsed.
+- Reference tokenization: a Qwen4 prompt is tokenized span by span like the model card's reference encoder
+  (`encoding_qwen4.py`): template scaffold with control tokens, request text as plain text. Chat markup typed into a
+  message (`<|im_end|>`, `<think>`, ...) stays text and can no longer become a control token. Also for Jinja templates
+  that add system turns after the effort turn. `xenithium-render-tokens --flat` shows the old behaviour.
+- `--effort-raise 0|1` / `XEN_EFFORT_RAISE` (default 0): `high` and an unset effort render as `xhigh`.
+- Bake: `rtn`, `check-layout`, `synth` and `assemble --act-bits 16 --natives optional` take the expert shape and layer
+  count from the source config; `assemble` copies `tokenizer-compat/`.
+- PLE table: `XEN_PLE_RESIDENT=1` copies the int8-row table into host RAM at load (`RowReader::make_resident`).
+- KV: `XEN_KV_FP4_QAT=1` (Qwen4 only, default off) applies the QAT NVFP4 round trip to K and V before the store, as the
+  model was trained (the round trip only: the KV cache itself stays int8 / int8-v4; NVFP4 storage is a known gap). The auto KV pool counts each context at most 262,144 tokens before the experts.
+- DFlash 2: a null `num_target_layers` and causal blocks (RadixArk's Qwen4 DFlash 2 drafter) load; `--drafter-feat-tap`
+  and `--drafter-feat-shift` choose which layer's output feeds the drafter. `--drafter-feat-tap 1` (the input the next
+  layer's attention reads) is the setting we serve with. The drafter, our changes around it, the numbers with it on and
+  off, and its licence status: `docs/drafting.md`.
+- Presets: `models/presets/qwen4-35b-a3b.env` and `.tp2.env`; `start-server.sh` and `make-hot-rank.sh` accept
+  `qwen4_moe`.
+- Reference check: `tools/qwen4_ref/qwen4_ref.py` (layer-truncated and whole-model comparisons against transformers).
+
+## Weights and multi-card decode (qwen38)
+
+- `--w4-tensors PAT,...` and `--w4-mse 0|1`: chosen dense matrices (the GDN projections) as int4 g128 at load.
+- `--w4-rot 0|1` (default 0): those matrices in a block-Hadamard basis (H128 along k); their GEMMs rotate the input.
+- `--decode-wire auto|bf16|fp32` (default auto = fp32): the decode step's two-card attention-side sums on a bf16 wire.
+- `--rows32-from N` (with `--step-rows 32` or 64): the stream count from which a step takes the 32-row budget.
+- Fabric: the mailboxes the other cards write into are allocated uncompressed (on recent kernels the runtime compresses
+  peer-accessible device memory and peer stores read back wrong); `XEN_UNCOMPRESSED` = `peer` (default) / `all` / `none`.
+
+## Thinking budgets and reasoning fields
+
+- `--thinking-budget N` / `XEN_THINKING_BUDGET`: a forced close of the reasoning block after N tokens (0 = off, N < 0
+  exits 2), `--thinking-end-str S`.
+- `--thinking-budget-table "minimal=512,...,default=8192"` / `XEN_THINKING_BUDGET_TABLE`: per-effort budgets; a request's
+  own `thinking_token_budget` wins. The OpenRouter-style `{"reasoning":{"effort":X}}` alias is read when
+  `reasoning_effort` is not set; `"off"` and JSON `false` mean no thinking.
+- The server hands the engine the open reasoning block for thinking chat requests (the budget is armed over HTTP).
+- `xenithium-render-tokens`: a chat request -> the prompt text and token ids the server builds, offline (template parity
+  checks).
+
+## KV spill tier (NVMe / RAM)
+
+- `--kv-spill-dir`, `--kv-spill-gib`, `--kv-spill-min-tokens`, `--kv-spill-records`: parked sessions are written to disk
+  and restored on resume instead of a cold prefill (default off). Counters in the engine line and `/metrics`.
+- Fixes: the restored state resumes at its position, failed records are dropped, the last snapshot is written before a
+  slot is freed, a KV image is only committed with its snapshot.
+- Batched copies (default; `XEN_SPILL_BATCH=0` = one page at a time, `XEN_SPILL_BOUNCE_MIB`, 64): a KV image as runs of
+  consecutive pages through a large bounce, a slice-by-8 CRC (same value), and an optional background writer
+  (`XEN_SPILL_ASYNC=1`, `XEN_SPILL_STAGE_MIB`) with separate data and commit threads, so a save no longer holds every
+  user on the engine thread. Keys never repeat after a restart, a record and its snapshot are kept or evicted together,
+  drops cancel pending writes, and every way out of a save releases its buffers.
+
+## Prefill scheduling and images (qwen38)
+
+- `--prefill-burst-min N` / `--prefill-burst-ms MS`: burst admission (many short prompts run back to back).
+- `--prefill-group-ms MS`: a stall cap for merged calls.
+- `XEN_QWEN38_PF_MERGE=1` (with `--prefill-merge N`, four cards): one prefill call for several sequences;
+  `XEN_QWEN38_PF_FUSED=1`, `XEN_QWEN38_PF_FUSED_LANES`, `XEN_PF_FUSED_SCALE`: fused group lanes for merged calls.
+- `XEN_QWEN38_MROPE` (with `--vision 1`): image rows use M-RoPE 3-D positions; the drafter prefill takes them too. On by
+  default for Qwen4 (`qwen4_moe`, which was trained that way; `XEN_QWEN38_MROPE=0` turns it off), off for Qwen3.8 (`=1`).
+- `XEN_GRAPH_FLOOR_GIB`, `XEN_GRAPH_ROOM_MIB`: VRAM headroom for decode graphs.
+
+## Server and diagnostics
+
+- `--api-key-file FILE`: `/v1/*` needs `Authorization: Bearer <key>` (401 otherwise); the key is read from a file,
+  never from the command line. `/health`, `/ping`, `/version`, `/metrics` stay open.
+- `--model-alias A,B`: extra model names a request may send.
+- `XEN_WARM_SWEEP=1`: one more warm-up wave so decode graphs of every row count are recorded at boot.
+- `XEN_PF_LOG`: also logs speculative steps and graph recordings.
+
+## Tools
+
+- `xenithium-probe` / `xenithium-inspect`: TP2 half-expert budgets, int8-v4 KV (`--kv-v4`), `--dec-wire`, `--w4-rot`.
+
+## Tests
+
+New host gates: `qwen4-host`, `qwen4-segments-host`, `thinking-effort-host`, `thinking-budget-host`, `kv-spill-host`,
+`kv-spill-async-host`, `pf-merge-host`, `qwen38-mrope-host`; extended: `chat`, `tokenizer`, `server`, `quant-host`
+and the GPU gates (`qsa`, `gdn`, `moe`, `ple`, `head`, `w4kn`, `dflash`). Known: `thinking-budget-host` has four
+failing checks (forced-close cases of the thinking budget), the same before and after this branch's clean-up; not
+investigated, so treat the forced close as less tested than the rest. Also not implemented: a request with a
+structured-output constraint that hits the budget gets the whole close string, not the bare end token. `server` has
+timing checks that can fail on a busy host (passes on a rerun).
+
+Test data under `tests/data/` includes files from the public Qwen/Qwen4-35B-A3B repository and goldens made with
+reference tools (transformers, tokenizers, jinja2, the Qwen4 reference encoder); some rules and test vectors follow
+vLLM and SGLang. See NOTICE. `tests/data/qwen4/dflash2/config.json` is a synthetic fixture we wrote with the drafter's
+sizes, not RadixArk's file (that repository publishes no licence). The `dflash` gate also checks your own download when
+`XENITHIUM_QWEN4_DFLASH2_DIR` points at it.
+
+## Cookbook, proof and docs (this repository only)
+
+- `docs/b70-cookbook.md`: build, bake, serve on one or two Arc Pro B70 cards, bench, results and known limits.
+- `docs/drafting.md`: the DFlash 2 drafter (RadixArk), what we changed around it, acceptance and speed with it on and off.
+- `scripts/b70/`: the cookbook's scripts (runtime download, build, bake, serve, bench, checks). They are new files.
+- `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
+- `UPDATES.md`: dated log of later results.

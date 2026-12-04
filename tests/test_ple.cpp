@@ -11,6 +11,7 @@
 // conv: the residual from the device's conv inputs (the ring) and gated, 2^-6, <= 0.5 % off
 // protocol: "4 rows at p, continue at p + c" == "c rows at p, continue at p + c", bit for bit
 // run-to-run and two cards: bit-identical
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -585,6 +586,14 @@ int main() {
     test_trees(f, model, "model dims");
     for (int M : {1, 13, 300}) test_rows(f, small, "small", M);
     test_rows(f, model, "model dims", 64);
+    {  // Qwen4-35B-A3B (qwen4_moe): hidden 2048, E = ple_embed_dim 2048 (16 heads x 128)
+      const Model q4 = make_model(2048, 2048, 5);
+      test_one(f, q4, "qwen4 dims (h 2048, E 2048)");
+      if (f.size() > 1) test_two(f, q4, "qwen4 dims");
+      test_segments(f, q4, "qwen4 dims");
+      test_trees(f, q4, "qwen4 dims");
+      test_rows(f, q4, "qwen4 dims", 64);
+    }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

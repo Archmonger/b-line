@@ -1,0 +1,38 @@
+{
+ "label": "off",
+ "name": "off-story-t06-r1",
+ "request_sent_utc": "2026-12-04T14:54:37.776071Z",
+ "request": {
+  "model": "qwen4-35b-a3b",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write an original short story of about 1,200 words: a lighthouse keeper on a remote northern island finds a message in a bottle written in her own handwriting, dated thirty years in the future. Literary prose with vivid sensory detail and natural dialogue. No title, no headings, no lists."
+   }
+  ],
+  "max_tokens": 512,
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "seed": 1,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "completion_tokens": 512,
+ "prompt_tokens": 85,
+ "finish_reason": "length",
+ "ttft_s": 0.031,
+ "decode_s": 3.6299,
+ "total_s": 3.6609,
+ "decode_tok_s": 141.1,
+ "decode_tok_s_excl_first": 140.8,
+ "end_to_end_tok_s": 139.9,
+ "content_chunks": 502,
+ "case": "story-t06",
+ "repeat": 1
+}

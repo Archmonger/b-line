@@ -1,4 +1,5 @@
 // Xenithium · Gated DeltaNet over many rows.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 
@@ -490,6 +491,15 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   const GdnEvents t = gdn_rows_out(q, s, m, w, sc, wire, wire_parity, out);
   ev.out = t.out, ev.send = t.send, ev.reduce = t.reduce;
   return ev;
+}
+
+sycl::event gdn_rows_qkvz(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, const GdnWeights &w, const GdnRowsScratch &sc) {
+  if (m < 1) throw std::invalid_argument("gdn_rows_qkvz: rows");
+  const bool w4q = w.qkvz4.w != nullptr;
+  const sycl::event e = w4q ? w4a16_gemm_pf(q, m, x, s.hidden, w.qkvz4.w, w.qkvz4.scales, sc.yq, w.qkvz.n, w.qkvz4.n, s.hidden)
+                            : pf_dense(q, m, w.qkvz, x, s.hidden, PfOut{sc.yq, nullptr, w.qkvz.n}, sc.a8.on());
+  if (sc.trace) sc.trace->add(static_cast<int>(GdnStage::projections), e);
+  return e;
 }
 
 GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PairRowsWire *wire, int wire_parity,

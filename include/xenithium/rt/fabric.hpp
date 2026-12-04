@@ -2,6 +2,7 @@
 // The all-reduce needs this and nothing else does: Level Zero only permits a
 // peer copy between devices that share a context, and the design's wire is a peer
 // write into the other card's mailbox plus a reduce fused into the local kernel.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <level_zero/ze_api.h>
@@ -47,11 +48,14 @@ class Fabric {
   void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
   // Device memory on rank r that kernels on the other ranks may also store to / load
-  // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a
-  // peer kernel access faults and the device is lost; without the export some of a peer's stores land wrong (whole
-  // 64-byte pieces read back as zeros or stale words, no timeout: a two-card exchange of 20,000 rounds x 64 slots
-  // got 68-4,000 wrong slots per run, 0 once exported). Mailboxes only: peer residency may mirror the buffer
-  // into host RAM (compute-runtime #968), so keep these small.
+  // from: allocated uncompressed (l0::MemKind::DevicePeer), made resident on every rank, then exported (an IPC handle,
+  // kept until release). Without the residency a peer kernel access faults and the device is lost. Without the export
+  // some of a peer's stores landed wrong (whole 64-byte pieces read back as zeros or stale words, no timeout: a two-card
+  // exchange of 20,000 rounds x 64 slots got 68-4,000 wrong slots per run, 0 once exported). The cause, as found on
+  // Linux 7.3.7 with compute runtime 26.44: the driver's compression of device memory (l0::MemKind). The residency never
+  // decompresses; the export has the runtime decompress the buffer. Allocated uncompressed, a mailbox needs no
+  // decompress. Mailboxes only: peer residency may mirror the buffer into host RAM (compute-runtime #968), so keep
+  // these small.
   void *alloc_mailbox(size_t r, size_t bytes);
   // Readies device memory of rank r (from alloc, at least kPeerCopyReadyBytes) for copies that the other ranks' queues
   // make into it (the four-card copy path, kernels/comm/wire.hpp). The first copy a card makes into another card's
@@ -60,7 +64,8 @@ class Fabric {
   // its spin limit and reports a timeout (measured: a 1,000 ms submit, the owner's wait limit, on the first copy of
   // each buffer). Here every other card copies kPeerCopyReadyBytes out of p and back while the queues are idle, so the
   // step's copies find p mapped (one 64-byte copy each way took 0.2-1.2 ms). p keeps its contents; it must have no
-  // write pending on another queue than rank r's compute queue (that one is waited).
+  // write pending on another queue than rank r's compute queue (that one is waited). p may be compressed: the import
+  // for a copy has the runtime decompress it (l0::MemKind), here, while the queues are idle.
   void ready_for_peer_copies(size_t r, void *p) { ready_for_peer_copies(r, std::span<void *const>(&p, 1)); }
   // The same for several buffers of rank r: one wait for its queue, one line and one wait per other rank.
   void ready_for_peer_copies(size_t r, std::span<void *const> ps);

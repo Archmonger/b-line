@@ -2,6 +2,7 @@
 // The packed layouts are what the DPAS kernels read directly; they are defined here once
 // and used by the kernels, the loader (which packs ~24K experts per load) and the tests.
 // Built with precise floating point: host references must round like IEEE.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <algorithm>
@@ -179,6 +180,33 @@ inline void quantize_w4_row(const uint16_t *row, int64_t k, uint32_t *words, uin
         w |= static_cast<uint32_t>(static_cast<int>(q) + 8) << (4 * i);
       }
       words[g * (G / 8) + j] = w;
+    }
+  }
+}
+
+// one bf16 row of k values (k % 128 == 0) -> dst = bf16(H128 v / sqrt(128)) per 128-block, H128 the Sylvester
+// Hadamard matrix (natural order, symmetric): the host side of the rotated W4 matrices (DenseSpec::w4_rot; the GEMMs
+// rotate their input with the same matrix, tile/rot_quant.hpp rot_block<128>). Rows of W go in, so W' = W H and W x = W' (H x).
+// In-place butterflies a + c, a - c in fp32 (exact up to the final scale), then the scale and rne to bf16.
+inline void hadamard128_bf16_row(const uint16_t *src, int64_t k, uint16_t *dst) {
+  constexpr int N = 128;
+  for (int64_t b = 0; b < k / N; ++b) {
+    float v[N];
+    for (int i = 0; i < N; ++i) {
+      const uint32_t u = static_cast<uint32_t>(src[b * N + i]) << 16;
+      std::memcpy(&v[i], &u, 4);
+    }
+    for (int h = 1; h < N; h *= 2)
+      for (int i = 0; i < N; i += 2 * h)
+        for (int j = i; j < i + h; ++j) {
+          const float a = v[j], c = v[j + h];
+          v[j] = a + c, v[j + h] = a - c;
+        }
+    for (int i = 0; i < N; ++i) {
+      const float y = v[i] * 0.08838834764831845f;  // 1 / sqrt(128), as rot_block
+      uint32_t u;
+      std::memcpy(&u, &y, 4);
+      dst[b * N + i] = static_cast<uint16_t>(((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu);
     }
   }
 }

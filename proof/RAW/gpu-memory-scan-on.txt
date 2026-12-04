@@ -1,0 +1,5 @@
+# every process with a DRM handle on the pair's two cards (others skipped), resident VRAM
+c3 (0000:c3:00.0): 1 process(es), 30.95 GiB
+   pid xenithium-serve 30.95 GiB
+cf (0000:cf:00.0): 0 process(es), 0.00 GiB
+# processes not readable by this user are not counted

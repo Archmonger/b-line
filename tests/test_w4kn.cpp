@@ -2,8 +2,11 @@
 // w4kn_repack(nib) == the host permutation (byte p * 16 + l of nib block (g, t) -> [t * 16 + l][g * 64 + p] ^ 0x88);
 // w4kn_gemm_rows == w4a16_gemm_rows bit for bit at the same k split (same B operand bytes, same summation order),
 // rows 1..8, two shapes, k splits 1 / 4 / auto (auto: max |d| <= 1e-6 of max |ref|, the split may differ).
+// run_rot: the block-Hadamard rotated matrices (w4_set_rotated): device rotation == host, every GEMM path == the
+// plain GEMM on the rotated input bit for bit, and int4(W H) read with H x == W x within RTN noise.
 // Pf_dense's oneDNN route for int8 matrices (the engine's bits on the check call and after; split-K; a shape that
 // stays on the engine's body) and the W4A8 oneDNN GLU's registered h codes (a down on them == its own quantiser).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -190,8 +193,119 @@ void run_dense(sycl::queue &q, int m, int n, int kk, int ks) {
   sycl::free(W, q), sycl::free(S, q), sycl::free(A, q), sycl::free(C, q);
 }
 
+// block-Hadamard rotated W4 matrices (w4_set_rotated, --w4-rot). (1) w4_rotate_rows == the host's
+// hadamard128_bf16_row bit for bit (same butterfly order, fp32, then 1/sqrt(128) and rne). (2) A registered matrix: the
+// decode GEMM's in-register rotation (1-8 rows), its scratch path (9-20 rows) and the many-row GEMM (64 rows, under the
+// short-call limit 0) == the plain GEMM of the same matrix on A' = w4_rotate_rows(A) bit for bit. (3) A rotated weight
+// row read with a rotated input = the unrotated product within int4 RTN noise (W x = W H . H x).
+void run_rot(sycl::queue &q, int n, int kk) {
+  std::mt19937 rng(static_cast<uint32_t>(n * 13 + kk));
+  const size_t wb = static_cast<size_t>(n) * kk / 2;
+  std::vector<uint8_t> nib(wb);
+  for (auto &b : nib) b = static_cast<uint8_t>(rng());
+  std::vector<sycl::half> hs(static_cast<size_t>(kk / 128) * n);
+  for (auto &x : hs) x = static_cast<sycl::half>(0.001f * (1 + rng() % 32));
+  constexpr int kRowsMax = 64;
+  std::vector<bf16> ha(static_cast<size_t>(kRowsMax) * kk);
+  for (size_t i = 0; i < ha.size(); ++i)  // outlier channels (every 97th column x 20), as real activations have
+    ha[i] = static_cast<bf16>((static_cast<int>(rng() % 2001) - 1000) * 1e-3f * ((i % kk) % 97 == 0 ? 20.f : 1.f));
+  auto *W = sycl::malloc_device<uint8_t>(wb, q);
+  auto *S = sycl::malloc_device<sycl::half>(hs.size(), q);
+  auto *A = sycl::malloc_device<bf16>(ha.size(), q), *AR = sycl::malloc_device<bf16>(ha.size(), q);
+  auto *C0 = sycl::malloc_device<float>(static_cast<size_t>(kRowsMax) * n, q), *C1 = sycl::malloc_device<float>(static_cast<size_t>(kRowsMax) * n, q);
+  q.memcpy(W, nib.data(), wb), q.memcpy(S, hs.data(), hs.size() * 2), q.memcpy(A, ha.data(), ha.size() * 2).wait();
+  k::w4_rot_reserve(q, kRowsMax, kk);
+  // (1) the device rotation vs the host's
+  k::w4_rotate_rows(q, kRowsMax, kk, kk, A, AR).wait();
+  std::vector<bf16> dev(ha.size());
+  q.memcpy(dev.data(), AR, dev.size() * 2).wait();
+  std::vector<uint16_t> hrow(static_cast<size_t>(kk)), hrot(static_cast<size_t>(kk));
+  size_t diff = 0;
+  for (int r = 0; r < kRowsMax; ++r) {
+    std::memcpy(hrow.data(), ha.data() + static_cast<size_t>(r) * kk, static_cast<size_t>(kk) * 2);
+    k::hadamard128_bf16_row(hrow.data(), kk, hrot.data());
+    diff += std::memcmp(hrot.data(), dev.data() + static_cast<size_t>(r) * kk, static_cast<size_t>(kk) * 2) != 0;
+  }
+  char what[220];
+  std::snprintf(what, sizeof what, "rot n %d k %d: w4_rotate_rows == host hadamard128_bf16_row bit for bit (%zu rows differ)", n, kk, diff);
+  expect(diff == 0, what);
+  // (2) registered: every row count's path == the plain GEMM on A'
+  auto gemm = [&](int rows, const bf16 *a, float *c, bool pf) {
+    q.memset(c, 0, static_cast<size_t>(kRowsMax) * n * 4).wait();
+    if (pf) k::w4a16_gemm_pf(q, rows, a, kk, W, S, c, n, n, kk, -1).wait();
+    else k::w4a16_gemm_rows(q, rows, a, W, S, c, n, kk, 0).wait();
+    std::vector<float> o(static_cast<size_t>(rows) * n);
+    q.memcpy(o.data(), c, o.size() * 4).wait();
+    return o;
+  };
+  const int short_rows = k::w4a16_pf_short_rows();
+  k::w4a16_pf_set_short_rows(0);  // the many-row body, not the decode GEMM, for the pf check
+  for (int rows : {1, 2, 3, 4, 5, 8, 9, 12, 16, 20}) {
+    const auto plain = gemm(rows, AR, C0, false);  // not registered yet: A' as given
+    k::w4_set_rotated(W);
+    const auto rot = gemm(rows, A, C1, false);
+    k::w4_clear_rotated(W);
+    std::snprintf(what, sizeof what, "rot n %d k %d rows %d: the rotated decode GEMM == the plain GEMM on A' bit for bit", n, kk, rows);
+    expect(plain == rot, what);
+  }
+  {
+    const auto plain = gemm(kRowsMax, AR, C0, true);
+    k::w4_set_rotated(W);
+    const auto rot = gemm(kRowsMax, A, C1, true);
+    k::w4_clear_rotated(W);
+    std::snprintf(what, sizeof what, "rot n %d k %d rows %d: the rotated many-row GEMM == the plain one on A' bit for bit", n, kk, kRowsMax);
+    expect(plain == rot, what);
+  }
+  k::w4a16_pf_set_short_rows(short_rows);
+  // (3) W x vs (int4 RTN of W H) (H x): a host BF16 W, rotated + quantised as the loader does, packed, read rotated
+  {
+    std::vector<uint16_t> wbf(static_cast<size_t>(n) * kk), wrot(wbf.size());
+    std::normal_distribution<float> nd(0.f, 0.02f);
+    for (auto &x : wbf) {
+      const float v = nd(rng);
+      uint32_t u;
+      std::memcpy(&u, &v, 4);
+      x = static_cast<uint16_t>(((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu);
+    }
+    for (int r = 0; r < n; ++r) k::hadamard128_bf16_row(wbf.data() + static_cast<size_t>(r) * kk, kk, wrot.data() + static_cast<size_t>(r) * kk);
+    std::vector<uint32_t> ct(static_cast<size_t>(n) * kk / 8);
+    std::vector<uint16_t> cs(static_cast<size_t>(n) * (kk / 128));
+    for (int r = 0; r < n; ++r)
+      k::quantize_w4_row(wrot.data() + static_cast<size_t>(r) * kk, kk, ct.data() + static_cast<size_t>(r) * (kk / 8), cs.data() + static_cast<size_t>(r) * (kk / 128));
+    std::vector<uint32_t> gq(static_cast<size_t>(kk / 8) * n);
+    std::vector<uint16_t> gs(static_cast<size_t>(kk / 128) * n);
+    k::ct_to_gptq_qweight(ct.data(), n, kk, gq.data());
+    k::ct_to_gptq_scales(cs.data(), n, kk, gs.data());
+    std::vector<uint8_t> blk(wb);
+    k::pack_w4_gptq(gq.data(), n, kk, blk.data());
+    q.memcpy(W, blk.data(), wb), q.memcpy(S, gs.data(), gs.size() * 2).wait();
+    k::w4_set_rotated(W);
+    const auto got = gemm(4, A, C1, false);
+    k::w4_clear_rotated(W);
+    double err = 0, ref2 = 0;
+    for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < n; ++c) {
+        double y = 0;
+        for (int j = 0; j < kk; ++j) {
+          uint32_t u = static_cast<uint32_t>(wbf[static_cast<size_t>(c) * kk + j]) << 16;
+          float w;
+          std::memcpy(&w, &u, 4);
+          y += static_cast<double>(w) * static_cast<double>(static_cast<float>(ha[static_cast<size_t>(r) * kk + j]));
+        }
+        const double d = got[static_cast<size_t>(r) * n + c] - y;
+        err += d * d, ref2 += y * y;
+      }
+    const double rel = std::sqrt(err / std::max(ref2, 1e-30));
+    std::snprintf(what, sizeof what, "rot n %d k %d: int4 of W H read with H x = W x within RTN noise (rel %.4f <= 0.2; a wrong basis gives ~1.4)", n, kk, rel);
+    expect(rel <= 0.2, what);
+  }
+  sycl::free(W, q), sycl::free(S, q), sycl::free(A, q), sycl::free(AR, q), sycl::free(C0, q), sycl::free(C1, q);
+}
+
 int main() {
   sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order{}};
+  run_rot(q, 256, 2048);   // (Qwen4 GDN: in_proj k = hidden 2048, out_proj k = 2048 per card at TP2)
+  run_rot(q, 6144, 2048);
   run_dense(q, 512, 2560, 3072, 1);  // qwen38 GDN out half k (oneDNN, same bits)
   run_dense(q, 512, 336, 10240, 16);  // the HC down's 16 k slices (batched)
   run_dense(q, 512, 12800, 2560, 1);  // the PLE kv: oneDNN sums k in another order here -> the engine's body stays

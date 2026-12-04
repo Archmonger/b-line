@@ -14,6 +14,7 @@
 // pos + c" == "c rows" (speculative rows need no accept word); two cards: both cards' out
 // bit-identical, each card's attn == the one-card attn of its heads, same selection. Draft-tree steps
 // == chain steps of their paths, and qsa_kv_move (test_trees).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -165,14 +166,15 @@ void test_select(xenithium::Fabric &f) {
 // ---------------------------------------------------------------- the decode block
 struct Model {
   k::QsaShape s;  // cards = 1
-  std::vector<float> qkv;  // [24 x (q 256 | gate 256) | k 2 x 256 | v 2 x 256][H]
+  std::vector<float> qkv;  // [24 x (q 256 | gate 256) | k 2 x 256 | v 2 x 256][H] (Qwen4: 16 q heads)
   std::vector<float> idx;  // [640][H]
   std::vector<float> o;  // [H][24 x 256]
   std::vector<float> qn, kn, iqn, ikn;
 };
-Model make_model(int H, uint32_t seed) {
+// q_heads: 24 (Qwen3.8-Flash-Next: 12 q heads per kv head) or 16 (Qwen4-35B-A3B: 8, the kernel's G = 8 instance)
+Model make_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
   auto fill = [&](std::vector<float> &v, size_t n, float sd) {
@@ -468,6 +470,10 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
         k::qsa_ref_norm_rope(v.data(), knw.data(), D, rr, s.eps, o.data());
         std::vector<float> vv(D), kref(D), vref(D), kdev(D), vdev(D);
         for (int j = 0; j < D; ++j) vv[j] = bfr(y[static_cast<size_t>(r) * ldy + s.q_n() + (hkv + kh) * D + j]);
+        if (s.fp4_qat) {  // the QAT NVFP4 round-trip before the store (qsa.hpp QsaShape::fp4_qat)
+          k::qsa_ref_fp4_roundtrip(o.data(), D, o.data());
+          k::qsa_ref_fp4_roundtrip(vv.data(), D, vv.data());
+        }
         if (i8) {
           std::vector<int8_t> cd(D);
           float sc;
@@ -919,9 +925,9 @@ void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
 // (o_proj over arbitrary bf16 attn values, another k order) gets the step bound. Chunks: at 6
 // (inside the first blocks: the ring), and at 2,000 across the 512-block budget (batches with and
 // without score / select).
-Model make_int_model(int H, uint32_t seed) {
+Model make_int_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> c127(-127, 127), c3(-3, 3);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1890,6 +1896,18 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
+// which head shapes the attention kernel is built for (qsa_heads_built; qsa_decode / qsa_rows refuse the rest)
+void test_heads_built() {
+  auto shape = [](int q, int kv, int cards, k::QsaKvSplit split = k::QsaKvSplit::heads) {
+    k::QsaShape s{2048, q, kv, cards, 0, 1e-6f, k::QsaKv::i8v4, split};
+    return k::qsa_heads_built(s);
+  };
+  expect(shape(24, 2, 1) && shape(24, 2, 2) && shape(24, 2, 4) && shape(24, 2, 4, k::QsaKvSplit::tokens),
+         "heads built: qwen4_exp 24 q / 2 kv on 1, 2, 4 cards and the four-card split by tokens");
+  expect(shape(16, 2, 1) && shape(16, 2, 2) && !shape(16, 2, 4) && !shape(16, 2, 4, k::QsaKvSplit::tokens) && !shape(32, 2, 1) && !shape(16, 4, 1),
+         "heads built: qwen4_moe 16 q / 2 kv (8 per kv head) on 1 and 2 cards only; other groups refused");
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -1931,6 +1949,29 @@ int main() {
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
+    }
+    // Qwen4-35B-A3B's attention (hidden 2048, 16 q / 2 kv heads: the kernel's G = 8 instance) on one card (decode
+    // steps, segments, every-block steps, trees, the QAT FP4 round-trip in prep, prefill rows) and two (TP2: the target)
+    test_heads_built();
+    {
+      const char *q4tag = "qwen4 dims (h 2048, 16 q / 2 kv heads)";
+      const Model q4 = make_model(2048, 31, 16);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, q4, kv, q4tag);
+      Model q4f = q4;
+      q4f.s.fp4_qat = true;
+      test_decode(f, q4f, k::QsaKv::i8v4, "qwen4 dims, QAT FP4 round-trip before the int8-v4 store");
+      test_decode(f, q4f, k::QsaKv::bf16, "qwen4 dims, QAT FP4 round-trip before the bf16 store");
+      test_segments(f, q4, k::QsaKv::i8v4, "qwen4 dims, int8-v4 KV:");
+      test_every(f, q4, k::QsaKv::i8v4, "qwen4 dims");
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f, 1, q4, kv, {3000, 16400}, "qwen4 trees");
+      if (f.size() > 1) {
+        for (const k::QsaKv kv : {k::QsaKv::i8v4, k::QsaKv::bf16}) test_cards(f, q4, kv, kv == k::QsaKv::bf16 ? "qwen4 bf16 KV" : "qwen4 int8-v4 KV");
+        test_trees(f, 2, q4, k::QsaKv::i8v4, {9000}, "qwen4 trees");
+      }
+      const Model q4i = make_int_model(2048, 37, 16);
+      test_rows(f, q4i, k::QsaKv::i8, 6, 37, "qwen4 integer data,");
+      test_rows(f, q4i, k::QsaKv::i8v4, 2000, 300, "qwen4 integer data,");
+      test_rows(f, q4i, k::QsaKv::bf16, 2000, 300, "qwen4 integer data,");
     }
     {
       const Model im = make_int_model(2560, 23);

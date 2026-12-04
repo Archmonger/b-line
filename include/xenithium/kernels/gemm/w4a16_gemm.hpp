@@ -6,6 +6,7 @@
 // fp32 per-group sum, and applies the group's fp16 scale once per group:
 // C[m][n] = sum_g scale[g][n] * sum_{k in g} A[m][k] * (q[k][n] - 8)
 // Activations are bf16, output fp32.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -93,6 +94,25 @@ const uint8_t *w4_zero_points(const uint8_t *w_packed);  // nullptr: symmetric g
 void w4_set_affine(const uint8_t *w_packed, const uint16_t *biases);
 void w4_clear_affine(const uint8_t *w_packed);
 const uint16_t *w4_affine(const uint8_t *w_packed);  // nullptr: not affine
+// block-Hadamard rotated matrices (qwen38 --w4-rot 1 on the --w4-tensors GDN projections). A matrix registered
+// here holds int4 g128 codes of W' = W . blockdiag(H128) (each row's 128-k blocks rotated at load, pack.hpp
+// hadamard128_bf16_row), so W x = W' (H128 x): every W4 GEMM above rotates its input first, A' = bf16(H128 a) per row and
+// 128-k block with the decode MoE's own butterflies and 1/sqrt(128) (tile/rot_quant.hpp rot_block<128>). The decode GEMM
+// of 1-8 rows does it in registers per 128-k group as it loads A (no launch); 9-32 rows and the many-row (prefill) GEMM
+// rotate A into the device's scratch first (w4_rotate_rows, one launch), then run the plain body on it: the same bits
+// either way (the GEMM reads the same bf16 A'). Symmetric g128 only; refused with W4A8 decode and the swiglu forms.
+// Process-wide, in the xl library as the registries above.
+inline constexpr int kW4RotBlock = 128;
+void w4_set_rotated(const uint8_t *w_packed);
+void w4_clear_rotated(const uint8_t *w_packed);
+bool w4_rotated(const uint8_t *w_packed);
+// The device's scratch for rotated inputs, [max_rows][max_k] bf16 (grows only; reserve before any graph records a call:
+// the pointer is baked into recorded launches). w4_rot_scratch throws std::logic_error without a reserve that holds
+// rows x k.
+void w4_rot_reserve(sycl::queue &q, int max_rows, int max_k);
+sycl::ext::oneapi::bfloat16 *w4_rot_scratch(sycl::queue &q, int rows, int k);
+// dst [rows][k] (row stride k) = bf16(H128 a) per row and 128-k block; a's row stride lda >= k, k % 128 == 0.
+sycl::event w4_rotate_rows(sycl::queue &q, int rows, int k, int lda, const sycl::ext::oneapi::bfloat16 *a, sycl::ext::oneapi::bfloat16 *dst);
 
 // A/B switch for 5-8 rows (process-wide): 1 = one M = 8 launch (default), 0 = two M = 4 launches.
 void w4a16_rows8_mode(int on);

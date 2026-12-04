@@ -1,10 +1,12 @@
 // Xenithium · the helpers every serving backend shares (serve/backend.hpp).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/serve/backend.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
@@ -54,6 +56,12 @@ std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok
   w[2].push_back(l);
   w[2].push_back(req(40, 12));
   for (int i = 4; i < slots; ++i) w[2].push_back(req(32 + 4 * i, 10 + i));
+  // XEN_WARM_SWEEP=1: one more wave of `slots` short prompts whose lengths are staggered (8 + 3 i tokens), so the decode
+  // steps run at every row count from `slots` down to 1 before the first request (the graphs are recorded at boot, not in rep 1)
+  if (const char *sw = std::getenv("XEN_WARM_SWEEP"); sw && *sw && *sw != '0') {
+    w.emplace_back();
+    for (int i = 0; i < slots; ++i) w.back().push_back(req(24 + (i % 8) * 4, 8 + 3 * i));
+  }
   return w;
 }
 

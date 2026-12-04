@@ -1,6 +1,7 @@
 // Xenithium · the built-in chat formats (src/text/chat/): each arch's chat template rendered by hand over the
 // normalised request, its reasoning + tool-call output parser, and the Jinja-rendered format over the
 // checkpoint's own template. Behind text:ChatFormat (xenithium/text/chat.hpp); which arch uses which: chat_registry.cpp.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>
@@ -16,7 +17,9 @@ namespace xenithium::text {
 // (qwen3 reasoning + XML tool calls: the reasoning / tool-call parsers the Nanbeige checkpoint names).
 // flint: Recursive Flint's template (role markers, no end-of-turn token) with its own output parser (GLM-4.7-style tool
 // calls <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>, reasoning on by default).
-enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint };
+// qwen4: Qwen4-35B-A3B's (qwen4_moe: tokenizer-compat/chat_template.jinja; compact <think></think>, tool turns, efforts
+// xhigh / high / low / off with high the default) with the qwen3 output parser (the same XML tool calls).
+enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4 };
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen38);
 
 // A format whose prompts come from a Jinja template (text/jinja.hpp) over the normalised conversation (the request

@@ -1,0 +1,38 @@
+{
+ "label": "off",
+ "name": "off-code-t06-r1",
+ "request_sent_utc": "2026-12-04T14:54:04.856522Z",
+ "request": {
+  "model": "qwen4-35b-a3b",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a complete, production-quality Python module ttl_cache.py that implements a thread-safe LRU cache with per-entry time-to-live expiry. Include: a TTLCache class (get, set, delete, clear, __len__, __contains__, stats), a cached(maxsize, ttl) decorator for functions, type hints and docstrings everywhere, and then a full pytest test file covering expiry, eviction order, thread safety and the decorator. Output only code."
+   }
+  ],
+  "max_tokens": 512,
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "seed": 1,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "completion_tokens": 512,
+ "prompt_tokens": 114,
+ "finish_reason": "length",
+ "ttft_s": 0.0349,
+ "decode_s": 3.6346,
+ "total_s": 3.6696,
+ "decode_tok_s": 140.9,
+ "decode_tok_s_excl_first": 140.6,
+ "end_to_end_tok_s": 139.5,
+ "content_chunks": 412,
+ "case": "code-t06",
+ "repeat": 1
+}

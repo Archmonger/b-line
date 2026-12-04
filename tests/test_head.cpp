@@ -6,6 +6,7 @@
 // every bf16 output within 2 ulps of the host reference that rounds where the device does
 // (one flip upstream can carry one more downstream), at most 1 % of elements off at all, and
 // run-to-run bit identity. The pick is exact: tokens must equal an independent host argmax.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -879,6 +880,14 @@ int main() {
     test_hc(dev, k::HcShape{4, 512, 80, 1e-6f}, 2, true, 40u);  // fused path with a k tail only (no full group)
     // 16 / 17: the one-launch up + mix threshold; 5 / 16 / 17 / 30: a step's rows by owner (hc_mixer_at: 1-8 rows a card)
     for (int m : {1, 5, 16, 17, 30, 37, 300, 700}) test_hc_rows(dev, real, m, 50u + m);
+    {  // Qwen4-35B-A3B's hyper-connections: hidden 2048 (norm_reg<256>), hc_lowrank 256 (down | inject 260 -> 272 rows)
+      const k::HcShape q4{4, 2048, 256, 1e-6f};
+      for (int rows : {1, 3, 4}) {
+        test_hc(dev, q4, rows, false, 80u + rows);
+        test_hc(dev, q4, rows, true, 90u + rows);
+      }
+      for (int m : {1, 5, 16, 17, 37, 300}) test_hc_rows(dev, q4, m, 100u + m);
+    }
     test_embed(dev);
     for (int rows : {1, 4, 8}) test_rms_norm(dev, 5120, rows, 60u + rows);
     test_rms_norm(dev, 256, 3, 70u);

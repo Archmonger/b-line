@@ -5,6 +5,7 @@
 // The host mirrors the device's weights (int8 per row per card slice, or bf16), so the gate isolates the kernels:
 // every block row's final hidden (cosine, worst relative row error), the selector's hidden projection, the context K / V in
 // the ring, and the drafts = the host's walk over the device's candidates.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -248,7 +249,7 @@ std::vector<uint16_t> block(const HostDrafter &h, const Ctx &c, const std::vecto
           ks.push_back(&c.k[l][(static_cast<size_t>(p) * hkv + kvh) * D]);
           vs.push_back(&c.v[l][(static_cast<size_t>(p) * hkv + kvh) * D]);
         }
-        for (int b = 0; b < B; ++b) {
+        for (int b = 0; b < (h.cfg.causal ? j + 1 : B); ++b) {  // is_causal: block row j reads rows 0..j
           ks.push_back(&ko[(static_cast<size_t>(b) * hkv + kvh) * D]);
           vs.push_back(&vv[(static_cast<size_t>(b) * hkv + kvh) * D]);
         }

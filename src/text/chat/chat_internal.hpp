@@ -1,6 +1,7 @@
 // Xenithium · internal to src/text/chat/: the pieces the built-in chat formats share (request normalisation, the
 // literal lexer of the output parsers, tool-call argument typing) and the entry points of each renderer and parser.
 // Not installed: the public surface is xenithium/text/chat_formats.hpp.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>
@@ -91,6 +92,12 @@ bool render_template_nanbeige(const std::vector<Message> &msgs, const std::vecto
                               std::string &out, std::string &err);
 bool render_template_flint(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
                            std::string &err);
+// Qwen4 (template_qwen4.cpp): msgs normalised with the developer role kept (the template renders it as system).
+bool render_template_qwen4(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
+                           std::string &err);
+const Value *qwen4_effort_alias(const Value *effort, Value &store);
+// The alias above, then enable_thinking=false wins: any other effort becomes off.
+const Value *qwen4_effort_for(const text::ChatOptions &opt, Value &store);
 
 // ---- output parser ---------------------------------------------------------------------------------
 

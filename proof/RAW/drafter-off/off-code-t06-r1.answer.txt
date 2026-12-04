@@ -1,0 +1,70 @@
+```python
+"""ttl_cache.py — Thread-safe LRU cache with per-entry TTL expiry."""
+
+from __future__ import annotations
+
+import threading
+import time
+import functools
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Hashable, TypeVar, Generic
+
+T = TypeVar("T")
+K = TypeVar("K", bound=Hashable)
+V = TypeVar("V")
+
+
+@dataclass
+class CacheStats:
+    """Statistics about cache usage.
+
+    Attributes:
+        hits: Number of cache hits.
+        misses: Number of cache misses.
+        evictions: Number of entries evicted due to LRU policy.
+        expired: Number of entries expired due to TTL.
+    """
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    expired: int = 0
+
+    def __str__(self) -> str:
+        return (
+            f"CacheStats(hits={self.hits}, misses={self.misses}, "
+            f"evictions={self.evictions}, expired={self.expired})"
+        )
+
+
+class TTLCache(Generic[K, V]):
+    """Thread-safe LRU cache with per-entry time-to-live expiry.
+
+    Args:
+        maxsize: Maximum number of entries in the cache. When exceeded,
+            the least recently used entry is evicted.
+        ttl: Default time-to-live in seconds for cache entries.
+            If None, entries never expire.
+
+    Raises:
+        ValueError: If maxsize is not a positive integer.
+        ValueError: If ttl is not positive (when not None).
+
+    Example:
+        >>> cache: TTLCache[str, int] = TTLCache(maxsize=128, ttl=60.0)
+        >>> cache.set("key", 42)
+        >>> cache.get("key")
+        42
+    """
+
+    def __init__(self, maxsize: int, ttl: float | None = None) -> None:
+        """Initialize the TTL cache.
+
+        Args:
+            maxsize: Maximum number of entries.
+            ttl: Default time-to-live in seconds. None means no expiry.
+
+        Raises:
+            ValueError: If maxsize <= 0 or ttl <= 0 (when not None).
+        """

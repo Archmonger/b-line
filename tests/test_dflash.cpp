@@ -2,14 +2,21 @@
 // host references that round where the device does. Exact gates: the top-16 keys (one card and across two cards through
 // the mailbox) and the selector's drafts. Bound gates (2 bf16 ulps of max(|ref|, row rms), <= 1 % of elements off): the
 // norm, q / k prep, attention; the convolution: <= 1 ulp, <= 0.1 % off (an fp32 fma contraction can move one rounding).
+// Shapes: Qwen3.8 Flash-Next's drafter (hidden 2560 / 5120 for the 27B, 4 q heads per kv head per card), DSpine (causal), and
+// RadixArk's Qwen4-35B-A3B DFlash 2 at TP2 (hidden 2048, 8 q heads + 1 kv head per card: the group of 8 the other drafters
+// never ran, causal inside the block), plus its config through DFlashConfig::load (the synthetic fixture in
+// tests/data/qwen4/dflash2; also your own download when XENITHIUM_QWEN4_DFLASH2_DIR is set).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/drafter/dspine.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -90,8 +97,7 @@ std::vector<T> down(xenithium::Device &dev, const T *d, size_t n) {
 }
 
 // ---- plain RMS norm ----
-void test_norm_plain(xenithium::Device &dev, int rows) {
-  const int H = 5120;
+void test_norm_plain(xenithium::Device &dev, int rows, int H = 5120) {
   auto res0 = rnd_bf16(static_cast<size_t>(8) * H, 11u + rows, 2.f), add = rnd_bf16(res0.size(), 12u + rows, 1.f), w = rnd_bf16(H, 13u, 0.8f);
   auto *d_res = up(dev, res0), *d_add = up(dev, add), *d_w = up(dev, w);
   auto *d_xn = dev.alloc<uint16_t>(res0.size(), MK::Device);
@@ -105,14 +111,14 @@ void test_norm_plain(xenithium::Device &dev, int rows) {
     const size_t live = static_cast<size_t>(rows) * H;
     auto gx = down(dev, d_xn, live), gr = down(dev, d_res, res0.size());
     const Cmp c = compare(gx, std::vector<uint16_t>(xr.begin(), xr.begin() + static_cast<std::ptrdiff_t>(live)), H);
-    expect(ok2(c) && gr == rr, "rms_norm_plain rows " + std::to_string(rows) + (mode ? " + bf16 add" : "") + ": residual " + (gr == rr ? "exact" : "DIFFERS") + ", xn " + text(c));
+    expect(ok2(c) && gr == rr, "rms_norm_plain hidden " + std::to_string(H) + " rows " + std::to_string(rows) + (mode ? " + bf16 add" : "") + ": residual " + (gr == rr ? "exact" : "DIFFERS") + ", xn " + text(c));
   }
   for (void *p : {(void *)d_res, (void *)d_add, (void *)d_w, (void *)d_xn}) dev.release(p);
 }
 
 // ---- conv ----
-void test_conv(xenithium::Device &dev, int rows, int seg) {
-  const int H = 5120, group = 16, G = H / group, ld = 4 * G;
+void test_conv(xenithium::Device &dev, int rows, int seg, int H = 5120) {
+  const int group = 16, G = H / group, ld = 4 * G;
   auto x = rnd_bf16(static_cast<size_t>(rows) * H, 21u + rows, 1.f), base = rnd_bf16(4 * static_cast<size_t>(H), 22u, 0.5f);
   for (int c = 0; c < H; ++c) base[c] = k::bf16_bits(1.f + 0.05f * k::bf16_value(base[c]));  // tap 0 near 1, like the checkpoint
   auto dyn = rnd_f32(static_cast<size_t>(rows) * ld, 23u + rows, 0.1f);
@@ -127,7 +133,7 @@ void test_conv(xenithium::Device &dev, int rows, int seg) {
         .wait_and_throw();
     const auto got = down(dev, d_o, ref.size());
     const Cmp c = compare(got, ref, H);
-    expect(c.max_ulp <= 1 && c.off * 1000 <= c.n, "df_conv rows " + std::to_string(rows) + " segments of " + std::to_string(seg) + " side " + std::to_string(which) + ": " + text(c));
+    expect(c.max_ulp <= 1 && c.off * 1000 <= c.n, "df_conv hidden " + std::to_string(H) + " rows " + std::to_string(rows) + " segments of " + std::to_string(seg) + " side " + std::to_string(which) + ": " + text(c));
   }
   for (void *p : {(void *)d_x, (void *)d_b, (void *)d_d, (void *)d_o}) dev.release(p);
 }
@@ -157,8 +163,9 @@ struct Ring {
   std::vector<uint16_t> k, v;
 };
 
-void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int sr, unsigned seed, bool causal = false, int window = 2048) {
-  const int hq = 16, hkv = 4, D = k::kDfDim, R = window + 512, slots = 2, P = window > 2048 ? 16384 : 8192;
+void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int sr, unsigned seed, bool causal = false, int window = 2048, int hq = 16,
+                    int hkv = 4) {
+  const int D = k::kDfDim, R = window + 512, slots = 2, P = window > 2048 ? 16384 : 8192;
   const int ns = static_cast<int>(starts.size()), rows = ns * sr;
   std::mt19937 rng(seed);
   // rope tables for P positions (any finite values serve the gate)
@@ -215,7 +222,7 @@ void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int 
   }
   const auto gq = down(dev, d_qo, qo.size()), gk = down(dev, d_kb, kb.size()), gv = down(dev, d_vb, vb.size());
   const auto grk = down(dev, d_rk, ring.k.size()), grv = down(dev, d_rv, ring.v.size());
-  std::string tag = std::to_string(ns) + " x " + std::to_string(sr) + " rows at";
+  std::string tag = std::to_string(hq) + " q / " + std::to_string(hkv) + " kv heads, " + std::to_string(ns) + " x " + std::to_string(sr) + " rows at";
   for (int s0 : starts) tag += " " + std::to_string(s0);
   const Cmp cq = compare(gq, qo, D), ck = compare(gk, kb, D), cv = compare(gv, vb, D), crk = compare(grk, ring.k, D), crv = compare(grv, ring.v, D);
   expect(ok2(cq) && ok2(ck) && cv.off == 0, "df_prep block " + tag + ": q " + text(cq) + "; k " + text(ck) + "; v " + text(cv));
@@ -669,18 +676,45 @@ void test_tree(xenithium::Device &dev, int segs, int sr, int sub_k) {
   for (void *p : {(void *)d_p, (void *)d_s, (void *)d_h, (void *)d_k, (void *)d_a, (void *)d_o, (void *)d_c}) dev.release(p);
 }
 
+// The Qwen4-35B-A3B DFlash 2 config through DFlashConfig::load: num_target_layers null, is_causal true. `dir` is the
+// in-tree synthetic fixture (tests/data/qwen4/dflash2: our own file with the drafter's sizes, not RadixArk's file) or,
+// with XENITHIUM_QWEN4_DFLASH2_DIR set, your own download of RadixArk/Qwen4-35B-A3B-Dflash2 (docs/drafting.md).
+void test_qwen4_config(const std::string &dir, const std::string &label) {
+  try {
+    const auto c = xenithium::arch::DFlashConfig::load(dir);
+    const bool sizes = c.kind == xenithium::arch::DFlashConfig::Kind::dflash2 && c.hidden == 2048 && c.layers == 5 && c.q_heads == 16 && c.kv_heads == 2 &&
+                       c.head_dim == 128 && c.inter == 6144 && c.vocab == 248320 && c.window == 2048 && c.theta == 1e7 && c.max_positions == 1048576;
+    const bool blk = c.block == 8 && c.trained_block == 8 && c.conv_taps == 2 && c.conv_group == 16 && c.sel_rank == 256 && c.sel_topk == 16 && c.mask_id == 248077;
+    const bool taps = c.target_layers == std::vector<int>{19, 23, 27, 31, 35} && c.target_layers_total == 0;
+    // TP2 (DFlash's split rules): 8 q + 1 kv head, 3,072 intermediate and 2.5 features' columns per card; every tap has a
+    // target attention mixer after it in Qwen4's 40 layers (the feature is captured there: qwen38 Model, shift 0)
+    bool tp2 = c.q_heads % 2 == 0 && c.kv_heads % 2 == 0 && c.inter % 2 == 0 && (static_cast<int64_t>(c.target_layers.size()) * c.hidden) % (2 * 128) == 0 &&
+               c.q_heads / c.kv_heads <= k::kDfMaxGroup;
+    for (int l : c.target_layers) tp2 &= l >= 0 && l + 1 < 40;
+    expect(sizes && blk && taps && c.causal && tp2,
+           "DFlashConfig::load Qwen4-35B-A3B DFlash 2 (" + label + "): sizes, block 8, taps 19..35 with num_target_layers null (0), causal, TP2 splits");
+  } catch (const std::exception &e) {
+    expect(false, "DFlashConfig::load Qwen4-35B-A3B DFlash 2 (" + label + "): " + e.what());
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_qwen4_config(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dflash2", "in-tree fixture");
+  if (const char *e = std::getenv("XENITHIUM_QWEN4_DFLASH2_DIR"); e && *e) test_qwen4_config(e, std::string("download at ") + e);
   try {
     const auto loader = xenithium::l0::Loader::open();
     auto dev = xenithium::Device::open(loader, 0);
     expect(k::df_key(1.f, 5) > k::df_key(1.f, 6) && k::df_key_value(k::df_key(-2.5f, 3)) == -2.5f && k::df_key_index(k::df_key(7.f, 123456)) == 123456,
            "df_key: value order, ties to the lower index, value and index round-trip");
     for (int rows : {1, 4, 8}) test_norm_plain(dev, rows);
+    test_norm_plain(dev, 8, 2048);  // Qwen4's drafter
     test_conv(dev, 8, 8);
     test_conv(dev, 8, 4);
     test_conv(dev, 3, 0);
+    test_conv(dev, 16, 8, 2048);  // Qwen4: two 8-row blocks
+    test_conv(dev, 3, 0, 2048);
     test_prep_attn(dev, {5000}, 8, 1u);  // one 8-row block, the window wraps the ring
     test_prep_attn(dev, {100, 3000}, 4, 2u);  // two segments: one clipped at position 0
     test_prep_attn(dev, {9, 2600, 4097, 70}, 2, 3u);
@@ -688,6 +722,14 @@ int main() {
     test_prep_attn(dev, {5000}, 8, 5u, true);  // DSpine: causal inside the block
     test_prep_attn(dev, {9000, 300}, 4, 6u, true, 8192);  // DSpine's window 8,192 (one segment wraps the ring)
     test_prep_attn(dev, {3000}, 16, 7u, true);  // DSpine's 16-row block: two query tiles per kv head
+    // Qwen4-35B-A3B's drafter at TP2: 8 q heads per kv head (one kv head per card), causal 8-row blocks; also the
+    // non-causal form, several segments (one clipped at position 0, one wrapping the ring) and 16-row (wide) blocks
+    test_prep_attn(dev, {5000}, 8, 11u, true, 2048, 8, 1);
+    test_prep_attn(dev, {5000}, 8, 12u, false, 2048, 8, 1);
+    test_prep_attn(dev, {100, 3000, 8, 4500}, 8, 13u, true, 2048, 8, 1);  // 8: a context from position 0
+    test_prep_attn(dev, {9, 2600}, 4, 14u, true, 2048, 8, 1);
+    test_prep_attn(dev, {3000}, 16, 15u, true, 2048, 8, 1);
+    test_prep_attn(dev, {3000}, 8, 16u, true, 2048, 16, 2);  // TP1: 16 q / 2 kv heads
     test_dspine(dev, 1, 8, 0);
     test_dspine(dev, 2, 4, 96);
     test_dspine(dev, 1, 16, 96);  // DSpine's whole 16-row block, trees of up to 15 nodes

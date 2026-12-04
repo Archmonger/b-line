@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/load/dense_store.hpp"
 
 #include <algorithm>
@@ -209,6 +210,7 @@ DenseStore::DenseStore(Fabric &fabric) : fab_(fabric), cards_(static_cast<int>(f
 DenseStore::~DenseStore() {
   for (const uint8_t *w : zp_registered_) kernels::w4_clear_zero_points(w);
   for (const uint8_t *w : aff_registered_) kernels::w4_clear_affine(w);
+  for (const uint8_t *w : rot_registered_) kernels::w4_clear_rotated(w);
   for (int c = 0; c < cards_; ++c) fab_.copy(c).wait();
   for (void *p : dev_blocks_) fab_.release(p);
   for (void *p : host_blocks_) fab_.release(p);
@@ -617,13 +619,18 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               return;
             }
             if (sp2.store == DenseSpec::Store::w4r) {  // RTN int4 into the ct words / scales of the slice
-              thread_local std::vector<uint16_t> tmp;
+              thread_local std::vector<uint16_t> tmp, rot;
               for (int64_t r = r0; r < r1; ++r) {
                 uint16_t const *w = reinterpret_cast<const uint16_t *>(src_row(r));
                 if (f16src) {
                   if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
                   for (int64_t c2 = 0; c2 < it2.cols; ++c2) tmp[c2] = f16_to_bf16(w[c2]);
                   w = tmp.data();
+                }
+                if (sp2.w4_rot) {  // W' = W . blockdiag(H128) on the slice's columns (128-blocks never straddle a card's slice)
+                  if (rot.size() < static_cast<size_t>(it2.cols)) rot.resize(it2.cols);
+                  kernels::hadamard128_bf16_row(w, it2.cols, rot.data());
+                  w = rot.data();
                 }
                 kernels::quantize_w4_row(w, it2.cols, &ctw[ii][static_cast<size_t>(r * (it2.cols / 8))],
                                          &cts[ii][static_cast<size_t>(r * (it2.cols / kernels::kW4Group))], sp2.w4_mse);
@@ -738,6 +745,10 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           dt.group = static_cast<int>(it.G);
           kernels::w4_set_zero_points(dt.ptr, dt.zeros);
           zp_registered_.push_back(dt.ptr);
+        }
+        if (sp.store == DenseSpec::Store::w4r && sp.w4_rot) {  // its GEMMs rotate their input (kernels::w4_set_rotated)
+          kernels::w4_set_rotated(dt.ptr);
+          rot_registered_.push_back(dt.ptr);
         }
         if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::mlx) {
           dt.biases = reinterpret_cast<const uint16_t *>(dt.ptr + it.zero_off);

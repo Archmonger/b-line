@@ -10,6 +10,7 @@
 // with literals, lists / tuples / dicts, attribute / item / slice access, calls, filters, tests, the arithmetic,
 // comparison, `in, `~, and / or / not operators and the conditional expression; the str / dict methods chat
 // templates call. Anything else is a parse error (the caller then falls back to the arch's built-in renderer).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <memory>
@@ -40,7 +41,8 @@ class Template {
   std::unique_ptr<Impl> impl_;
 };
 
-// The chat template a checkpoint directory ships: chat_template.jinja, else tokenizer_config.json's chat_template (a
+// The chat template a checkpoint directory ships: chat_template.jinja, else tokenizer-compat/chat_template.jinja (Qwen4's
+// layout), else chat_template.json, else tokenizer_config.json's chat_template (a
 // string, or the entry named "default" of a list). Empty when there is none. Also fills `globals` (a JSON object) with
 // tokenizer_config.json's special tokens as strings (bos_token, eos_token, unk_token, pad_token...), which
 // every render receives.

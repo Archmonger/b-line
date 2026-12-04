@@ -1,6 +1,7 @@
 // Xenithium · Qwen3.8 Flash-Next's serving backend: TP2 + EP2 (its experts spread over both cards), TP4, or TP1 on one
 // card (every expert whole); the hot-expert placement, the MTP drafter checkpoint (--mtp, TP2), step graphs recorded
 // ahead for every QSA bound bucket.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen38/serve.hpp"
 
 #include <algorithm>
@@ -78,6 +79,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";    // auto = fp32 (a numerics change: opt-in)
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -87,6 +89,15 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
   mo.exchange = o.expert_exchange == "on";
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
+  {  // --w4-tensors: plan matrices as int4 RTN at load (the model refuses a match without a W4 consumer)
+    std::stringstream ss(o.w4_tensors);
+    for (std::string t; std::getline(ss, t, ',');)
+      if (!t.empty()) mo.w4_tensors.push_back(t);
+    mo.w4_mse = o.w4_mse != 0;
+    mo.w4_rot = o.w4_rot != 0;
+    if (!mo.w4_tensors.empty() && mo.gdn_w4 != 0)
+      throw serve::OptionError("--w4-tensors with --gdn-w4 " + o.gdn_w4 + ": one int4 source for the GDN projections");
+  }
   mo.threads = o.threads;
   mo.mtp_dir = o.mtp;
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
@@ -97,7 +108,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json does not name DFlash2DraftModel");
     const auto dc = arch::DFlashConfig::load(o.drafter_model);
     const auto tc = Config::parse(cfg);
-    if (dc.hidden != tc.hidden || dc.target_layers_total != tc.layers)  // e.g. the 27B's drafter from an env shared with qwen35
+    // e.g. the 27B's drafter from an env shared with qwen35; a config without num_target_layers (0: RadixArk's Qwen4 DFlash 2)
+    // is checked by its target_layer_ids at load
+    if (dc.hidden != tc.hidden || (dc.target_layers_total > 0 && dc.target_layers_total != tc.layers))
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
                                std::to_string(dc.target_layers_total) + " target layers; this model: " + std::to_string(tc.hidden) + ", " +
                                std::to_string(tc.layers) + ")");
@@ -110,6 +123,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
+    mo.dflash_feat_shift = o.drafter_feat_shift;
+    mo.dflash_feat_tap = o.drafter_feat_tap;
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -224,6 +239,11 @@ class Backend final : public serve::Backend {
                  m.has_dflash() && m.dflash()->draft_vocab() > 0 ? (" (draft vocabulary " + std::to_string(m.dflash()->draft_vocab()) + ")").c_str()
                  : m.mtp_draft_vocab() > 0                       ? (" (draft vocabulary " + std::to_string(m.mtp_draft_vocab()) + ")").c_str()
                                                                  : "");
+    if (ls.w4_overrides > 0)  // --w4-tensors / --gdn-w4 int4*
+      std::fprintf(stderr, "server: %d dense matrices as int4 g128 (%s%s)\n", ls.w4_overrides,
+                   o_.w4_tensors.empty() ? ("--gdn-w4 " + o_.gdn_w4).c_str() : ("--w4-tensors " + o_.w4_tensors).c_str(), (std::string(o_.w4_mse ? ", MSE clip" : "") + (o_.w4_rot ? ", Hadamard-128 basis (--w4-rot 1)" : "")).c_str());
+    if (m.has_dflash() && o_.drafter_feat_shift != 0) std::fprintf(stderr, "server: DFlash feature taps one layer earlier (--drafter-feat-shift 1)\n");
+    if (m.has_dflash()) std::fprintf(stderr, "server: DFlash features = %s\n", o_.drafter_feat_tap ? "the attention input (HC mix) of the next layer (--drafter-feat-tap 1)" : "the mean of the HC streams");
     if (ls.hot_asked >= 0)
       std::fprintf(stderr, "server: --hot %lld cut to %lld: that is what the VRAM left after the KV pool, drafter and states holds minus --reserve %.2f GiB "
                            "(more would make the driver evict and page: every step many times slower)\n",
@@ -253,6 +273,11 @@ class Backend final : public serve::Backend {
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
+    if (o_.rows32_from > 0) {  // --rows32-from
+      if (adapter_->max_rows() < kernels::kStepRows32) throw serve::OptionError("--rows32-from needs 32-row steps (--step-rows 32 or 64)");
+      adapter_->set_rows32_from(o_.rows32_from);
+      std::fprintf(stderr, "server: steps of %d+ streams take the 32-row budget (--rows32-from)\n", adapter_->rows32_from());
+    }
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
@@ -260,6 +285,15 @@ class Backend final : public serve::Backend {
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
     serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), m.cards() > 1 ? static_cast<double>(m.snap_bytes(1)) : 0.0, o_, false,
                             std::max(0, m.cards() - 2));  // TP4
+    // --kv-spill-dir / --kv-spill-gib: the Tier-2 store under the prefix cache's RAM tier (src/arch/qwen38/kv_spill.cpp).
+    // A directory that will not open is not fatal: the server runs without Tier-2, exactly as it does with the flag off.
+    if (!o_.kv_spill_dir.empty()) {
+      std::string serr;
+      if (model_->spill_init(o_.kv_spill_dir, static_cast<uint64_t>(o_.kv_spill_gib * 1073741824.0), &serr))
+        std::fprintf(stderr, "server: Tier-2 KV spill on: %s (%s)\n", model_->spill_dir().c_str(), serr.c_str());
+      else
+        std::fprintf(stderr, "server: Tier-2 KV spill OFF (%s): the prefix cache's RAM tier is the only tier\n", serr.c_str());
+    }
     if (const serve::VisionPlan vp = vision_plan(o_, cfg); vp.on) {  // the tower in the VRAM the reserve kept
       vis_ = serve::load_vision(*fab_, o_, vp, m.config().vocab);
       model_->set_vision(vis_.get());
@@ -311,7 +345,12 @@ class Backend final : public serve::Backend {
   // placement budget. Buckets past the floor record on first use.
   void record_buckets_ahead(std::span<const int64_t> buckets) {
     if (buckets.empty()) return;
-    constexpr double kGraphVramFloorGiB = 0.125;
+    // XEN_GRAPH_FLOOR_GIB overrides the 0.125 GiB default (a headroom the graphs must leave on the tighter card)
+    static const double kGraphVramFloorGiB = [] {
+      const char *e = std::getenv("XEN_GRAPH_FLOOR_GIB");
+      const double v = e && *e ? std::atof(e) : 0.0;
+      return v > 0 ? v : 0.125;
+    }();
     Model &m = *model_;
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
@@ -341,7 +380,12 @@ class Backend final : public serve::Backend {
   // is not taken). They stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use
   // recordings keep (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
   void record_conf_layouts() {
-    constexpr double kLayoutGraphFloorMiB = kGraphRoomMiB + 32;
+    // (the room XEN_GRAPH_ROOM_MIB sets when given: Model's graph eviction reads the same variable)
+    static const double kLayoutGraphFloorMiB = [] {
+      const char *e = std::getenv("XEN_GRAPH_ROOM_MIB");
+      const double v = e && *e ? std::atof(e) : 0.0;
+      return (v > 0 ? v : static_cast<double>(kGraphRoomMiB)) + 32;
+    }();
     Model &m = *model_;
     const auto layouts = adapter_->conf_graph_layouts();
     if (layouts.empty()) {

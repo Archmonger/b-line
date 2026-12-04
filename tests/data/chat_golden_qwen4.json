@@ -1,0 +1,1131 @@
+{
+ "about": "tests/data/chat_golden_qwen4.json: Qwen4-35B-A3B's chat format golden for tests/test_chat.cpp. See tests/data/qwen4/gen_chat_golden_qwen4.py.",
+ "jinja2": "3.1.6",
+ "render": [
+  {
+   "name": "plain",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are terse."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "developer",
+   "request": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Answer in French."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nAnswer in French.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "system-later",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a"
+     },
+     {
+      "role": "assistant",
+      "content": "b"
+     },
+     {
+      "role": "system",
+      "content": "Be brief now."
+     },
+     {
+      "role": "user",
+      "content": "c"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>system\nBe brief now.<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort-xhigh",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Prove it."
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "xhigh",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nProve it.<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort-low",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Quick one."
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "low",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nQuick one.<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort-off",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "No thinking."
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "off",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nNo thinking.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "thinking-false",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "No thinking."
+     }
+    ]
+   },
+   "options": {
+    "enable_thinking": false,
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nNo thinking.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "thinking-true-low",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "enable_thinking": true,
+    "reasoning_effort": "low",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "thinking-false-off",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "enable_thinking": false,
+    "reasoning_effort": "off",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "alias-medium",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "medium",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "alias-none",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "none",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "alias-minimal",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "minimal",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "alias-max",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "max",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "alias-case",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": " HIGH ",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "tools",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "web_search",
+       "description": "Search the web. Returns the top results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string",
+          "description": "the query"
+         },
+         "k": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"web_search\", \"description\": \"Search the web. Returns the top results.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"the query\"}, \"k\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "tools-off",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "off",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "history-reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning": "  simple sum \n"
+     },
+     {
+      "role": "user",
+      "content": "3+3?"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>simple sum</think>4<|im_end|>\n<|im_start|>user\n3+3?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "history-no-reasoning-off",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4"
+     },
+     {
+      "role": "user",
+      "content": "3+3?"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "off",
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>4<|im_end|>\n<|im_start|>user\n3+3?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "preserve-false",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "content": "a2",
+      "reasoning": "r2"
+     }
+    ]
+   },
+   "options": {
+    "preserve_thinking": false,
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>r2</think>a2<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "preserve-true",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "content": "a2",
+      "reasoning": "r2"
+     }
+    ]
+   },
+   "options": {
+    "preserve_thinking": true,
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>r1</think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>r2</think>a2<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "trim",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "  spaced  "
+     },
+     {
+      "role": "assistant",
+      "content": "\n  answer \n",
+      "reasoning": "\n think \n"
+     },
+     {
+      "role": "user",
+      "content": "next"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n  spaced  <|im_end|>\n<|im_start|>assistant\n<think>think</think>answer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "tool-call",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning": "I should call the tool.",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"temp\": 18}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>I should call the tool.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp\": 18}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "tool-call-content",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather?"
+     },
+     {
+      "role": "assistant",
+      "content": "Let me check.",
+      "tool_calls": [
+       {
+        "id": "c9",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Zürich\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c9",
+      "content": "sunny, 21°C"
+     },
+     {
+      "role": "assistant",
+      "content": "It is sunny."
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think></think>Let me check.<tool_call>\n<function=get_weather>\n<parameter=city>\nZürich\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsunny, 21°C\n<|im_end|>\n<|im_start|>assistant\n<think></think>It is sunny.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "parallel-reorder",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Two cities"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       },
+       {
+        "id": "b",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Rome\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": "Rome: 25"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "Oslo: 5"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nTwo cities<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nOslo: 5\n<|im_end|>\n<|im_start|>tool\nRome: 25\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "parallel-unresolved",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Two cities"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       },
+       {
+        "id": "b",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Rome\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": "Rome: 25"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "zzz",
+      "content": "?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nTwo cities<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nRome: 25\n<|im_end|>\n<|im_start|>tool\n?\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "typed-args",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "t1",
+        "type": "function",
+        "function": {
+         "name": "web_search",
+         "arguments": "{\"query\": \"qwen4 \\\"moe\\\"\", \"k\": 5, \"opts\": {\"safe\": true, \"lang\": [\"en\", \"fr\"]}, \"f\": 0.5, \"n\": null}"
+        }
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "web_search",
+       "description": "Search the web. Returns the top results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string",
+          "description": "the query"
+         },
+         "k": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": false
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"web_search\", \"description\": \"Search the web. Returns the top results.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"the query\"}, \"k\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=web_search>\n<parameter=query>\nqwen4 \"moe\"\n</parameter>\n<parameter=k>\n5\n</parameter>\n<parameter=opts>\n{\"safe\": true, \"lang\": [\"en\", \"fr\"]}\n</parameter>\n<parameter=f>\n0.5\n</parameter>\n<parameter=n>\nnull\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+  },
+  {
+   "name": "no-gen-prompt",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "hello"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": false
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>hello<|im_end|>\n"
+  },
+  {
+   "name": "unicode",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "日本語で答えて — ok? ✓"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n日本語で答えて — ok? ✓<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "err-effort",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "reasoning_effort": "bogus",
+    "add_generation_prompt": true
+   },
+   "error": "Unexpected reasoning effort bogus. Supported efforts are xhigh, high, low and off.",
+   "error_exact": false
+  },
+  {
+   "name": "err-conflict-on",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "enable_thinking": true,
+    "reasoning_effort": "off",
+    "add_generation_prompt": true
+   },
+   "error": "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.",
+   "error_exact": false
+  },
+  {
+   "name": "err-conflict-off",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "options": {
+    "enable_thinking": false,
+    "reasoning_effort": "low",
+    "add_generation_prompt": true
+   },
+   "error": "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low.",
+   "error_exact": false
+  }
+ ],
+ "parser": [
+  {
+   "name": "reasoning-content",
+   "output": "Let me think.</think>The answer is 4.",
+   "expected": {
+    "reasoning": "Let me think.",
+    "content": "The answer is 4.",
+    "tool_calls": []
+   },
+   "thinking": true,
+   "tools": null,
+   "reference_tools_called": false
+  },
+  {
+   "name": "thinking-off",
+   "enable_thinking": false,
+   "thinking": false,
+   "output": "Hello there.",
+   "expected": {
+    "reasoning": "",
+    "content": "Hello there.",
+    "tool_calls": []
+   },
+   "tools": null,
+   "reference_tools_called": false
+  },
+  {
+   "name": "call-after-reasoning",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "output": "Need the weather.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+   "expected": {
+    "reasoning": "Need the weather.",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     }
+    ]
+   },
+   "thinking": true,
+   "reference_tools_called": false
+  },
+  {
+   "name": "content-then-call",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "output": "r</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
+   "expected": {
+    "reasoning": "r",
+    "content": "Checking.",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Rome\"}"
+     }
+    ]
+   },
+   "thinking": true,
+   "reference_tools_called": false
+  },
+  {
+   "name": "typed-two-calls",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "output": "plan</think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+   "expected": {
+    "reasoning": "plan",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+     },
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     }
+    ]
+   },
+   "thinking": true,
+   "reference_tools_called": false
+  },
+  {
+   "name": "implicit-end",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "output": "plan<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+   "expected": {
+    "reasoning": "plan",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     }
+    ]
+   },
+   "thinking": true,
+   "reference_tools_called": false
+  },
+  {
+   "name": "effort-off-content",
+   "enable_thinking": false,
+   "thinking": false,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "output": "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+   "expected": {
+    "reasoning": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     }
+    ]
+   },
+   "reference_tools_called": false
+  },
+  {
+   "name": "unicode",
+   "output": "思考</think>答案：42 ✓",
+   "expected": {
+    "reasoning": "思考",
+    "content": "答案：42 ✓",
+    "tool_calls": []
+   },
+   "thinking": true,
+   "tools": null,
+   "reference_tools_called": false
+  }
+ ]
+}

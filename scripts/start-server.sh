@@ -4,6 +4,7 @@
 # setting is documented in docs/server-env.md. SERVE_ENV=FILE reads FILE instead of ./server.env
 # (scripts/launch.sh uses it). Extra arguments are appended to the command line (a later flag
 # wins). SERVE_DRY_RUN=1 prints the command instead of running it; SERVE_PLAN=1 prints the load's memory plan.
+# Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 env_file=${SERVE_ENV:-server.env}
@@ -231,7 +232,7 @@ cmd+=(--select-heads "$XEN_SELECT_HEADS")
 # decoding and at exit; the next start places the hot set from it. auto = the model's own folder in .cache/experts/ of
 # this repo (nothing has to exist: the first run creates it).
 moe=0
-grep -qE '"model_type": *"qwen4_exp"' "${XEN_MODEL/#\~/$HOME}/config.json" 2>/dev/null && moe=1
+grep -qE '"model_type": *"(qwen4_exp|qwen4_moe)"' "${XEN_MODEL/#\~/$HOME}/config.json" 2>/dev/null && moe=1
 expert_dir=$PWD/.cache/experts/$(basename "${XEN_MODEL%/}")
 if [[ "$XEN_HOT_RANK" == auto ]]; then
   XEN_HOT_RANK=""
@@ -261,7 +262,9 @@ fi
 # model load, so it runs beside a live server (the launcher's estimate)
 if [[ "${SERVE_PLAN:-0}" == 1 ]]; then exec "${cmd[@]}" --plan; fi
 # a running server holds both cards, unless both it and this one are TP1 on different cards (one model per card)
-while read -r pid args; do
+# XEN_OTHER_SERVER_OK=1 skips this check for a second server on other cards than the running one's (its own
+# ZE_AFFINITY_MASK, e.g. a side model on two spare cards beside another server); the port check below still holds.
+while [[ "${XEN_OTHER_SERVER_OK:-0}" != 1 ]] && read -r pid args; do
   [[ -z "$pid" ]] && continue
   if [[ "$tp" == 1 && " $args " == *" --tp 1 "* && " $args " != *" --card $card "* ]]; then continue; fi
   echo "start-server: a xenithium-server is already running (pid $pid)$([[ "$tp" == 1 ]] && echo " on card $card or both cards")" >&2

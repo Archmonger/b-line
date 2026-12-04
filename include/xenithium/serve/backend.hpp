@@ -6,6 +6,7 @@
 // the VRAM left, graphs recorded ahead). Adding a runtime = an src/arch/<id>/serve.cpp with its `serve_entry` + one
 // line in src/serve/registry.cpp (explicit, like model:arch_registry: a static library drops self-registering
 // objects).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <algorithm>
@@ -138,10 +139,13 @@ std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok
 
 // --kv-pool-tokens auto for the MoE archs whose pool is booked before the hot-expert fit (qwen38): min(slots, 4)
 // contexts shared by the slots. `trained` > 0 (qwen38, YaRN past its trained positions): each of
-// those contexts counts at most `trained` tokens, and the pool holds at least one whole context, so a 1,048,576-token
-// max context on 4 slots books 1,048,576 tokens (one such request, or 4 of 262,144), not 4 x 1,048,576.
+// those contexts counts at most `trained` tokens, and at most kPoolAutoContext (Qwen4 is trained to 1,048,576, and
+// 4 x 1M tokens = ~20 GB per card would be booked before its experts), and the pool holds at least one whole context, so a
+// 1,048,576-token max context on 4 slots books 1,048,576 tokens (one such request, or 4 of 262,144), not 4 x 1,048,576.
+// (The load's kv_pool_fill then grows an auto pool into the VRAM the routed experts leave.)
+inline constexpr int64_t kPoolAutoContext = 262144;
 inline int64_t shared_pool_auto(int slots, int64_t context, int64_t trained = 0) {
-  const int64_t ctx = (context + 63) / 64 * 64, base = trained > 0 ? std::min(ctx, (trained + 63) / 64 * 64) : ctx;
+  const int64_t ctx = (context + 63) / 64 * 64, base = trained > 0 ? std::min({ctx, (trained + 63) / 64 * 64, kPoolAutoContext}) : ctx;
   return std::max(ctx, static_cast<int64_t>(std::min(slots, 4)) * base);
 }
 

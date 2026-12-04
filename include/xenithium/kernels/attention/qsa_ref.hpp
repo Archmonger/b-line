@@ -1,6 +1,7 @@
 // Xenithium · QSA constants, rotary table and the host reference (host-only: no SYCL). The
 // semantics are in qsa.hpp. Built with precise floating point (xenithium_pack): the rotary table
 // and the 8-bit KV codes must round like IEEE.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -60,6 +61,15 @@ QsaYarnBounds qsa_yarn_bounds(int rot_dim, double theta, int64_t orig, double be
 QsaYarn qsa_yarn_for(int64_t context, int64_t trained);
 std::vector<uint16_t> qsa_rope_table(int64_t positions, int rot_dim, double theta, const QsaYarn &y);
 inline constexpr int kQsaRopeRow = kQsaRot;  // bf16 per position
+// The rope row the prep kernel takes (host and kernel share this): `row` >= 0 and rows set: rows[row]; else the table row pos + rdelta.
+template <class T>
+constexpr const T *qsa_prep_rope_row(const T *table, int rdelta, const T *rows, int row, int pos) {
+  return rows && row >= 0 ? rows + static_cast<size_t>(row) * kQsaRopeRow : table + static_cast<size_t>(pos + rdelta) * kQsaRopeRow;
+}
+// The call row whose rope row a compressed key of block b takes (the block's first token), -1 when that token is before the
+// call (pos0 = the segment's first position, rbase = its first row): the table row b x 4 + rdelta then.
+constexpr int qsa_key_rope_row(int b, int pos0, int rbase) { return b * kQsaCompress >= pos0 ? rbase + b * kQsaCompress - pos0 : -1; }
+
 
 // ---- host reference ----------------------------------------------------------------------------
 // gemma RMSNorm then NeoX rope over the first 64 dims, on bf16 values; out bf16 values.
@@ -69,6 +79,22 @@ void qsa_ref_i8(const float *x, int n, int8_t *codes, float *scale);
 // int8-v4's V row (qsa.hpp), 256 values: per group of kQsaV4Group dims a bf16 scale s = bf16(amax / 7) (bits in scales[g]),
 // codes = rne(x (1 / s)) clamped to +-7 (both divisions IEEE); an all-zero group: s = 0, codes 0.
 void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales);
+// ---- QAT NVFP4 K / V (qwen4_moe: the model was trained with this fake-quant on post-norm, post-RoPE K and V; vLLM
+// qsa_nvfp4.py _store_qat_row, SGLang applies the same round-trip to a BF16 cache) ----
+// Per 16 values: scale = e4m3(clamp(amax x (1 / 6), 2^-9, 448)) (RNE; a non-finite amax: the NaN byte 0x7F, codes against 448), code =
+// how many of the thresholds {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5} x scale |x| passes (> at 0.25 / 1.25 / 2.5 / 5, >= at
+// 0.75 / 1.75 / 3.5: round to the nearest E2M1 magnitude {0, .5, 1, 1.5, 2, 3, 4, 6}, ties to the even code), sign in
+// bit 3; two codes per byte (the even value in the low nibble), then the n / 16 scale bytes.
+inline constexpr int kQsaFp4Group = 16;
+uint8_t qsa_e4m3_bits(float v);   // RNE, v in [2^-9, 448] (subnormals below 2^-6), the IEEE fp32 of the code exact
+float qsa_e4m3_value(uint8_t b);  // 0x7F / 0xFF: NaN
+// x [n] (n % 16 == 0) -> codes [n / 2] (packed) + scales [n / 16]
+void qsa_ref_nvfp4(const float *x, int n, uint8_t *codes, uint8_t *scales);
+// the dequantised values: sign x {0, .5, 1, 1.5, 2, 3, 4, 6}[code] x scale (exact in bf16: <= 7 significant bits)
+void qsa_ref_nvfp4_dequant(const uint8_t *codes, const uint8_t *scales, int n, float *out);
+// x -> its QAT value (quantise then dequantise), in place allowed
+void qsa_ref_fp4_roundtrip(const float *x, int n, float *out);
+
 // Compressed key of a block from its 4 raw keys (bf16 values [4][128]), rope row of its first token.
 void qsa_ref_compress(const float *raw4, const float *w, const uint16_t *rope_row, float eps, float *kc);
 // Block score: sum_h relu(iq_h . kc) / sqrt(128); iq [4][128].

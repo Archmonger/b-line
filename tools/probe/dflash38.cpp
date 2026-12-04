@@ -9,6 +9,7 @@
 // dflash_after_commit from the token after the kept rows. Gate: the tokens == plain greedy's, every prompt.
 // Reports tokens per verify step, the accepted-rows histogram, per-position acceptance, ms per token plain vs spec, the
 // verify and the draft ms per step.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -80,7 +81,7 @@ struct Q38Target final : DfCheckTarget {
 }  // namespace
 
 int cmd_dflash38(const std::string &model, const std::string &dflash, const std::string &ppl, int prompt_len, int prompts, int generate, int depth, int64_t context,
-                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift) {
+                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift, int tap) {
   if (model.empty() || dflash.empty() || ppl.empty() || depth < 1 || depth > 7) {
     std::fprintf(stderr, "dflash: --model DIR --dflash DIR --ppl F are required; --depth 1..7\n");
     return 2;
@@ -121,6 +122,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;
@@ -136,6 +138,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.dflash_tree_seqs = g_dflash_tree_seqs;
   if (g_dflash_tree_temp > 0) mo.dflash_tree_temp = g_dflash_tree_temp;
   mo.dflash_feat_shift = shift;
+  mo.dflash_feat_tap = tap;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
   if (!hot_rank.empty()) {
     const auto c = q38::Config::parse(xenithium::model::ModelConfig::load(model));

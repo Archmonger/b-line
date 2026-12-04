@@ -2,6 +2,7 @@
 // silu + up GEMM + gate mix in another. Same rounding points as the unfused kernels in hc.cpp;
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within
 // the mixer bound of the host reference rather than bit-equal to the SYCL path.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <stdexcept>
 #include <type_traits>
 #include <sycl/ext/intel/esimd.hpp>
@@ -47,7 +48,7 @@ class HcUpMix;
 // meet in SLM and are summed in part order by every item (all items get the same rrms).
 // Pass 2 recomputes the combined values from the untouched residual (identical bits), stores
 // them and the normalised stream. Nothing is read back after being written.
-// For hidden 2560 (PER = 320 values per item) norm_reg keeps the combined values in registers
+// For hidden 2560 (PER = 320 values per item) and 2048 (qwen4_moe, PER = 256) norm_reg keeps the combined values in registers
 // between the passes and loads the norm weights before the barrier: the same arithmetic in the same order
 // (bit-identical), one load round less.
 template <bool COMBINE, int PER>
@@ -532,6 +533,9 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
   if (s.hidden == 2560)  // 320 values per item in registers
     return block ? norm_reg<true, 320>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 320>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
+  if (s.hidden == 2048)  // qwen4_moe: 256 values per item in registers (the same arithmetic as norm_fast, bit-identical)
+    return block ? norm_reg<true, 256>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
+                 : norm_reg<false, 256>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
   return block ? norm_fast<true>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                : norm_fast<false>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
 }

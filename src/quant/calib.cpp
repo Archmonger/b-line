@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/quant/calib.hpp"
 
 #include <algorithm>
@@ -350,7 +351,8 @@ CalibSet build_calib(const std::vector<CalibSource> &mix, const std::string &mod
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(model_dir, err)) fail("tokenizer: " + err);
-  const auto fmt = text::open_chat_format("qwen38");
+  // the checkpoint's family's built-in renderer (qwen38, or Qwen4's for a qwen4_moe checkpoint)
+  const auto fmt = text::open_chat_format("qwen38", model_dir, "builtin");
   if (!fmt) fail("no chat format for qwen38");
   const int32_t eos = tok.token_id("<|endoftext|>");
   if (eos < 0) fail("tokenizer has no <|endoftext|>");

@@ -1,0 +1,35 @@
+{
+ "label": "on",
+ "name": "on-code-greedy-r2",
+ "request_sent_utc": "2026-12-04T14:49:55.646064Z",
+ "request": {
+  "model": "qwen4-35b-a3b",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a complete, production-quality Python module ttl_cache.py that implements a thread-safe LRU cache with per-entry time-to-live expiry. Include: a TTLCache class (get, set, delete, clear, __len__, __contains__, stats), a cached(maxsize, ttl) decorator for functions, type hints and docstrings everywhere, and then a full pytest test file covering expiry, eviction order, thread safety and the decorator. Output only code."
+   }
+  ],
+  "max_tokens": 512,
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "temperature": 0.0,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "completion_tokens": 512,
+ "prompt_tokens": 114,
+ "finish_reason": "length",
+ "ttft_s": 0.0356,
+ "decode_s": 1.2021,
+ "total_s": 1.2377,
+ "decode_tok_s": 425.9,
+ "decode_tok_s_excl_first": 425.1,
+ "end_to_end_tok_s": 413.7,
+ "content_chunks": 100,
+ "case": "code-greedy",
+ "repeat": 2
+}

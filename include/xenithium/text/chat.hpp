@@ -2,6 +2,7 @@
 // and the parser that turns generated text back into reasoning, content and tool calls.
 // The server and the core are written only against this interface; each arch provides its
 // implementation (src/arch/<id>/chat.cpp) and one line in text:open_chat_format.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <memory>
@@ -9,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/text/tokenizer.hpp"  // TextSpan
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::text {
@@ -29,6 +31,13 @@ struct ChatOptions {
   // The server has image input: image_url content parts render as the template's image placeholder (one per
   // image, in message order); false = they are refused (400).
   bool images = false;
+  // Qwen4: "high" and an unset effort render as xhigh.
+  // The thinking-budget table still keys on the word the client sent.
+  // Server: --effort-raise 1 / XEN_EFFORT_RAISE=1.
+  bool effort_raise = false;
+  // not null = a format that knows its reference tokenization (Qwen4: encoding_qwen4.py's segments) fills the
+  // rendered text's spans here (Tokenizer::encode_spans); left empty = tokenize the text flat (Tokenizer::encode).
+  std::vector<TextSpan> *spans = nullptr;
 };
 
 // One piece of parsed output, in order.
@@ -81,6 +90,17 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
+  // The reasoning effort the template sees for the request's (nullptr = unset): the format's aliases resolved (Qwen4:
+  // none -> off, minimal -> low, medium -> high, max / ultra -> xhigh), else the value itself. `store` may hold the
+  // result.
+  virtual const json::Value *effort_alias(const json::Value *effort, json::Value &store) const {
+    (void)store;
+    return effort;
+  }
+  // The effort the template is rendered with for this request: effort_alias(opt.reasoning_effort), and (Qwen4) an explicit
+  // enable_thinking=false wins over any non-off effort (some clients, Open WebUI among them, send
+  // reasoning_effort=minimal together with enable_thinking=false; that pair was a 400 "Conflicting thinking settings").
+  virtual const json::Value *effort_for(const ChatOptions &opt, json::Value &store) const { return effort_alias(opt.reasoning_effort, store); }
 };
 
 // The chat format of an arch id (model:Arch:id); nullptr when the arch has none. Its renderer is the arch's

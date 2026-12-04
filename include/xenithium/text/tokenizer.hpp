@@ -9,6 +9,7 @@
 // piece, BPE over characters (a character outside the vocab = its bytes' <0xXX> tokens).
 // The gate is id equality on a golden corpus per pipeline
 // (tests/test_tokenizer.cpp; tests/data/tokenizer_golden.json, tokenizer_golden_sp.json).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -19,6 +20,14 @@
 #include <vector>
 
 namespace xenithium::text {
+
+// one span of a rendered chat prompt, from `begin` to the next span's begin (the last: to the end). special = the
+// format's scaffold (control tokens are parsed there); false = request data (system / user / tool text, reasoning, tool
+// schemas and calls), where special-looking text is ordinary text. Filled by ChatFormat::render (ChatOptions::spans).
+struct TextSpan {
+  size_t begin = 0;
+  bool special = true;
+};
 
 // UTF-8 at s[i]: complete (len = its byte count), incomplete (a valid prefix cut by the end
 // of s; len = bytes present) or invalid (len = 1).
@@ -32,25 +41,38 @@ class Tokenizer {
   Tokenizer(const Tokenizer &) = delete;
   Tokenizer &operator=(const Tokenizer &) = delete;
 
-  // Reads `<model_dir>/tokenizer.json. false + err on anything it does not implement.
+  // Reads `<model_dir>/tokenizer.json` (or, when the root has none, `<model_dir>/tokenizer-compat/tokenizer.json`: Qwen4's
+  // layout). false + err on anything it does not implement.
   bool load(const std::string &model_dir, std::string &err);
 
   // Text -> ids, without adding special tokens (no BOS: the
   // template carries the markers). Special and added tokens in the text are parsed as tokens.
   // Thread-safe.
   std::vector<int32_t> encode(std::string_view text) const;
+  // text -> ids with no added-token matching at all: special-looking text ("<think>", "<|im_end|>") stays ordinary
+  // bytes (the Qwen4 reference encoder's data segments: tiktoken disallowed_special=()). Byte-level pipelines only (a
+  // SentencePiece-style pipeline treats the text as its first piece).
+  std::vector<int32_t> encode_plain(std::string_view text) const;
+  // a rendered prompt tokenized span by span, as the Qwen4 reference encoder does (encoding_qwen4.py: each segment
+  // on its own, so no BPE piece crosses a span boundary): a special span with encode(), a data span with encode_plain().
+  // Empty spans or spans that are not ascending inside the text: encode(text) (the flat form). A data span after the first
+  // takes no leading-space prefix (SentencePiece-style pipelines; byte-level BPE ignores it).
+  std::vector<int32_t> encode_spans(std::string_view text, const std::vector<TextSpan> &spans) const;
 
   // Ids the tokenizer knows: max id + 1 (added tokens included). The model's vocabulary
   // (lm_head rows) may be larger; ids in between decode to nothing.
   int32_t vocab_size() const;
   // Appends the token's raw bytes (byte-level mapping undone; may be a partial UTF-8
-  // sequence). skip_special: special tokens append nothing. Unknown ids append nothing.
+  // sequence). skip_special: special tokens append nothing, except the chat markup the output parsers read (<think>,
+  // </think>, <tool_call>, </tool_call>, <tool_response>, </tool_response>: is_markup). Unknown ids append nothing.
   void decode_piece(int32_t id, std::string &out, bool skip_special) const;
   // Whole sequence, invalid UTF-8 replaced by U+FFFD (errors="replace").
   std::string decode(const std::vector<int32_t> &ids, bool skip_special) const;
   // The id of a token's text (a vocabulary entry or an added token), -1 when absent.
   int32_t token_id(std::string_view token) const;
   bool is_special(int32_t id) const;
+  // A special token the decode keeps under skip_special: the chat markup above (Qwen4 marks it special, Qwen3.8 does not).
+  bool is_markup(int32_t id) const;
   // SentencePiece-style: true; then byte_value(id) is the byte of a <0xXX> token (-1 for any other id) and the
   // decode drops one leading ' ' of the whole text when strips_leading_space.
   bool byte_fallback() const;
