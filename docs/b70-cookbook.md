@@ -105,6 +105,8 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 The drafter's repository publishes no licence yet; read [drafting.md](drafting.md) before you use or share it.
 
+For answer quality (reasoning effort `xhigh`, thinking budget), see [qwen4-best-answers.md](qwen4-best-answers.md).
+
 ### 5. Bake the 4-bit model (CPU only)
 
 ```bash
