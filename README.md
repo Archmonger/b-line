@@ -1,5 +1,38 @@
-<div align="center">
+# Xenithium
 
+> **Unofficial modified copy.** This branch is Xenithium by Niluthon (upstream commit `8cabdb1e`) with changes for
+> Qwen4-35B-A3B and Intel Arc Pro B70 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
+> the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md); the Qwen4 port:
+> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The section
+> below ("Qwen4-35B-A3B on Intel Arc Pro B70") is ours; the rest of this README is upstream's, unchanged.
+
+## Qwen4-35B-A3B on Intel Arc Pro B70 (this fork)
+
+**Credit:** Xenithium is Niluthon's engine (Apache-2.0); this repository is our Qwen4 port and patches on it. The
+DFlash2 drafter is RadixArk's ([Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2); not
+included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). No weights are shipped.
+
+| | 2 cards | 1 card |
+|---|---:|---:|
+| 1 user, decode | 439-443 tok/s | 334 tok/s |
+| 16 users at once, total | 1,122 tok/s | 773 tok/s |
+| longest prompt tested | 1M tokens | 192K tokens |
+| 1 user, drafter off / on (one card, 18 runs, same text) | | 141 / 322 tok/s (median) |
+
+4-bit experts, int8 dense weights, int8 / int4 KV cache, 16 slots, 1M context, vision on, measured 4 Dec 2026 on
+2 x Arc Pro B70 with Intel compute-runtime 26.44.
+
+- [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits.
+- [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
+  acceptance, numbers with it on and off, its licence status and download.
+- [proof/PROOF.md](proof/PROOF.md): the one-card numbers with raw stream logs and a script to recompute them.
+- [scripts/b70/](scripts/b70): the cookbook's scripts. [UPDATES.md](UPDATES.md): later results, newest first.
+
+![Qwen4-35B-A3B on ONE Intel Arc Pro B70](proof/proof.png)
+
+---
+
+<div align="center">
 
 <h1>
     <img src="media/logo.svg" alt="Xenithium" width="420" />

@@ -1,11 +1,16 @@
 // xenithium-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
-// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4]
+// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--act-bits 8|16] [--natives required|optional]
 // DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
+// The RTN flow (Qwen4-35B-A3B: `rtn` then assemble, no `tune`): --act-bits 16 (RTN experts were not tuned for int8
+// activations: decode keeps bf16 ones) and --natives optional (no native/ yet: run `pack-native --model DIR --out
+// DIR/native` on the assembled directory, or the engine packs the experts at load). A source tokenizer-compat/ folder
+// (Qwen4: the HF tokenizer.json and the Jinja chat template live only there) is copied too.
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
 // (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
 // Checks first that every layer's expert export and native blobs are there.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -35,13 +40,22 @@ int cmd_assemble(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored"), out = a.str("out"), ple = a.str("ple");
   if (out.empty() || ple.empty()) throw std::runtime_error("--out and --ple are required");
   const auto ck = m::Checkpoint::open(src);
+  const int act_bits = static_cast<int>(a.num("act-bits", 8));
+  if (act_bits != 8 && act_bits != 16) throw std::runtime_error("assemble: --act-bits 8 (AutoRound W4A8 tune) or 16 (RTN / W4A16)");
+  const std::string natives = a.str("natives", "required");
+  if (natives != "required" && natives != "optional") throw std::runtime_error("assemble: --natives required|optional");
   int layers = 0;
   while (ck.find("model.language_model.layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  int missing_natives = 0;
   for (int l = 0; l < layers; ++l) {
     char e[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
-    if (!fs::exists(out + e) || !fs::exists(out + n)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+    if (!fs::exists(out + e)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+    if (!fs::exists(out + n)) {
+      if (natives == "required") throw std::runtime_error("assemble: layer " + std::to_string(l) + " has no native blobs (" + out + n + "; --natives optional for the RTN flow)");
+      ++missing_natives;
+    }
   }
   // the PLE files
   std::vector<std::string> ples;
@@ -91,10 +105,11 @@ int cmd_assemble(const Args &a) {
   if (close == std::string::npos) throw std::runtime_error("assemble: config.json is not an object");
   const std::string qc = std::string() +
       ",\n  \"quantization_config\": {\"quant_method\": \"auto-round\", \"bits\": 4, \"group_size\": 128, \"sym\": true, \"data_type\": \"int\", "
-      "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 8, \"act_group_size\": 128, \"act_dynamic\": true, "
-      "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
+      "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": " + std::to_string(act_bits) + ", \"act_group_size\": 128, \"act_dynamic\": true, "
+      "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"" + (act_bits == 8 ? "round-64" : "rtn") + "\", " +
       std::string(a.num("rotate", 0) != 0 ? "\"xenithium_rotation\": \"hadamard-x128-h64\", " : "") +
-      "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
+      "\"xenithium_note\": \"routed experts only (W4 g128 sym, " + (act_bits == 8 ? "AutoRound tuned for A8 activations" : "RTN, bf16 activations") +
+      "); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
   // the PLE rows are int8 now: text_config.ple_embedding_dtype (absent in a BF16 source)
   {
     const size_t tc = cfg.find("\"text_config\"");
@@ -117,12 +132,21 @@ int cmd_assemble(const Args &a) {
   int copied = 0;
   for (const auto &f : fs::directory_iterator(src)) {
     const std::string nm = f.path().filename().string();
+    if (f.is_directory() && nm == "tokenizer-compat") {  // Qwen4: tokenizer.json + chat_template.jinja (the engine looks there too)
+      fs::create_directories(fs::path(out) / nm);
+      fs::copy(f.path(), fs::path(out) / nm, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+      ++copied;
+      continue;
+    }
     if (!f.is_regular_file() || f.path().extension() == ".safetensors" || nm == "model.safetensors.index.json" || nm == "config.json") continue;
     fs::copy_file(f.path(), fs::path(out) / nm, fs::copy_options::overwrite_existing);
     ++copied;
   }
-  std::printf("assembled %s: %d layers of experts, %zu PLE files, %zu trunk tensors (%.2f GiB) in %d files, config + %d other files\n", out.c_str(),
-              layers, ples.size(), trunk.size(), static_cast<double>(trunk_bytes) / (1ull << 30), file, copied);
+  std::printf("assembled %s: %d layers of experts, %zu PLE files, %zu trunk tensors (%.2f GiB) in %d files, config (act_bits %d) + %d other files\n",
+              out.c_str(), layers, ples.size(), trunk.size(), static_cast<double>(trunk_bytes) / (1ull << 30), file, act_bits, copied);
+  if (missing_natives)
+    std::printf("no native blobs for %d layer(s): run xenithium-bake pack-native --model %s --out %s/native (or the engine packs at load)\n", missing_natives,
+                out.c_str(), out.c_str());
   return 0;
 }
 

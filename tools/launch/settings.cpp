@@ -1,4 +1,5 @@
 // The launcher's settings catalog, env files, validation and model scan.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "settings.hpp"
 
 #include <dirent.h>
@@ -1089,6 +1090,22 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (1): + bit-equality of prompt reading with generation.\n"
        "Takes (1): - a little prompt reading speed."},
+      {"XEN_PLE_RESIDENT",
+       "qwen38 / Qwen4: the PLE (engram) n-gram table copied into host RAM at load instead of read per step from its files through the page cache.\n"
+       "\n"
+       "`empty` / `0`  read in place (the default)\n"
+       "`1` / `on`  resident (the Qwen4-35B-A3B preset: its int8-row table is 21.1 GB)\n"
+       "\n"
+       "Gives (1): + no file reads per step (a step's 16 rows per token are memory copies).\n"
+       "Takes (1): - the table's size in host RAM and a few seconds at load; refused below the table + 8 GiB of MemAvailable."},
+      {"XEN_KV_FP4_QAT",
+       "Qwen4 (qwen4_moe) numerics switch: K and V of the attention layers pass the NVFP4 quantise-dequantise the model was trained with (QAT: E2M1 values, one "
+       "E4M3 scale per 16) before the KV store (any `XEN_KV`), as SGLang serves Qwen4.\n"
+       "\n"
+       "`empty`  off (the default until an A/B on the cards)\n"
+       "`1`  on; refused on a qwen4_exp checkpoint\n"
+       "\n"
+       "Output: a small numerics change towards the trained model."},
       {"XEN_DEC_PROFILE",
        "qwen38 diagnostic: GPU clock stamps around every module of the generation step. The log gets one line of times per module every 512 steps.\n"
        "\n"
@@ -1353,6 +1370,14 @@ const char *brief_of(std::string_view key) {
        "`empty`  2 (the default)\n"
        "\n"
        "More: + fewer repacks per prompt call; - VRAM (one repacked matrix per slot)."},
+      {"XEN_UNCOMPRESSED",
+       "Which device memory the server asks the driver to keep uncompressed. The driver may compress device memory (compute runtime 26.35 and 26.44 do on cards with peer access under Linux 7.2.7 and later); the mailboxes the other cards store into and load from must not be compressed, the rest may be.\n"
+       "\n"
+       "`empty`  the mailboxes (the default; `peer` is the same)\n"
+       "`all`  every device allocation the engine makes through Level Zero\n"
+       "`none`  none, the mailboxes included (the driver's choice everywhere)\n"
+       "\n"
+       "Output: the same. `none` relies on each mailbox's IPC export, which has the runtime decompress it. A test switch: compressed against uncompressed memory."},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2133,6 +2158,20 @@ std::vector<Spec> schema() {
     s.names = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
   }
   {
+    auto &s = add("XEN_PLE_RESIDENT", "PLE table in host RAM", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "0", "1", "on"};
+    s.names = {{"", "off (read in place)"}, {"0", "off"}, {"1", "1 (resident)"}, {"on", "on (resident)"}};
+  }
+  {
+    auto &s = add("XEN_KV_FP4_QAT", "QAT FP4 K / V round trip (Qwen4)", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "1"};
+    s.names = {{"", "off (default)"}, {"1", "1 (as trained)"}};
+  }
+  {
     auto &s = add("XEN_DEC_PROFILE", "Decode profile", dg, Kind::Bool);
     s.diag = true;
     s.scope = Scope::Qwen38;
@@ -2348,6 +2387,12 @@ std::vector<Spec> schema() {
     s.lo = 1;
     s.hi = 512;
     s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_UNCOMPRESSED", "Uncompressed device memory", dg, Kind::Choice);
+    s.diag = true;
+    s.choices = {"", "peer", "all", "none"};
+    s.names = {{"", "mailboxes (default)"}, {"peer", "mailboxes"}, {"all", "all device memory"}, {"none", "none (driver's choice)"}};
   }
   return v;
 }

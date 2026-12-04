@@ -7,6 +7,7 @@
 // by an ulp, so outputs get the bound of the other step gates (2 bf16 ulps of max(|ref|, row
 // rms), <= 1 % of elements off). Routing must equal the reference exactly; two cards must agree
 // bit for bit; repeated steps must be bit-identical.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1969,6 +1970,20 @@ int main() {
       test_a8(f, a8p, "model dims, TP");
       a8p.s.rot = true;
       test_a8(f, a8p, "model dims, TP, rotated");
+    }
+    {  // Qwen4-35B-A3B (qwen4_moe): h 2048, inter / shared inter 512, 256 experts, top-8 (the route's 32-key, not
+       // "full" instance: 256 < 512 experts), expert TP on two cards (256 columns per card) as served
+      const Model q4 = make_model(2048, 512, 512, 256, 8, 12, 17u);
+      test_one(f, q4, "qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
+      test_wide(f, q4, "qwen4 dims");
+      Model tp = q4;
+      tp.s.tp = true;
+      test_one(f, tp, "qwen4 dims, TP");
+      if (two) {
+        test_cards(f, q4, "qwen4 dims");
+        test_cards(f, tp, "qwen4 dims, TP");
+      }
+      for (int M : {1, 37, 300}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
     }
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});

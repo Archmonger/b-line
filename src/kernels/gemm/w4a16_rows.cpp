@@ -22,6 +22,7 @@
 // GLU (w4a16_gemm_pf_swiglu): the matrix is [gate | up] (n = 2 x n_half); a column block holds NT / 2 gate
 // tiles and the NT / 2 up tiles of the same columns, so its epilogue writes h = swiglu(gate, up) in bf16 (the swiglu
 // kernel's rounding points) instead of both fp32 halves. Each column's sums are the plain kernel's, bit for bit.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <atomic>
 #include <cstdlib>
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -38,6 +40,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/tile/rot_quant.hpp"  // rot_block<128> (w4_rotate_rows)
 
 namespace xenithium::kernels {
 namespace {
@@ -1205,6 +1208,73 @@ const uint16_t *w4_affine(const uint8_t *w_packed) {
   return it == g_aff.end() ? nullptr : it->second;
 }
 
+// the rotated-matrix registry and the rotation scratch (w4a16_gemm.hpp w4_set_rotated). Here in the xl
+// library with the other registries: the decode GEMMs (kernels library) and the many-row GEMMs below both read them.
+namespace {
+std::mutex g_rot_mu;
+std::unordered_set<const uint8_t *> g_rot;
+std::atomic<bool> g_rot_any{false};  // the decode GEMMs ask on every call: no lock while nothing is registered
+struct RotScr {
+  bf16 *p = nullptr;
+  size_t elems = 0;
+};
+std::unordered_map<sycl::device, RotScr> g_rots;
+class W4RotRows;
+}  // namespace
+
+void w4_set_rotated(const uint8_t *w_packed) {
+  std::lock_guard<std::mutex> lock(g_rot_mu);
+  g_rot.insert(w_packed);
+  g_rot_any.store(true, std::memory_order_release);
+}
+
+void w4_clear_rotated(const uint8_t *w_packed) {
+  std::lock_guard<std::mutex> lock(g_rot_mu);
+  g_rot.erase(w_packed);
+  g_rot_any.store(!g_rot.empty(), std::memory_order_release);
+}
+
+bool w4_rotated(const uint8_t *w_packed) {
+  if (!g_rot_any.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(g_rot_mu);
+  return g_rot.count(w_packed) != 0;
+}
+
+void w4_rot_reserve(sycl::queue &q, int max_rows, int max_k) {
+  if (max_rows < 1 || max_k < kW4RotBlock || max_k % kW4RotBlock) throw std::invalid_argument("w4_rot_reserve: rows >= 1, k a multiple of 128");
+  const size_t need = static_cast<size_t>(max_rows) * static_cast<size_t>(max_k);
+  std::lock_guard<std::mutex> lock(g_rot_mu);
+  RotScr &sc = g_rots[q.get_device()];
+  if (sc.elems >= need) return;
+  // grows only before the first use (a recorded graph holds the pointer): the old buffer is idle then
+  if (sc.p) sycl::free(sc.p, q);
+  sc.p = sycl::malloc_device<bf16>(need, q);
+  if (!sc.p) throw std::runtime_error("w4_rot_reserve: device allocation failed");
+  sc.elems = need;
+}
+
+bf16 *w4_rot_scratch(sycl::queue &q, int rows, int k) {
+  std::lock_guard<std::mutex> lock(g_rot_mu);
+  const auto it = g_rots.find(q.get_device());
+  if (it == g_rots.end() || static_cast<size_t>(rows) * static_cast<size_t>(k) > it->second.elems)
+    throw std::logic_error("w4 rotated matrix: no rotation scratch of " + std::to_string(rows) + " x " + std::to_string(k) + " on this device (w4_rot_reserve)");
+  return it->second.p;
+}
+
+sycl::event w4_rotate_rows(sycl::queue &q, int rows, int k, int lda, const bf16 *a, bf16 *dst) {
+  if (rows < 1 || k < kW4RotBlock || k % kW4RotBlock || lda < k || !a || !dst) throw std::invalid_argument("w4_rotate_rows: rows >= 1, k % 128 == 0, lda >= k");
+  constexpr int N = kW4RotBlock;
+  const size_t nb = static_cast<size_t>(k / N), items = static_cast<size_t>(rows) * nb;
+  // one item per (row, 128-block): rot_block's butterflies, 1 / sqrt(128) and bf16 rounding (the decode GEMM's in-register
+  // rotation is the same function: the same bits)
+  return q.parallel_for<W4RotRows>(sycl::range<1>(items), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    const size_t r = id[0] / nb, b = id[0] % nb;
+    esimd::simd<float, N> v = esimd::block_load<bf16, N>(a + r * static_cast<size_t>(lda) + b * N);
+    rot_block<N>(v);
+    esimd::block_store<bf16, N>(dst + r * static_cast<size_t>(k) + b * N, esimd::simd<bf16, N>(v));
+  });
+}
+
 sycl::event w4aff_rowsum(sycl::queue &q, const bf16 *a, int lda, int m, int k, float *asum, int lds) {
   if (m < 1 || k % kW4AffGroup || lda < k || (lda * 2) % 16 || lds < (m + 15) / 16 * 16) throw std::invalid_argument("w4aff_rowsum: shape");
   return aff_rowsum(q, a, lda, m, k, asum, lds);
@@ -1286,13 +1356,19 @@ sycl::event w4a16_gemm_pf(sycl::queue &q, int m, const bf16 *a, int lda, const u
     throw std::invalid_argument("w4a16_gemm_pf: shape (n % 16, k % 128, lda >= k with a 16-byte pitch of >= 64 bytes)");
   Args A{a, lda, m, n, k, w_packed, scales, c, ldc};
   if (codes_only_h(q.get_device(), a, lda, k)) {  // an input without bf16 values: only W4A8 with its codes reads it
-    if (!g_a8.on || g_a8.keep.count(w_packed) || w4_zero_points(w_packed))
+    if (!g_a8.on || g_a8.keep.count(w_packed) || w4_zero_points(w_packed) || w4_rotated(w_packed))
       throw std::logic_error("w4a16_gemm_pf: an input written as codes only (w4a16_pf_set_h_codes_only / w4a16_pf_a8_input) read off the W4A8 path");
     return w4a8_pf(q, A, false);
   }
   // a short call on the decode GEMM (W4A16 numerics, decode's k split; the call's A8 codes unused)
   if (g_short_gemm && m <= g_short_rows.load(std::memory_order_relaxed) && lda == k && ldc == n && !w4_zero_points(w_packed))
-    return g_short_gemm(q, m, a, w_packed, scales, c, n, k, 0);
+    return g_short_gemm(q, m, a, w_packed, scales, c, n, k, 0);  // (a rotated matrix: that GEMM rotates A itself)
+  if (w4_rotated(w_packed)) {  // A' = bf16(H128 a) into the device's scratch, then the plain body on A'
+    bf16 *ar = w4_rot_scratch(q, m, k);
+    w4_rotate_rows(q, m, k, lda, a, ar);
+    A.a = ar;
+    A.lda = k;
+  }
   if (const uint8_t *z = w4_zero_points(w_packed)) {  // int4 g32 + zero points: the dequantised mode always
     A.z = z;
     return launch_dq<false, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
@@ -1316,6 +1392,7 @@ sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const bf16 *a, int lda, 
   if (h && m > 0) hin_drop(q.get_device(), h, m, ldh);  // h's rows are rewritten; codes registered for them die
   if (m < 1 || n_half % kW || k % kG || lda < k || ldh < n_half || (lda * 2) % 16 || lda * 2 < 64)
     throw std::invalid_argument("w4a16_gemm_pf_swiglu: shape (n_half % 16, k % 128, lda >= k with a 16-byte pitch of >= 64 bytes)");
+  if (w4_rotated(w_packed)) throw std::logic_error("w4a16_gemm_pf_swiglu: a rotated matrix (w4_set_rotated) has no swiglu form");
   if (codes_only_h(q.get_device(), a, lda, k)) {  // an input without bf16 values: only W4A8 with its codes reads it
     if (!g_a8.on || g_a8.keep.count(w_packed) || w4_zero_points(w_packed) || w4_affine(w_packed))
       throw std::logic_error("w4a16_gemm_pf_swiglu: an input written as codes only (w4a16_pf_a8_input) read off the W4A8 path");

@@ -4,6 +4,7 @@
 // message where the case asks for it).
 // parser: every model output parsed to the golden's non-streaming reasoning / content /
 // tool calls, fed whole, one byte at a time and in random chunks (all identical).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -397,6 +398,96 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Qwen4-35B-A3B (qwen4_moe under arch qwen38; tests/data/qwen4 = its config.json + tokenizer-compat/): the format is
+  // picked from config.json's model_type, both renderers - the built-in one (template_qwen4.cpp) and the checkpoint's own
+  // Jinja template, found under tokenizer-compat/ - byte-equal to the Python jinja2 golden (tests/data/chat_golden_qwen4.json,
+  // tests/data/qwen4/gen_chat_golden_qwen4.py), the effort aliases, and the shared parser on Qwen4's compact outputs.
+  size_t q4_render = 0, q4_parser = 0;
+  {
+    const std::string dir = default_golden("qwen4");
+    std::string note_b, note_j;
+    auto nat = text::open_chat_format("qwen38", dir, "builtin", &note_b);
+    auto jin = text::open_chat_format("qwen38", dir, "auto", &note_j);
+    json::Value q4;
+    if (check(nat && jin && note_j.find("Jinja") != std::string::npos, "qwen4: built-in and Jinja formats (" + note_j + ")") &&
+        load_golden(default_golden("chat_golden_qwen4.json"), q4)) {
+      std::printf("chat: qwen4: %s\n", note_j.c_str());
+      for (const auto &c : q4.get_array("render")->arr) {
+        // deliberate deviation from the checkpoint's template: enable_thinking=false + effort low is the template's
+        // "Conflicting thinking settings" error, here enable_thinking=false wins (covered by the check below)
+        if (*c.get_string("name") == "err-conflict-off") continue;
+        render_case(*nat, c);
+        json::Value cc = c;
+        cc.set("name", json::Value::string("jinja-qwen4/" + *c.get_string("name")));
+        render_case(*jin, cc);
+        ++q4_render;
+      }
+      for (const auto &c : q4.get_array("parser")->arr) {
+        parser_case(*nat, c);
+        ++q4_parser;
+      }
+      json::Value store;
+      const json::Value none = json::Value::string("none"), med = json::Value::string("Medium"), bogus = json::Value::string("bogus"), n = json::Value::integer(1);
+      // the JSON false / 0 as well (the server's thinking switch reads them as off): off, not a 400
+      const json::Value bfalse = json::Value::boolean(false), zero = json::Value::integer(0);
+      check(nat->effort_alias(&bfalse, store)->str == "off" && nat->effort_alias(&zero, store)->str == "off" &&
+                jin->effort_alias(&bfalse, store)->str == "off",
+            "qwen4: effort false / 0 (JSON) -> off");
+      check(nat->effort_alias(&none, store)->str == "off" && nat->effort_alias(&med, store)->str == "high" &&
+                nat->effort_alias(&bogus, store) == &bogus && nat->effort_alias(&n, store) == &n && nat->effort_alias(nullptr, store) == nullptr &&
+                jin->effort_alias(&none, store)->str == "off",
+            "qwen4: effort aliases (none -> off, medium -> high; others as sent)");
+      // an explicit enable_thinking=false wins over every effort word (some clients, Open WebUI among them, send
+      // reasoning_effort=minimal with it; that pair was a 400 "Conflicting thinking settings"): each renders as off, byte-equal
+      // to effort off, in both renderers. Effort off / none with enable_thinking=true stays off (the server maps it first);
+      // a bogus effort string is still a 400.
+      {
+        json::Value msgs;
+        std::string perr;
+        json::parse("[{\"role\":\"user\",\"content\":\"hi\"}]", msgs, &perr);
+        auto render_with = [&](const text::ChatFormat &f, const char *effort, text::Flag think, std::string &out_s, std::string &err_s) {
+          json::Value ev = json::Value::string(effort);
+          text::ChatOptions o;
+          o.enable_thinking = think;
+          o.reasoning_effort = effort[0] ? &ev : nullptr;
+          return f.render(msgs, nullptr, o, out_s, err_s);
+        };
+        bool all_ok = true;
+        std::string ref, e0;
+        all_ok = render_with(*nat, "off", text::Flag::no, ref, e0) && ref.find("Reasoning effort is set to off.") != std::string::npos;
+        for (const char *eff : {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "Minimal", " LOW "}) {
+          for (const text::ChatFormat *f : {nat.get(), jin.get()}) {
+            std::string o1, e1;
+            const bool ok = render_with(*f, eff, text::Flag::no, o1, e1);
+            if (!ok || o1 != ref) {
+              std::printf("    enable_thinking=false + effort '%s': %s\n", eff, ok ? "prompt differs from effort off" : e1.c_str());
+              all_ok = false;
+            }
+          }
+        }
+        check(all_ok, "qwen4: enable_thinking=false wins over every effort word (built-in and Jinja)");
+        std::string o2, e2;
+        check(!render_with(*nat, "banana", text::Flag::no, o2, e2) && !render_with(*jin, "banana", text::Flag::no, o2, e2),
+              "qwen4: enable_thinking=false + bogus effort is still rejected");
+        std::string o3, e3, o4, e4;
+        check(render_with(*nat, "low", text::Flag::unset, o3, e3) && o3.find("effort is set to low.") != std::string::npos &&
+                  render_with(*nat, "minimal", text::Flag::yes, o4, e4) && o4.find("effort is set to low.") != std::string::npos,
+              "qwen4: effort alone / with enable_thinking=true is unchanged (minimal -> low)");
+      }
+      // the qwen38 format keeps its efforts untouched; a qwen4_exp directory never gets Qwen4's format
+      auto q38 = text::open_chat_format("qwen38");
+      check(q38->effort_alias(&none, store) == &none, "qwen38: no effort aliases");
+      // the parser's thinking switch follows the renderer: Qwen4 renders a null enable_thinking as unset (<think>
+      // opened, reasoning first), so its parser expects reasoning; qwen38 keeps its Python-truthiness rule (null = off)
+      const json::Value jnull, jfalse = json::Value::boolean(false), jtrue = json::Value::boolean(true);
+      check(nat->thinking(&jnull) && jin->thinking(&jnull) && nat->thinking(nullptr) && !nat->thinking(&jfalse) && nat->thinking(&jtrue) &&
+                !q38->thinking(&jnull) && q38->thinking(nullptr),
+            "qwen4: enable_thinking null = unset = thinking on for the parser too (qwen38: null = off, as before)");
+    } else {
+      check(false, "chat_golden_qwen4.json");
+    }
+  }
+
   // The Jinja renderer (text/jinja.hpp) over each checkpoint's own template against the same golden renders: the
   // interpreter's gate. A checkpoint that is not on this machine is skipped.
   size_t jinja_cases = 0;
@@ -431,8 +522,8 @@ int main(int argc, char **argv) {
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
-              "jinja %zu render cases\n",
-              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, jinja_cases);
+              "qwen4 %zu render (x2: built-in + Jinja), %zu parser; jinja %zu render cases\n",
+              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, q4_render, q4_parser, jinja_cases);
   std::printf("chat: %d tool-call recovery cases\n", g_recovery);
   std::printf("chat: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

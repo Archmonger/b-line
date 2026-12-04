@@ -12,6 +12,7 @@
 // --context N): a cache of that length per layer filled with random K / V / compressed keys, the
 // step at its end. Floor per layer per card = weights + the selected K / V of one row + every
 // compressed key.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -378,6 +379,7 @@ int cmd_qsa_run(const std::string &model, const std::string &layers_arg, int ite
           {  // this row's K as stored
             for (int j = 0; j < D; ++j) v[j] = bfr(y[static_cast<size_t>(r) * ldy + s.q_n() + j]);
             k::qsa_ref_norm_rope(v.data(), rl.kn.data(), D, rr, s.eps, o.data());
+            if (s.fp4_qat) k::qsa_ref_fp4_roundtrip(o.data(), D, o.data());  // as qsa_ref does
             std::vector<float> kref(o), kdev(D);
             if (i8) {
               std::vector<int8_t> cd(D);

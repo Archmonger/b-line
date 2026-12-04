@@ -1,6 +1,7 @@
 // core:StepModel over the qwen38 Model: the serving engine's view of the model.
 // Decode steps are one row per sequence (step_batch with 1-row segments); prefill runs on the
 // slot's many-row path in ModelOptions::prefill_chunk pieces.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <algorithm>
@@ -23,11 +24,17 @@ class StepModelAdapter final : public core::StepModel {
   // the four-card default) a step of fewer than kRows64From sequences keeps the 32-row budget and its rule.
   int step_rows_at(int sequences) const override {
     if (step_rows_ <= kernels::kStepRows16) return step_rows_;
-    if (sequences < kRows32From) return kernels::kStepRows16;
+    if (sequences < rows32_from_) return kernels::kStepRows16;
     return step_rows_ > kernels::kStepRows32 && sequences < kRows64From ? kernels::kStepRows32 : step_rows_;
   }
   // Sequences from which a step takes the 32-row budget (step_rows_at).
   static constexpr int kRows32From = 6;
+  // (--rows32-from N, with --step-rows 32 or 64): the sequence count from which a step takes the 32-row budget,
+  // 2..kRows32From (lower = 3-5 streams may draft deeper, e.g. 4 x 8 rows of code, at the 32-row shape's cost; the
+  // adaptive depth / layouts still choose by measured step times). Default kRows32From (unchanged).
+  void set_rows32_from(int n) { rows32_from_ = std::clamp(n, 2, kRows32From); }
+  int rows32_from() const { return rows32_from_; }
+  int rows32_from_ = kRows32From;
   // Sequences from which a step takes the 64-row budget (step_rows_at): served, 9 / 10 / 12 streams decode +3 / +3 /
   // +19 % per stream on it, 7 and 8 streams lose (their steps grow by more than their tokens).
   static constexpr int kRows64From = 9;
@@ -51,6 +58,13 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  // one call for several slots (Model::prefill_begin(PrefillSeg *, count); off unless XEN_QWEN38_PF_MERGE=1)
+  int prefill_merge_max() const override { return m_.prefill_merge_max(); }
+  int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }
+  int prefill_merge_pad() const override { return 1; }  // a lane is exactly one segment: no padding rows
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override { return m_.prefill_mergeable(slot, tokens, n); }
+  void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
+  void prefill_result(int slot) override;
   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;
@@ -187,6 +201,23 @@ class StepModelAdapter final : public core::StepModel {
   void snap_free(int id) override { m_.snap_free(id); }
   bool snap_live(int slot) const override { return m_.live_ok(slot); }
   void resume(int slot) override { m_.use_slot(slot); }
+  // Tier-2 spill (the server's --kv-spill-dir / --kv-spill-gib; Model's spill_init, src/arch/qwen38/kv_spill.cpp).
+  // Off unless the backend opened the store: then spill_on() is false and the engine's Tier-2 paths never run.
+  bool spill_on() const override { return m_.spill_on(); }
+  uint64_t snap_spill(int slot, int id) override {
+    (void)slot;
+    return m_.spill_snapshot(id);
+  }
+  uint64_t kv_spill(int slot, int64_t tokens) override { return m_.spill_kv(slot, tokens); }
+  uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) override { return m_.spill_kv(slot, tokens, snap_key); }
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override { return m_.spill_load_kv(key, slot, tokens); }
+  bool snap_restore_disk(int slot, uint64_t key) override { return m_.spill_load_snapshot(key, slot); }
+  // forwarded at last (the engine's drops used to stop at the interface's no-op default, so a consumed or dead
+  // record stayed on disk until the cap evicted it).
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override { m_.spill_drop(kv_key, snap_key); }
+  bool spill_has(uint64_t key) const override { return m_.spill_has(key); }
+  uint64_t spill_disk_bytes() const override { return m_.spill_disk_bytes(); }
+  uint64_t spill_evictions() const override { return m_.spill_evictions(); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated

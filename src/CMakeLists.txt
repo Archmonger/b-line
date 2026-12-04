@@ -13,6 +13,7 @@
 #   xenithium_quant(_gpu) the offline bake's calibration and AutoRound                  host / SYCL
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
+# Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
 set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
@@ -27,7 +28,7 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
-  text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp
+  text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
@@ -43,6 +44,7 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/vision.cpp
+  model/kv_spill.cpp  # the Tier-2 KV spill store (plain file I/O; include/xenithium/model/kv_spill.hpp)
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)

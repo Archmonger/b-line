@@ -1,0 +1,33 @@
+# Complete Solutions
+
+---
+
+## Problem 1: Birthday Problem
+
+**Setup.** We need P(at least 2 of 23 people share a birthday). Use the complement:
+
+$$P(\text{at least one match}) = 1 - P(\text{all different})$$
+
+**Step-by-step.** The probability all 23 birthdays are distinct is:
+
+$$P(\text{all different}) = \frac{365}{365}\cdot\frac{364}{365}\cdot\frac{363}{365}\cdots\frac{343}{365} = \frac{365!}{342!\cdot 365^{23}}$$
+
+**Exact expression:**
+
+$$\boxed{P = 1 - \frac{365!}{342!\cdot 365^{23}}}$$
+
+**Numerical evaluation.** Computing the product $\prod_{k=0}^{22}\!\left(1-\frac{k}{365}\right)$ step by step:
+
+| $k$ | factor | running product |
+|-----|--------|-----------------|
+| 0 | 1.0000 | 1.000000 |
+| 1 | 0.997260 | 0.997260 |
+| 2 | 0.994521 | 0.991795 |
+| 3 | 0.991781 | 0.983643 |
+| 4 | 0.989041 | 0.972864 |
+| 5 | 0.986301 | 0.959538 |
+| 6 | 0.983562 | 0.943765 |
+| 7 | 0.980822 | 0.925665 |
+| 8 | 0.978082 | 0.905377 |
+| 9 | 0.975342 | 0.883054 |
+| 10 | 0.97

@@ -1,8 +1,10 @@
 // Xenithium · QSA rotary table and host reference (host-only, precise floating point).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 
@@ -118,6 +120,73 @@ void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales) {
       cg[i] = static_cast<int8_t>(std::max(-7.f, std::min(7.f, t)));
     }
   }
+}
+
+uint8_t qsa_e4m3_bits(float v) {
+  // v is clamped to [2^-9, 448] by the caller: positive, finite, no overflow
+  if (!(v > 0.f)) return 0;
+  if (v < 0.015625f) {  // below 2^-6: a subnormal, a multiple of 2^-9 (RNE; 8 x 2^-9 = 2^-6 is the first normal)
+    const int m = static_cast<int>(std::nearbyint(v * 512.f));
+    return static_cast<uint8_t>(m);  // (m == 8: exponent 1, mantissa 0 = 0x08)
+  }
+  uint32_t u;
+  std::memcpy(&u, &v, 4);
+  u = (u + 0x7FFFFu + ((u >> 20) & 1u)) & ~0xFFFFFu;  // 3 mantissa bits, RNE (a carry steps the exponent)
+  const int e = static_cast<int>((u >> 23) & 0xFF) - 127 + 7;
+  const uint32_t m = (u >> 20) & 7u;
+  if (e > 15 || (e == 15 && m == 7)) return 0x7E;  // 448 (not reached after the clamp)
+  return static_cast<uint8_t>((e << 3) | m);
+}
+
+float qsa_e4m3_value(uint8_t b) {
+  const int e = (b >> 3) & 15, m = b & 7;
+  const float s = (b & 0x80) ? -1.f : 1.f;
+  if (e == 15 && m == 7) return std::nanf("");
+  if (e == 0) return s * std::ldexp(static_cast<float>(m), -9);
+  return s * std::ldexp(1.f + static_cast<float>(m) / 8.f, e - 7);
+}
+
+void qsa_ref_nvfp4(const float *x, int n, uint8_t *codes, uint8_t *scales) {
+  if (n % kQsaFp4Group) throw std::invalid_argument("qsa_ref_nvfp4: n % 16");
+  for (int g = 0; g < n / kQsaFp4Group; ++g) {
+    const float *xg = x + g * kQsaFp4Group;
+    float amax = 0.f;
+    bool finite = true;
+    for (int i = 0; i < kQsaFp4Group; ++i) {
+      const float a = std::fabs(xg[i]);
+      if (!(a == a) || std::isinf(a)) finite = false;  // NaN counts as inf (the reference's amax)
+      else amax = std::max(amax, a);
+    }
+    const float c = std::min(448.f, std::max(0.001953125f, amax * (1.0f / 6.0f)));
+    const uint8_t sb = finite ? qsa_e4m3_bits(c) : uint8_t{0x7F};
+    scales[g] = sb;
+    // a group with a NaN / inf: vLLM's amax is inf there, so its codes use the clamped scale 448 (the stored byte is
+    // still the NaN 0x7F): the same bytes (an inf lane code 7, a NaN lane code 0); every dequantised value is NaN either way
+    const float s = finite ? qsa_e4m3_value(sb) : 448.f;
+    for (int i = 0; i < kQsaFp4Group; ++i) {
+      const float a = std::fabs(xg[i]);
+      const int code = (a > 0.25f * s) + (a >= 0.75f * s) + (a > 1.25f * s) + (a >= 1.75f * s) + (a > 2.5f * s) + (a >= 3.5f * s) + (a > 5.0f * s);
+      const int nib = code | (std::signbit(xg[i]) ? 8 : 0);
+      const int j = g * kQsaFp4Group + i;
+      if (j % 2 == 0) codes[j / 2] = static_cast<uint8_t>(nib);
+      else codes[j / 2] = static_cast<uint8_t>(codes[j / 2] | (nib << 4));
+    }
+  }
+}
+
+void qsa_ref_nvfp4_dequant(const uint8_t *codes, const uint8_t *scales, int n, float *out) {
+  static constexpr float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  for (int j = 0; j < n; ++j) {
+    const int nib = (codes[j / 2] >> (j % 2 ? 4 : 0)) & 15;
+    const float v = kMag[nib & 7] * qsa_e4m3_value(scales[j / kQsaFp4Group]);
+    out[j] = nib & 8 ? -v : v;
+  }
+}
+
+void qsa_ref_fp4_roundtrip(const float *x, int n, float *out) {
+  std::vector<uint8_t> c(static_cast<size_t>(n) / 2), s(static_cast<size_t>(n) / kQsaFp4Group);
+  qsa_ref_nvfp4(x, n, c.data(), s.data());
+  qsa_ref_nvfp4_dequant(c.data(), s.data(), n, out);
 }
 
 void qsa_ref_compress(const float *raw4, const float *w, const uint16_t *rope_row, float eps, float *kc) {

@@ -9,6 +9,7 @@
 // --concat TOKENS: one chunk of exactly TOKENS ids instead: whole conversations (every turn, rendered by the chat
 // template) of the rows offset, offset + stride... appended until the chunk is full - text of an even
 // difficulty over the whole length (a long-context KL by position whose buckets read the same kind of text).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -56,7 +57,7 @@ int cmd_prompts(const Args &a) {
       users.push_back(std::move(u));
     }
   }
-  const auto fmt = text::open_chat_format("qwen38");
+  const auto fmt = text::open_chat_format("qwen38", model, "builtin");  // Qwen4's renderer for a qwen4_moe checkpoint
   if (!fmt) throw std::runtime_error("no chat format");
   text::Tokenizer tok;
   std::string err;

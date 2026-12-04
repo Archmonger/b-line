@@ -15,6 +15,7 @@
 # Needs build/xenithium-probe (scripts/build-host.sh xenithium-probe) and both cards free: no xenithium server or probe
 # running, no Docker container. Takes the model's load time plus ~1-3 minutes of decoding.
 set -euo pipefail
+# Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 cd "$(dirname "$0")/.."
 model="" out="" prompts=scripts/data/hot-rank-prompts.jsonl gen=192
 while [[ $# -gt 0 ]]; do
@@ -39,7 +40,7 @@ out=${out:-$PWD/.cache/experts/$name/hot-rank.xrc}
 out=${out/#\~/$HOME}
 
 [[ -f "$model/config.json" ]] || { echo "make-hot-rank: $model has no config.json" >&2; exit 1; }
-if ! grep -qE '"model_type": *"qwen4_exp"' "$model/config.json"; then
+if ! grep -qE '"model_type": *"(qwen4_exp|qwen4_moe)"' "$model/config.json"; then
   echo "make-hot-rank: $name is not a MoE model with a hot-expert placement (qwen38): nothing to rank" >&2
   exit 1
 fi

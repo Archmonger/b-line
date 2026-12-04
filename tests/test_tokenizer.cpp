@@ -2,6 +2,7 @@
 // AutoTokenizer) on the golden corpus tests/data/tokenizer_golden.json, decodes
 // in both skip_special modes, utf8_at, the streaming Detokenizer and StopMatcher, plus load time
 // and encode throughput. Needs the checkpoint's tokenizer.json (skips the golden part without it).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -264,8 +265,20 @@ void test_detokenizer_sp(const tx::Tokenizer &tok) {
   CHECK(tok.decode({hello, hello}, false) == "Hello Hello" && tok.decode({im_end, hello}, true) == "Hello", "sp strip");
 }
 
-int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false) {
-  if (!exists(model + "/tokenizer.json")) {
+// Qwen4: its tokenizer.json lives only in tokenizer-compat/ and marks the chat markup special; the decode keeps
+// that markup under skip_special (is_markup) and drops the other specials.
+void test_qwen4_markup(const tx::Tokenizer &tok) {
+  const int32_t think = tok.token_id("<think>"), end = tok.token_id("</think>"), call = tok.token_id("<tool_call>"), im_end = tok.token_id("<|im_end|>"),
+                A = tok.token_id("A");
+  CHECK(think == 248068 && end == 248069 && call == 248058 && im_end == 248046, "qwen4: markup ids");
+  CHECK(tok.is_special(think) && tok.is_markup(think) && tok.is_markup(end) && tok.is_markup(call) && tok.is_special(im_end) && !tok.is_markup(im_end),
+        "qwen4: <think> / </think> / <tool_call> special and kept as markup, <|im_end|> special only");
+  CHECK(stream(tok, {think, A, end, A, call, im_end}, true) == "<think>A</think>A<tool_call>", "qwen4: skip_special keeps the markup, drops <|im_end|>");
+  CHECK(tok.decode({think, A, end, im_end}, true) == "<think>A</think>", "qwen4: decode(skip) == the stream");
+}
+
+int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false, bool qwen4 = false) {
+  if (!exists(model + "/tokenizer.json") && !exists(model + "/tokenizer-compat/tokenizer.json")) {
     std::printf("SKIP golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL%s)\n", model.c_str(), sp ? "_SP" : "");
     return 0;
   }
@@ -338,12 +351,14 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
               n_cases, n_tokens, enc_bad, n_dec, dec_bad);
 
   if (sp) test_detokenizer_sp(tok);
+  else if (qwen4) test_qwen4_markup(tok);
   else test_detokenizer(tok, flint);
   CHECK(!tok.encode("\xFF\xE2\x82" "abc").empty(), "invalid UTF-8 input encodes (as U+FFFD)");
 
   // load refuses a split pattern it does not implement (the classic pattern with \p{N} dropped).
   if (!sp) {
     std::string js = read_all(model + "/tokenizer.json");
+    if (js.empty()) js = read_all(model + "/tokenizer-compat/tokenizer.json");  // Qwen4's layout
     const std::string mark = flint ? R"(\\p{N}{1,3})" : R"(\\p{N}| ?)";
     size_t at = js.find(mark);
     CHECK(at != std::string::npos, "pattern located in tokenizer.json");
@@ -423,6 +438,14 @@ int main() {
   // byte-level with the Flint pre-tokenizer (digit groups, CJK runs, cased words); XENITHIUM_TOKENIZER_MODEL_FLINT overrides
   const char *env_fl = std::getenv("XENITHIUM_TOKENIZER_MODEL_FLINT");
   rc |= run_model(env_fl ? env_fl : models + "flint-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_FLINT", "tokenizer_golden_flint.json"), false, true);
+  // Qwen4-35B-A3B: the official checkpoint (tokenizer-compat/tokenizer.json) or a bake of it; XENITHIUM_TOKENIZER_MODEL_QWEN4 overrides
+  {
+    const char *env_q4 = std::getenv("XENITHIUM_TOKENIZER_MODEL_QWEN4");
+    std::string q4 = env_q4 ? env_q4 : models + "qwen4-35b-a3b-w4";
+    if (!env_q4 && !exists(q4 + "/tokenizer.json") && !exists(q4 + "/tokenizer-compat/tokenizer.json"))
+      q4 = std::string(home ? home : "") + "/models-qwen4/Qwen4-35B-A3B";
+    rc |= run_model(q4, golden("XENITHIUM_TOKENIZER_GOLDEN_QWEN4", "tokenizer_golden_qwen4.json"), false, false, true);
+  }
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }

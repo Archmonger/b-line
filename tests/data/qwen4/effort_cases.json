@@ -1,0 +1,631 @@
+[
+ {
+  "name": "effort-none",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-none+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "none",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-none+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "none",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "kw-effort-none+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "none"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-minimal",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "minimal"
+  },
+  "expect_effort": "low"
+ },
+ {
+  "name": "effort-minimal+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "minimal",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-minimal+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "minimal",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "low"
+ },
+ {
+  "name": "kw-effort-minimal+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "minimal"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-low",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "expect_effort": "low"
+ },
+ {
+  "name": "effort-low+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "low",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-low+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "low",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "low"
+ },
+ {
+  "name": "kw-effort-low+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-medium",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "medium"
+  },
+  "expect_effort": "high"
+ },
+ {
+  "name": "effort-medium+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "medium",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-medium+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "medium",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "high"
+ },
+ {
+  "name": "kw-effort-medium+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-high",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "high"
+  },
+  "expect_effort": "high"
+ },
+ {
+  "name": "effort-high+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "high",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-high+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "high",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "high"
+ },
+ {
+  "name": "kw-effort-high+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "high"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-xhigh",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "xhigh"
+  },
+  "expect_effort": "xhigh"
+ },
+ {
+  "name": "effort-xhigh+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "xhigh",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-xhigh+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "xhigh",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "xhigh"
+ },
+ {
+  "name": "kw-effort-xhigh+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-max",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "max"
+  },
+  "expect_effort": "xhigh"
+ },
+ {
+  "name": "effort-max+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "max",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-max+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "max",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "xhigh"
+ },
+ {
+  "name": "kw-effort-max+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "max"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-ultra",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "ultra"
+  },
+  "expect_effort": "xhigh"
+ },
+ {
+  "name": "effort-ultra+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "ultra",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-ultra+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "ultra",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "xhigh"
+ },
+ {
+  "name": "kw-effort-ultra+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "ultra"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-off",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "off"
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-off+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "off",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "effort-off+think-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "off",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "kw-effort-off+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+   }
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "none-sent",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  },
+  "expect_effort": "high"
+ },
+ {
+  "name": "bool-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": false
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "banana+think-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "reasoning_effort": "banana",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "expect_effort": "ERROR"
+ }
+]

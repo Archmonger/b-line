@@ -1,0 +1,551 @@
+{
+ "cases": {
+  "chat-t06": {
+   "on": {
+    "decode": {
+     "median": 249.1,
+     "min": 245.7,
+     "max": 250.6
+    },
+    "end_to_end": {
+     "median": 244.5,
+     "min": 241.2,
+     "max": 246.1
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     39,
+     38,
+     37
+    ],
+    "server_tok_s": [
+     248.7,
+     245.3,
+     250.1
+    ],
+    "server_tok_per_step": [
+     2.72,
+     2.55,
+     2.59
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   },
+   "off": {
+    "decode": {
+     "median": 140.9,
+     "min": 140.4,
+     "max": 141.1
+    },
+    "end_to_end": {
+     "median": 139.4,
+     "min": 139.0,
+     "max": 139.7
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     40,
+     36,
+     35
+    ],
+    "server_tok_s": [
+     140.6,
+     140.8,
+     140.1
+    ],
+    "server_tok_per_step": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   }
+  },
+  "chat-greedy": {
+   "on": {
+    "decode": {
+     "median": 266.8,
+     "min": 265.9,
+     "max": 266.9
+    },
+    "end_to_end": {
+     "median": 262.0,
+     "min": 261.2,
+     "max": 262.2
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     35,
+     35,
+     35
+    ],
+    "server_tok_s": [
+     266.3,
+     265.4,
+     266.5
+    ],
+    "server_tok_per_step": [
+     2.72,
+     2.71,
+     2.72
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   },
+   "off": {
+    "decode": {
+     "median": 143.2,
+     "min": 143.1,
+     "max": 143.3
+    },
+    "end_to_end": {
+     "median": 141.8,
+     "min": 141.8,
+     "max": 141.9
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     35,
+     35,
+     35
+    ],
+    "server_tok_s": [
+     142.9,
+     142.9,
+     143.0
+    ],
+    "server_tok_per_step": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   }
+  },
+  "code-t06": {
+   "on": {
+    "decode": {
+     "median": 377.2,
+     "min": 376.7,
+     "max": 407.4
+    },
+    "end_to_end": {
+     "median": 367.6,
+     "min": 366.9,
+     "max": 396.3
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     36,
+     35,
+     36
+    ],
+    "server_tok_s": [
+     376.1,
+     406.7,
+     376.7
+    ],
+    "server_tok_per_step": [
+     4.41,
+     4.97,
+     4.57
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   },
+   "off": {
+    "decode": {
+     "median": 141.2,
+     "min": 140.9,
+     "max": 141.6
+    },
+    "end_to_end": {
+     "median": 139.8,
+     "min": 139.5,
+     "max": 140.2
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     35,
+     36,
+     35
+    ],
+    "server_tok_s": [
+     140.6,
+     141.0,
+     141.3
+    ],
+    "server_tok_per_step": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   }
+  },
+  "code-greedy": {
+   "on": {
+    "decode": {
+     "median": 425.9,
+     "min": 423.8,
+     "max": 428.7
+    },
+    "end_to_end": {
+     "median": 413.7,
+     "min": 411.8,
+     "max": 416.3
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     35,
+     36,
+     36
+    ],
+    "server_tok_s": [
+     423.0,
+     425.2,
+     427.9
+    ],
+    "server_tok_per_step": [
+     5.12,
+     5.12,
+     5.12
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   },
+   "off": {
+    "decode": {
+     "median": 142.9,
+     "min": 142.8,
+     "max": 143.1
+    },
+    "end_to_end": {
+     "median": 141.5,
+     "min": 141.4,
+     "max": 141.7
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     34,
+     35,
+     35
+    ],
+    "server_tok_s": [
+     142.8,
+     142.6,
+     142.5
+    ],
+    "server_tok_per_step": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   }
+  },
+  "maths-t06": {
+   "on": {
+    "decode": {
+     "median": 419.4,
+     "min": 413.9,
+     "max": 452.3
+    },
+    "end_to_end": {
+     "median": 403.6,
+     "min": 398.4,
+     "max": 434.0
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     48,
+     48,
+     48
+    ],
+    "server_tok_s": [
+     413.2,
+     451.5,
+     418.7
+    ],
+    "server_tok_per_step": [
+     4.92,
+     5.39,
+     5.02
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   },
+   "off": {
+    "decode": {
+     "median": 141.3,
+     "min": 140.2,
+     "max": 141.6
+    },
+    "end_to_end": {
+     "median": 139.5,
+     "min": 138.4,
+     "max": 139.8
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     48,
+     48,
+     48
+    ],
+    "server_tok_s": [
+     141.4,
+     139.9,
+     141.1
+    ],
+    "server_tok_per_step": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   }
+  },
+  "story-t06": {
+   "on": {
+    "decode": {
+     "median": 186.5,
+     "min": 186.0,
+     "max": 190.8
+    },
+    "end_to_end": {
+     "median": 184.3,
+     "min": 183.7,
+     "max": 188.5
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     32,
+     33,
+     33
+    ],
+    "server_tok_s": [
+     190.4,
+     185.6,
+     186.1
+    ],
+    "server_tok_per_step": [
+     2.09,
+     1.82,
+     1.82
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   },
+   "off": {
+    "decode": {
+     "median": 141.2,
+     "min": 141.1,
+     "max": 141.4
+    },
+    "end_to_end": {
+     "median": 140.0,
+     "min": 139.9,
+     "max": 140.2
+    },
+    "runs": 3,
+    "tokens": [
+     512,
+     512,
+     512
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length"
+    ],
+    "first_token_ms": [
+     31,
+     31,
+     31
+    ],
+    "server_tok_s": [
+     140.8,
+     141.1,
+     140.9
+    ],
+    "server_tok_per_step": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "server_gen": [
+     512,
+     512,
+     512
+    ]
+   }
+  }
+ },
+ "all": {
+  "on": {
+   "median": 321.8,
+   "min": 186.0,
+   "max": 452.3
+  },
+  "off": {
+   "median": 141.4,
+   "min": 140.2,
+   "max": 143.3
+  }
+ },
+ "needle": {
+  "prompt_tokens": 127667,
+  "found": true,
+  "answer": "violet-anchor-4127",
+  "first_token_s": 21.5619,
+  "prompt_read_tok_s": 5921
+ }
+}

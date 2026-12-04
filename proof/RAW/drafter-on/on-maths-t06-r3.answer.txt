@@ -1,0 +1,41 @@
+# Complete Solutions
+
+---
+
+## Problem 1: Birthday Problem (23 People, 365 Days)
+
+**Strategy:** Use the complement — find P(no shared birthday), then subtract from 1.
+
+**Exact Expression:**
+
+$$P(\text{at least 2 share}) = 1 - \frac{365!}{365^{23} \cdot (365-23)!} = 1 - \prod_{k=0}^{22}\frac{365-k}{365}$$
+
+**Step-by-step computation:**
+
+$$P(\text{no match}) = \frac{365}{365}\cdot\frac{364}{365}\cdot\frac{363}{365}\cdots\frac{343}{365}$$
+
+| Person | P(no match so far) |
+|--------|-------------------|
+| 1 | 1.000000 |
+| 2 | 0.997260 |
+| 3 | 0.983644 |
+| 5 | 0.972864 |
+| 10 | 0.883054 |
+| 15 | 0.747099 |
+| 20 | 0.588562 |
+| 22 | 0.507297 |
+| **23** | **0.492703** |
+
+$$\boxed{P(\text{at least 2 share}) = 1 - \frac{365!}{365^{23}\cdot 342!} \approx 0.5073}$$
+
+---
+
+## Problem 2: Sum of Integers from 1 to 1000 Divisible by 3 or 5
+
+**Inclusion-Exclusion:**
+
+$$S = S_3 + S_5 - S_{15}$$
+
+**Multiples of 3:** $3, 6, \ldots, 999$ → $n_3 = 333$ terms
+
+$$S_3 = 3(1+2+\cdots+333) = 3\cdot\

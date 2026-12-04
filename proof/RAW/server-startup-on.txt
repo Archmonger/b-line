@@ -1,0 +1,52 @@
+[2026-12-04T14:49:19Z] serve-qwen4-b70 start (8aa68ea secfix, effort raise 1, DFlash 2 tap 1, cut 0, step-rows 32, decode-wire bf16)
+start-server: per-model settings from models/presets/qwen4-35b-a3b.env
+server: chat: Jinja renderer over the checkpoint's chat template (content as parts)
+server: sampling defaults (a request's own values win): temperature 1, top_p 0.95, top_k 20, min_p 0, presence_penalty 0, repetition_penalty 1 (generation_config.json)
+card 0: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 31.3 GiB, 608 GB/s, 2,800 MHz; Intel(R) Arc(TM) Pro B70 Graphics at 0000:c3:00.0
+ple: table resident in host memory: 19.67 GiB (160003584 rows x 132 B) in 0.5 s
+server: model loaded in 11.4 s (TP1 on card 0); 16 slots x 1048576 tokens, KV int8-v4; hot experts 8522 of 10240 (whole on the card); graphs on; DFlash 2 drafter ~/models-qwen4/Qwen4-35B-A3B-Dflash2 (block 8) (draft vocabulary 98432)
+server: DFlash features = the attention input (HC mix) of the next layer (--drafter-feat-tap 1)
+server: prefill trunk GEMMs on oneDNN from 1024 rows per call (--prefill-gemm onednn; 0.095 GiB per card of repack slots)
+server: hot-expert ranking off (--hot-rank empty): the default placement, nothing recorded
+server: MoE CPU path off
+server: KV lending on: 1718 cold experts lent into the KV pool's free pages (1718 slots), KV limit 725440 tokens, keep 32768
+server: expert exchange on: 32 spare blobs per card, a round every 4 decode steps (up to 16 per layer, 32 in all)
+server: prompt reads run the experts w4a16 (--prefill-moe auto)
+server: prompt reads fetch no cold experts ahead
+server: steps of up to 32 rows
+server: KV pool shared by the slots, 1048576 tokens (8.52 / 8.52 GiB on the cards); one request up to 1048576 tokens (max_model_len)
+server: prefix cache on: up to 110 snapshots of 74.0 MiB (74.0 + 0.0 per card) in 7.95 GiB of pinned host memory, mark from 1024 tokens, live resumes off
+server: vision on: tower 27 blocks (hidden 1152, 16 heads) loaded in 0.5 s; images up to 1048576 pixels (~1024 tokens each), 16384 image rows on each of 1 cards (1.012 GiB per card); image_url / input_image parts take PNG / JPEG
+server: no ffmpeg executable (ffmpeg) found: video input is off
+server: warm-up took 2840 ms (step graphs recorded 19, drafter graphs 17)
+server: bound-bucket graphs recorded ahead: 11 (step 11, drafter 0) in 80 ms, 2 of 2 buckets, up to 65536 of 1048576 tokens; VRAM free 1.394 -> 1.377 GiB
+server: rows by the drafts' confidence: 10 layouts, 40 step graphs (bound buckets up to 65536 tokens) recorded in 312 ms; VRAM free 1.377 -> 1.311 GiB
+server: bound-bucket graphs recorded ahead: 225 (step 225, drafter 0) in 1787 ms, 15 of 15 buckets, up to 1048576 of 1048576 tokens; VRAM free 1.311 -> 0.939 GiB
+server: effort raise on (Qwen4: "high" and an unset effort render as xhigh)
+server: media URLs: data:, http://, https:// (timeout 30 s, any host)
+server: serving on http://127.0.0.1:8019 (model qwen4-35b-a3b, max_model_len 1048576)
+qwen38 model: prefix cache: all 110 snapshot ids' host buffers pinned ahead of use
+engine: 1 running, 0 waiting; 834 decode steps median 10.20 ms p90 10.90; prefill 604 tokens in 6 calls at 3199 tok/s; KV pool 320 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 604 prompt tokens hit, 0 snapshots; host RSS 21.5 GiB, 266.6 / 499.3 GiB free
+engine: 1 running, 0 waiting; 859 decode steps median 11.68 ms p90 12.51; prefill 799 tokens in 7 calls at 3418 tok/s; KV pool 192 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 1403 prompt tokens hit, 0 snapshots; host RSS 21.5 GiB, 267.3 / 499.3 GiB free
+engine: 1 running, 0 waiting; 885 decode steps median 11.34 ms p90 12.36; prefill 878 tokens in 5 calls at 4534 tok/s; KV pool 576 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 2281 prompt tokens hit, 0 snapshots; host RSS 21.5 GiB, 265.9 / 499.3 GiB free
+engine: 1 running, 0 waiting; 317 decode steps median 9.66 ms p90 10.00; prefill 45141 tokens in 12 calls at 6325 tok/s; KV pool 127744 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 130033 prompt tokens hit, 8 snapshots; host RSS 21.5 GiB, 267.6 / 499.3 GiB free
+engine: 1 running, 0 waiting; 0 decode steps median 0.00 ms p90 0.00; prefill 61440 tokens in 15 calls at 5820 tok/s; KV pool 127744 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 130033 prompt tokens hit, 8 snapshots; host RSS 21.5 GiB, 267.5 / 499.3 GiB free
+engine: 1 running, 0 waiting; 276 decode steps median 9.74 ms p90 10.36; prefill 21400 tokens in 12 calls at 5386 tok/s; KV pool 127936 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 130262 prompt tokens hit, 8 snapshots; host RSS 21.5 GiB, 265.9 / 499.3 GiB free
+engine: 1 running, 0 waiting; 859 decode steps median 11.80 ms p90 12.64; prefill 392 tokens in 6 calls at 2344 tok/s; KV pool 128384 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 130654 prompt tokens hit, 8 snapshots; host RSS 21.5 GiB, 266.5 / 499.3 GiB free
+engine: 1 running, 0 waiting; 828 decode steps median 11.90 ms p90 12.70; prefill 428 tokens in 6 calls at 2514 tok/s; KV pool 128128 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 131082 prompt tokens hit, 8 snapshots; host RSS 21.5 GiB, 267.2 / 499.3 GiB free
+engine: 1 running, 0 waiting; 964 decode steps median 9.87 ms p90 11.65; prefill 101 tokens in 2 calls at 2016 tok/s; KV pool 128384 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 131183 prompt tokens hit, 8 snapshots; host RSS 21.5 GiB, 264.9 / 499.3 GiB free
+engine: 1 running, 0 waiting; 819 decode steps median 11.89 ms p90 12.70; prefill 1341 tokens in 9 calls at 4024 tok/s; KV pool 128000 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 132524 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 262.2 / 499.3 GiB free
+engine: 1 running, 0 waiting; 840 decode steps median 11.85 ms p90 12.63; prefill 451 tokens in 7 calls at 2342 tok/s; KV pool 128128 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 132975 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 261.6 / 499.3 GiB free
+engine: 1 running, 0 waiting; 750 decode steps median 11.62 ms p90 12.51; prefill 471 tokens in 9 calls at 2077 tok/s; KV pool 128000 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 133446 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 264.6 / 499.3 GiB free
+engine: 1 running, 0 waiting; 832 decode steps median 11.92 ms p90 12.65; prefill 353 tokens in 5 calls at 2443 tok/s; KV pool 128128 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 133799 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 264.1 / 499.3 GiB free
+engine: 1 running, 0 waiting; 829 decode steps median 11.84 ms p90 12.58; prefill 342 tokens in 5 calls at 2485 tok/s; KV pool 128000 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 134141 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 264.8 / 499.3 GiB free
+engine: 1 running, 0 waiting; 882 decode steps median 11.32 ms p90 12.30; prefill 574 tokens in 5 calls at 3460 tok/s; KV pool 128128 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 134715 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 260.9 / 499.3 GiB free
+engine: 1 running, 0 waiting; 812 decode steps median 11.93 ms p90 12.68; prefill 989 tokens in 8 calls at 3646 tok/s; KV pool 127936 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 135704 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 260.7 / 499.3 GiB free
+engine: 1 running, 0 waiting; 738 decode steps median 12.06 ms p90 12.82; prefill 458 tokens in 8 calls at 2184 tok/s; KV pool 127872 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 136162 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 256.4 / 499.3 GiB free
+engine: 1 running, 0 waiting; 820 decode steps median 11.89 ms p90 12.64; prefill 430 tokens in 7 calls at 2266 tok/s; KV pool 128192 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 136592 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 258.5 / 499.3 GiB free
+engine: 1 running, 0 waiting; 811 decode steps median 12.06 ms p90 12.74; prefill 455 tokens in 6 calls at 2611 tok/s; KV pool 128064 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 137047 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 261.7 / 499.3 GiB free
+engine: 1 running, 0 waiting; 899 decode steps median 11.15 ms p90 12.04; prefill 154 tokens in 3 calls at 2050 tok/s; KV pool 128000 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 137201 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 262.7 / 499.3 GiB free
+engine: 1 running, 0 waiting; 857 decode steps median 11.60 ms p90 12.65; prefill 765 tokens in 6 calls at 3629 tok/s; KV pool 128192 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 137966 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 260.3 / 499.3 GiB free
+engine: 1 running, 0 waiting; 834 decode steps median 11.80 ms p90 12.58; prefill 947 tokens in 9 calls at 3312 tok/s; KV pool 127936 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 138913 prompt tokens hit, 8 snapshots; host RSS 21.6 GiB, 258.9 / 499.3 GiB free
+server: stopped
+qwen38: expert exchange: 0 experts moved in 0 rounds (8 put off), 645.2 ms of host time

@@ -1,7 +1,9 @@
-// Xenithium · arch module "qwen38": Qwen3.8-Flash-Next (HF model_type qwen4_exp).
+// Xenithium · arch module "qwen38": Qwen3.8-Flash-Next (HF model_type qwen4_exp) and Qwen4-35B-A3B (HF model_type
+// qwen4_moe, the same graph at smaller sizes; transformers' Qwen4Moe classes are pass-throughs of Qwen4Exp's).
 //
 // The typed configuration, read from config.json and checked for the invariants the
 // engine relies on. Semantics follow the model's own configuration and checkpoint.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>
@@ -13,7 +15,15 @@
 
 namespace xenithium::arch::qwen38 {
 
+// The checkpoint family behind the one arch module: the graph is the same, the chat format and the KV numerics the
+// model was trained with differ (qwen4_moe: Qwen4 chat template, QAT NVFP4 K / V on the QSA layers).
+enum class Family : uint8_t { qwen4_exp, qwen4_moe };
+const char *family_name(Family f);
+// model_type / architectures -> family; false when neither names one this module serves.
+bool family_of(const model::ModelConfig &mc, Family *out);
+
 struct Config {
+  Family family = Family::qwen4_exp;
   // trunk
   int hidden = 0;
   int layers = 0;
@@ -28,6 +38,7 @@ struct Config {
   int q_heads = 0, kv_heads = 0, head_dim = 0;
   double partial_rotary = 0;  // fraction of head_dim that is rotated
   double rope_theta = 0;
+  std::vector<int> mrope_section;  // rope_parameters.mrope_section (t, h, w frequencies), empty when absent
   std::string output_gate;    // "sigmoid"
   int idx_heads = 0, idx_kv_heads = 0, idx_head_dim = 0;
   int idx_compress = 0;       // tokens per compressed key block

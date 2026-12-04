@@ -4,6 +4,7 @@
 // quantises, packs and uploads it. Pipeline as the expert store: the next layer's tensors are
 // read (O_DIRECT, pooled buffers) while the current one is sliced / packed into pinned staging
 // on threads and copied to each card (one VRAM block per (card, layer group)).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -89,6 +90,7 @@ class DenseStore {
   std::vector<void *> dev_blocks_, host_blocks_;
   std::vector<const uint8_t *> zp_registered_;  // w4 ct_zp matrices registered with kernels:w4_set_zero_points (cleared at destruction)
   std::vector<const uint8_t *> aff_registered_;  // w4 affine matrices registered with kernels:w4_set_affine
+  std::vector<const uint8_t *> rot_registered_;  // w4r rotated matrices registered with kernels:w4_set_rotated
   DenseStoreStats stats_;
 };
 

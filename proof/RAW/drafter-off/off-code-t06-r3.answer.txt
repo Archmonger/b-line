@@ -1,0 +1,79 @@
+```python
+"""ttl_cache.py — Thread-safe LRU cache with per-entry TTL expiry."""
+
+from __future__ import annotations
+
+import threading
+import time
+import functools
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Hashable, TypeVar, Generic
+
+__all__ = ["TTLCache", "cached"]
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+@dataclass
+class _CacheStats:
+    """Counters tracking cache activity."""
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    expirations: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        """Return stats as a plain dictionary."""
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
+            "expirations": self.expirations,
+        }
+
+
+@dataclass
+class _Entry(Generic[Any]):
+    """Internal cache entry holding a value and its expiry timestamp."""
+
+    value: Any
+    expires_at: float  # monotonic time at which this entry expires
+
+
+class TTLCache(Generic[Any]):
+    """Thread-safe LRU cache with per-entry time-to-live expiry.
+
+    Parameters
+    ----------
+    maxsize : int
+        Maximum number of entries to store. When the cache is full and a new
+        entry is inserted, the least-recently-used entry is evicted.
+    ttl : float
+        Default time-to-live in seconds for cache entries. Each entry expires
+        independently after this duration.
+
+    Notes
+    -----
+    * All public methods are safe to call from multiple threads.
+    * Expiry is determined lazily on access (get / __contains__) and
+      opportunistically during eviction.
+    """
+
+    def __init__(self, maxsize: int, ttl: float) -> None:
+        """Initialize the TTL cache.
+
+        Parameters
+        ----------
+        maxsize : int
+            Maximum cache size (must be > 0).
+        ttl : float
+            Default time-to-live in seconds (must be > 0).
+
+        Raises
+        ------
+        ValueError
+            If maxsize or ttl is not positive.
+        """
+        if maxsize <= 0:

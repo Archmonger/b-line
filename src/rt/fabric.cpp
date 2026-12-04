@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/rt/fabric.hpp"
 
 #include <stdexcept>
@@ -59,7 +60,7 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
-  void *p = alloc(r, bytes);
+  void *p = ctx_.alloc(bytes, l0::MemKind::DevicePeer, devs_.at(r));  // uncompressed (header)
   for (size_t o = 0; o < devs_.size(); ++o) {
     if (o == r) continue;
     if (zeContextMakeMemoryResident(ctx_.handle(), devs_[o], p, bytes) != ZE_RESULT_SUCCESS) {

@@ -1,0 +1,25 @@
+REQ_DONE id=2 slot=10 prompt=29 cached=0 gen=7 ttft_s=0.02 decode_s=0.04 tok_s=142.7 steps=0 tok_per_step=0.00 peers=0.00 finish=1
+REQ_DONE id=4 slot=9 prompt=115 cached=0 gen=512 ttft_s=0.04 decode_s=3.63 tok_s=140.6 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=6 slot=8 prompt=115 cached=0 gen=512 ttft_s=0.03 decode_s=3.63 tok_s=140.8 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+engine: 1 running, 0 waiting; 1166 decode steps median 7.08 ms p90 7.19; prefill 374 tokens in 4 calls at 3090 tok/s; KV pool 256 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 374 prompt tokens hit, 0 snapshots; host RSS 21.2 GiB, 266.2 / 499.3 GiB free
+REQ_DONE id=8 slot=7 prompt=115 cached=0 gen=512 ttft_s=0.03 decode_s=3.65 tok_s=140.1 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=10 slot=13 prompt=115 cached=0 gen=512 ttft_s=0.03 decode_s=3.58 tok_s=142.9 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=12 slot=6 prompt=115 cached=0 gen=512 ttft_s=0.03 decode_s=3.58 tok_s=142.9 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+engine: 1 running, 0 waiting; 1404 decode steps median 7.01 ms p90 7.15; prefill 345 tokens in 3 calls at 3467 tok/s; KV pool 192 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 719 prompt tokens hit, 0 snapshots; host RSS 21.2 GiB, 267.8 / 499.3 GiB free
+REQ_DONE id=14 slot=5 prompt=115 cached=0 gen=512 ttft_s=0.03 decode_s=3.57 tok_s=143.0 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=16 slot=4 prompt=114 cached=0 gen=512 ttft_s=0.03 decode_s=3.63 tok_s=140.6 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+engine: 1 running, 0 waiting; 1405 decode steps median 7.05 ms p90 7.17; prefill 228 tokens in 2 calls at 3441 tok/s; KV pool 512 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 947 prompt tokens hit, 0 snapshots; host RSS 21.2 GiB, 267.3 / 499.3 GiB free
+REQ_DONE id=18 slot=3 prompt=114 cached=0 gen=512 ttft_s=0.04 decode_s=3.62 tok_s=141.0 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=20 slot=2 prompt=114 cached=0 gen=512 ttft_s=0.03 decode_s=3.62 tok_s=141.3 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=22 slot=1 prompt=114 cached=0 gen=512 ttft_s=0.03 decode_s=3.58 tok_s=142.8 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+engine: 1 running, 0 waiting; 1403 decode steps median 7.03 ms p90 7.13; prefill 342 tokens in 3 calls at 3434 tok/s; KV pool 384 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 1289 prompt tokens hit, 0 snapshots; host RSS 21.2 GiB, 268.8 / 499.3 GiB free
+REQ_DONE id=24 slot=0 prompt=114 cached=0 gen=512 ttft_s=0.03 decode_s=3.58 tok_s=142.6 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=26 slot=11 prompt=114 cached=0 gen=512 ttft_s=0.03 decode_s=3.59 tok_s=142.5 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=28 slot=15 prompt=236 cached=0 gen=512 ttft_s=0.05 decode_s=3.62 tok_s=141.4 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+engine: 1 running, 0 waiting; 1398 decode steps median 7.03 ms p90 7.13; prefill 586 tokens in 3 calls at 4783 tok/s; KV pool 384 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 1875 prompt tokens hit, 0 snapshots; host RSS 21.2 GiB, 266.3 / 499.3 GiB free
+REQ_DONE id=30 slot=14 prompt=236 cached=0 gen=512 ttft_s=0.05 decode_s=3.65 tok_s=139.9 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=32 slot=12 prompt=236 cached=0 gen=512 ttft_s=0.05 decode_s=3.62 tok_s=141.1 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+engine: 1 running, 0 waiting; 1394 decode steps median 7.09 ms p90 7.20; prefill 321 tokens in 2 calls at 4345 tok/s; KV pool 640 / 1048576 tokens used, 0 preemptions; prefix cache 0 / 2196 prompt tokens hit, 0 snapshots; host RSS 21.2 GiB, 265.7 / 499.3 GiB free
+REQ_DONE id=34 slot=10 prompt=85 cached=0 gen=512 ttft_s=0.03 decode_s=3.63 tok_s=140.8 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=36 slot=9 prompt=85 cached=0 gen=512 ttft_s=0.03 decode_s=3.62 tok_s=141.1 steps=0 tok_per_step=0.00 peers=0.00 finish=2
+REQ_DONE id=38 slot=8 prompt=85 cached=0 gen=512 ttft_s=0.03 decode_s=3.63 tok_s=140.9 steps=0 tok_per_step=0.00 peers=0.00 finish=2

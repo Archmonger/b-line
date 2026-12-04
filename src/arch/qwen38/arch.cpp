@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 
@@ -13,6 +14,22 @@ namespace xenithium::arch::qwen38 {
 using model::Component;
 using model::DType;
 using model::ModelConfig;
+
+const char *family_name(Family f) { return f == Family::qwen4_moe ? "qwen4_moe" : "qwen4_exp"; }
+
+bool family_of(const ModelConfig &mc, Family *out) {
+  auto set = [&](Family f) {
+    if (out) *out = f;
+    return true;
+  };
+  if (mc.model_type() == "qwen4_exp") return set(Family::qwen4_exp);
+  if (mc.model_type() == "qwen4_moe") return set(Family::qwen4_moe);
+  for (const auto &a : mc.architectures()) {
+    if (a.rfind("Qwen4Exp", 0) == 0) return set(Family::qwen4_exp);
+    if (a.rfind("Qwen4Moe", 0) == 0) return set(Family::qwen4_moe);
+  }
+  return false;
+}
 
 int Config::full_layers() const {
   return static_cast<int>(std::count(full_attention.begin(), full_attention.end(), true));
@@ -32,6 +49,7 @@ int as_int(int64_t v, const char *key) {
 Config Config::parse(const ModelConfig &mc) {
   const json::Value &t = mc.text();
   Config c;
+  family_of(mc, &c.family);  // (a config the entry did not match keeps qwen4_exp: the tests parse bare text configs)
   c.hidden = as_int(ModelConfig::need_int(t, "hidden_size"), "hidden_size");
   c.layers = as_int(ModelConfig::need_int(t, "num_hidden_layers"), "num_hidden_layers");
   c.vocab = ModelConfig::need_int(t, "vocab_size");
@@ -51,6 +69,8 @@ Config Config::parse(const ModelConfig &mc) {
   c.partial_rotary = ModelConfig::need_num(t, "partial_rotary_factor");
   const json::Value &rope = ModelConfig::need(t, "rope_parameters");
   c.rope_theta = ModelConfig::need_num(rope, "rope_theta");
+  if (rope.get("mrope_section"))
+    for (const int64_t v : ModelConfig::need_ints(rope, "mrope_section")) c.mrope_section.push_back(as_int(v, "mrope_section"));
   c.output_gate = ModelConfig::need_str(t, "output_gate_type");
   c.idx_heads = as_int(ModelConfig::need_int(t, "indexer_n_heads"), "indexer_n_heads");
   c.idx_kv_heads = as_int(ModelConfig::need_int(t, "indexer_kv_heads"), "indexer_kv_heads");
@@ -176,7 +196,7 @@ class Qwen38 final : public model::Arch {
 
   std::string describe() const override {
     std::ostringstream o;
-    o << "qwen38 (Qwen3.8-Flash-Next, qwen4_exp): " << c_.layers << " layers (" << c_.full_layers() << " full-attention QSA, "
+    o << (c_.family == Family::qwen4_moe ? "qwen38 (Qwen4 MoE, qwen4_moe): " : "qwen38 (Qwen3.8-Flash-Next, qwen4_exp): ") << c_.layers << " layers (" << c_.full_layers() << " full-attention QSA, "
       << c_.layers - c_.full_layers() << " Gated DeltaNet), hidden " << c_.hidden << ", vocab " << c_.vocab << "\n"
       << "  QSA: " << c_.q_heads << " q / " << c_.kv_heads << " kv heads x " << c_.head_dim << ", rotary "
       << static_cast<int>(c_.head_dim * c_.partial_rotary) << " dims, theta " << c_.rope_theta << ", gate " << c_.output_gate
@@ -310,8 +330,9 @@ class Qwen38 final : public model::Arch {
       bad.push_back("PLE block is under layer " + std::to_string(pl) + " but config ple_layer_ids [" +
                     std::to_string(c_.ple_layer_ids[0]) + "] (1-based) names layer " + std::to_string(c_.ple_layer));
     } else {
-      want(L(pl, "ple.key_proj.weight"), bf, {HC, H});
-      want(L(pl, "ple.value_proj.weight"), bf, {H, H});
+      // [out, in] = [hc x hidden | hidden, ple_embed_dim] (equal to hidden in both checkpoints; checked as the config names it)
+      want(L(pl, "ple.key_proj.weight"), bf, {HC, c_.ple_dim});
+      want(L(pl, "ple.value_proj.weight"), bf, {H, c_.ple_dim});
       want(L(pl, "ple.conv1d.weight"), bf, {HC, 1, c_.ple_conv_kernel});
       want(L(pl, "ple.norm_conv.weight"), bf, {HC});
       want(L(pl, "ple.norm_key.weight"), bf, {HC});
@@ -382,7 +403,7 @@ class Qwen38 final : public model::Arch {
   // computes half of the shared expert's intermediate columns.
   // hyper-connections: replicated (a split would need a cross-card exchange per
   //        mixer, which costs more than the weight reads it saves). Per layer the injection rows
-  //        follow the down rows in one matrix (320 + 4 rows, padded to 336), one GEMM.
+  //        follow the down rows in one matrix (hc_lowrank + hc_count rows padded to 16: Qwen3.8 320 + 4 -> 336, Qwen4 256 + 4 -> 272), one GEMM.
   //   lm_head: vocab rows split; embedding: pinned host (a step gathers a few rows).
   //   PLE block weights: replicated, key_proj | value_proj one matrix; its n-gram table stays on
   //        NVMe (not in this plan: arch/qwen38/ple_table reads it per step).
@@ -541,7 +562,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
     row("shared expert x" + std::to_string(c_.layers), shared, shared / C, "replicated; each step splits it between the cards");
   }
   {
-    const double ple = dense(HC, H, 1) + dense(H, H, 1) + bf16(HC, c_.ple_conv_kernel, 1);
+    const double ple = dense(HC, c_.ple_dim, 1) + dense(H, c_.ple_dim, 1) + bf16(HC, c_.ple_conv_kernel, 1);
     row("PLE block (layer " + std::to_string(c_.ple_layer) + ")", ple, ple,
         "replicated; its n-gram table is read from NVMe (" + std::to_string(c_.ple_heads()) + " rows per token)");
   }
@@ -624,15 +645,10 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
 model::ArchEntry entry() {
   return {
       "qwen38",
-      "Qwen3.8-Flash-Next (qwen4_exp): hybrid GDN + sparse-indexed GQA, 512-expert int4 MoE, hyper-connections, PLE",
+      "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4-35B-A3B (qwen4_moe): hybrid GDN + sparse-indexed GQA, int4 MoE, hyper-connections, PLE",
       "Flash-Next MoE",
       "qwen4_exp",
-      [](const ModelConfig &mc) {
-        if (mc.model_type() == "qwen4_exp") return true;
-        for (const auto &a : mc.architectures())
-          if (a.rfind("Qwen4Exp", 0) == 0) return true;
-        return false;
-      },
+      [](const ModelConfig &mc) { return family_of(mc, nullptr); },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> {
         Config c = Config::parse(mc);  // ple_layer from config; validate() checks it against the checkpoint
         return std::make_unique<Qwen38>(std::move(c));

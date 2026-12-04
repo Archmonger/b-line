@@ -1,0 +1,72 @@
+```python
+"""ttl_cache.py — Thread-safe LRU cache with per-entry TTL expiry."""
+
+from __future__ import annotations
+
+import threading
+import time
+import functools
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Hashable, TypeVar, Generic
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+@dataclass(frozen=True)
+class CacheStats:
+    """Snapshot of cache statistics."""
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    expirations: int = 0
+    sets: int = 0
+    deletes: int = 0
+    clears: int = 0
+
+    @property
+    def hit_rate(self) -> float:
+        """Return the hit rate as a float between 0 and 1."""
+        total = self.hits + self.misses
+        return self.hits / total if total else 0.0
+
+
+class TTLCache(Generic[F]):
+    """Thread-safe LRU cache with per-entry time-to-live expiry.
+
+    Parameters
+    ----------
+    maxsize : int
+        Maximum number of entries. Must be positive.
+    ttl : float
+        Default time-to-live in seconds for each entry. Must be positive.
+    time_func : callable, optional
+        A function returning the current time (for testing). Defaults to
+        ``time.monotonic``.
+
+    Raises
+    ------
+    ValueError
+        If *maxsize* or *ttl* is not positive.
+    """
+
+    def __init__(
+        self,
+        maxsize: int,
+        ttl: float,
+        time_func: Callable[[], float] | None = None,
+    ) -> None:
+        if maxsize <= 0:
+            raise ValueError("maxsize must be a positive integer")
+        if ttl <= 0:
+            raise ValueError("ttl must be a positive number")
+
+        self._maxsize: int = maxsize
+        self._ttl: float = ttl
+        self._time: Callable[[], float] = time_func or time.monotonic
+
+        # OrderedDict maps key -> (value, expiry_timestamp)
+        self._store: OrderedDict[Hashable, tuple[Any, float]] = OrderedDict()
+        self._lock: threading.Lock = threading.Lock()
+        self._

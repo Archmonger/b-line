@@ -1,9 +1,14 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen38/ple_table.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -87,6 +92,14 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, int threads) 
   if (rows != L_.padded_rows)
     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, threads);
+  // XEN_PLE_RESIDENT=1 (Qwen4: 21.1 GB of int8 rows on a host with RAM to spare): the whole table in host memory,
+  // a step's rows are copies instead of preads through the page cache. Refused below the table + 8 GiB of MemAvailable.
+  if (const char *e = std::getenv("XEN_PLE_RESIDENT"); e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0)) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t b = reader_->make_resident(uint64_t{8} << 30, std::max(threads, 16));
+    std::fprintf(stderr, "ple: table resident in host memory: %.2f GiB (%lld rows x %zu B) in %.1f s\n", static_cast<double>(b) / (1ull << 30),
+                 static_cast<long long>(rows), row_bytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
 }
 
 void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {

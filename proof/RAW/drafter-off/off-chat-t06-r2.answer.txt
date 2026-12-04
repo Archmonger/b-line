@@ -1,0 +1,17 @@
+# Heat Pumps in Cold Climates: A Comprehensive Guide
+
+## How a Heat Pump Works
+
+A heat pump is fundamentally a machine that moves heat from one place to another rather than generating heat by burning fuel. The process relies on the thermodynamic property that a liquid refrigerant absorbs heat from its surroundings when it evaporates (changes from liquid to gas) and releases heat when it condenses (changes from gas to liquid).
+
+The core components form what is called the vapor-compression refrigeration cycle. A refrigerant circulates through four main parts: the evaporator, the compressor, the condenser, and an expansion valve. In heating mode, the outdoor coil acts as the evaporator. Even when the outdoor air feels frigid to you, it still contains thermal energy. The refrigerant, which boils at an extremely low temperature (often below -40 °C for modern cold-climate refrigerants like R-410A or R-32), absorbs heat from the outdoor air and evaporates into a low-pressure gas. The compressor then squeezes this gas, raising its pressure and temperature dramatically—often to 60 °C or higher. This hot, high-pressure gas flows through the condenser coil inside your home, where it releases heat into your air-handling system and condenses back into a liquid. The expansion valve then reduces the pressure of the liquid refrigerant, cooling it down so it can absorb heat again outdoors, and the cycle repeats continuously.
+
+In cooling mode, a reversing valve flips the direction of refrigerant flow so that the indoor coil absorbs heat and the outdoor coil rejects it—essentially running the cycle in reverse, like an air conditioner.
+
+The key insight is that a heat pump does not create heat from electricity alone; it harvests free thermal energy from the outdoor air and "pumps" it indoors. This is why a heat pump can deliver more heating energy than the electrical energy it consumes.
+
+## What COP Means and How It Varies with Outdoor Temperature
+
+COP stands for Coefficient of Performance. It is the ratio of useful heating energy delivered to the electrical energy consumed. A COP of 3.0 means that for every 1 kWh of electricity you feed the heat pump, it delivers 3 kWh of heat into your home. A COP of 2.0 means you get twice as much heat as the electricity you put in.
+
+In moderate temperatures—say, +7 °C outdoors—a modern cold-climate heat pump might achieve a COP of

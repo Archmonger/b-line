@@ -2,9 +2,11 @@
 // against the buffers the checkpoint stores), the token ids -> table row ids, and the rows read
 // in place from the shards (model::RowReader) and dequantised to bf16 (FP8 code table, int8 rows or BF16).
 //
-// The table is 320,001,536 rows x 160 FP8 (47.68 GiB) in 128 shard tensors over 10 files; it
+// Qwen3.8's table is 320,001,536 rows x 160 FP8 (47.68 GiB) in 128 shard tensors over 10 files; it
 // does not fit next to the rest of the model in a 64 GB host, so a step reads its rows from the
-// drive: heads (16) rows per token.
+// drive: heads (16) rows per token. Qwen4-35B-A3B's is 160,003,584 rows x 128 (16 primes from 10M, padded to
+// 512; the int8-row bake 21.1 GB), small enough to hold in host RAM (XEN_PLE_RESIDENT=1, ple_table.cpp).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <array>

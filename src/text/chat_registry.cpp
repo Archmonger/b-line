@@ -1,9 +1,11 @@
 // Chat formats by arch id: one line per arch that has one.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/text/chat_formats.hpp"
 #include "xenithium/text/chat.hpp"
 
 #include <fstream>
 #include <sstream>
+#include <string>
 
 #include "xenithium/text/jinja.hpp"
 
@@ -27,8 +29,29 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   return nullptr;
 }
 
+namespace {
+
+// config.json's model_type in a checkpoint directory ("" when unreadable); Qwen4's text-only type (qwen4_moe_text, top
+// level or text_config) reads as qwen4_moe
+std::string model_type_of(const std::string &dir) {
+  std::ifstream f(dir + "/config.json", std::ios::binary);
+  if (!f) return {};
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  json::Value v;
+  if (!json::parse(ss.str(), v) || !v.is_object()) return {};
+  const std::string *t = v.get_string("model_type");
+  if (t && (*t == "qwen4_moe" || *t == "qwen4_moe_text")) return "qwen4_moe";
+  if (const json::Value *tc = v.get_object("text_config"))  // a nested text config names the family too
+    if (const std::string *n = tc->get_string("model_type"); n && (*n == "qwen4_moe" || *n == "qwen4_moe_text")) return "qwen4_moe";
+  return t ? *t : std::string();
+}
+
+}  // namespace
+
 std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id, const std::string &model_dir, std::string_view source, std::string *note) {
-  auto base = open_chat_format(arch_id);
+  // one arch module serves two families with different chat formats: Qwen4 (qwen4_moe) under arch qwen38
+  auto base = arch_id == "qwen38" && model_type_of(model_dir) == "qwen4_moe" ? make_chat_format(ChatTemplate::qwen4) : open_chat_format(arch_id);
   auto say = [&](const std::string &s) {
     if (note) *note = s;
   };

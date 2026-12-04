@@ -1,4 +1,5 @@
 // xenithium-probe's run-wide flags (probe.hpp), set by main.cpp's option parser.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <vector>
 #include <string>
 #include <stdexcept>
@@ -66,6 +67,7 @@ bool g_pf_moe_fast = false;
 int g_pf_dense_a8 = 0;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC on W8A16
 // --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
 bool g_q38_pf_wire_bf16 = false;
+bool g_q38_dec_wire_bf16 = false;  // --dec-wire bf16 (ModelOptions::decode_wire_bf16)
 int g_q38_moe_dn_ks = 0;
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -84,6 +86,7 @@ bool g_kv_lend_idle = false;  // --kv-lend-idle 1: probe model refills (Model:le
 int g_moe_gu_ks = 0;
 std::string g_w4_tensors;
 int g_w4_mse = 0;  // model --w4-mse 1
+int g_w4_rot = 0;  // model --w4-rot 1 (ModelOptions::w4_rot)
 int g_gdn_w4 = 0;  // model --gdn-w4 0..3 (ModelOptions:gdn_w4): bit 1 qkv | z, bit 2 out_proj from the dir's int4 GPTQ tensors
 std::string g_gdn_cap;  // model --gdn-cap FILE: the GDN trunk's calibration inputs (XGC1)
 int g_gdn_cap_rows = 4096, g_gdn_cap_every = 4;  // model --w4 PAT.., int8 plan matrices loaded as int4 RTN (ModelOptions:w4_tensors)

@@ -7,6 +7,7 @@
 // Per layer: routing vs a host reference, h vs the reference (<= 4 ulps, <= 0.5 % off), the
 // output vs the reference fed the device's h, both cards bit-identical, cold experts (pinned
 // host, read over PCIe) bit-identical to hot, then the timing table against the read floor.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -117,6 +118,11 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
       if (!t.empty()) layers.push_back(std::stoi(t));
   }
   std::sort(layers.begin(), layers.end());
+  if (layers.empty() || layers.front() < 0 || layers.back() >= cfg.layers) {
+    std::fprintf(stderr, "probe moe: --layers %s: every layer must be in 0..%d (e.g. --layers 0,%d,%d)\n", layers_arg.c_str(), cfg.layers - 1,
+                 cfg.layers / 2, cfg.layers - 1);
+    return 2;
+  }
   const std::string P = "model.language_model.";
   std::vector<m::DenseSpec> plan;
   for (const auto &sp : arch->dense_plan(ck, m::DeployParams{}))

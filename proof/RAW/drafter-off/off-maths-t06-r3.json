@@ -1,0 +1,38 @@
+{
+ "label": "off",
+ "name": "off-maths-t06-r3",
+ "request_sent_utc": "2026-12-04T14:54:34.100438Z",
+ "request": {
+  "model": "qwen4-35b-a3b",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Solve each problem step by step, showing all working.\n1. What is the probability that at least two of 23 people share a birthday (365 equally likely days)? Give the exact expression and a decimal to 4 places.\n2. Find the sum of all integers from 1 to 1000 that are divisible by 3 or 5.\n3. Solve the system: 3x + 2y - z = 1, 2x - 2y + 4z = -2, -x + y/2 - z = 0.\n4. Pipe A fills a tank in 6 hours, pipe B fills it in 9 hours and pipe C drains it in 12 hours. With all three open, how long does it take to fill the empty tank?\n5. Differentiate f(x) = x^2 e^x sin x, then find the integral of x^2 e^x dx.\nCheck every answer at the end."
+   }
+  ],
+  "max_tokens": 512,
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "seed": 3,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "completion_tokens": 512,
+ "prompt_tokens": 236,
+ "finish_reason": "length",
+ "ttft_s": 0.0476,
+ "decode_s": 3.6226,
+ "total_s": 3.6702,
+ "decode_tok_s": 141.3,
+ "decode_tok_s_excl_first": 141.1,
+ "end_to_end_tok_s": 139.5,
+ "content_chunks": 450,
+ "case": "maths-t06",
+ "repeat": 3
+}

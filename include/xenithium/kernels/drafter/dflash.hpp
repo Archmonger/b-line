@@ -28,6 +28,7 @@
 //                  sampled request: the target's draw uses the same noise)
 // Rings: per (slot, layer) K and V bf16 [ring][hkv][128], position p at p % ring; the window (2,048) + a block fit, so a
 // pass never reads a slot it writes.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -83,8 +84,8 @@ sycl::event df_prep(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, 
                     const df_bf16 *kn, float eps, const DfRope &rope, df_bf16 *qo, df_bf16 *kb, df_bf16 *vb, const DfRing &ring);
 
 // Attention of rows in segments of seg_rows: block row j of a segment (start s) reads the ring keys at positions
-// (s + j - window, s) clipped at 0, then the segment's seg_rows block keys (kb / vb); causal (DSpine): block
-// row j reads block keys 0..j only. part: df_attn_part_floats.
+// (s + j - window, s) clipped at 0, then the segment's seg_rows block keys (kb / vb); causal (DSpine, a DFlash 2 with
+// is_causal true): block row j reads block keys 0..j only. part: df_attn_part_floats.
 size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window);
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
                     const DfRing &ring, int window, float *part, df_bf16 *out, bool causal = false);

@@ -6,7 +6,8 @@
 //
 // Semantics (config.json + the checkpoint):
 //   features  F_p = [h_p(l_0) | ... | h_p(l_4)]: the target's residual after decoder layers dflash_config.target_layer_ids
-//             (the 27B: 5, 19, 33, 47, 61; Flash-Next: 5, 15, 25, 35, 45, the mean of its 4 hyper-connection streams) at
+//             (the 27B: 5, 19, 33, 47, 61; Flash-Next: 5, 15, 25, 35, 45; Qwen4-35B-A3B: 19, 23, 27, 31, 35; for both
+//             qwen38 models the mean of the 4 hyper-connection streams of the completed layer, as SGLang captures them) at
 //             every verified position p (bf16; 5 x hidden)
 //   context   T_p = rms_norm(fc . F_p, hidden_norm) (fc [hidden][5 hidden]); per drafter layer l: K_l(p) = rope_p(k_norm(
 //             k_proj_l T_p)), V_l(p) = v_proj_l T_p, kept per sequence for the sliding window (2,048 positions)
@@ -14,7 +15,8 @@
 //             x = embed(ids) (the target's embedding), then 5 Qwen3 decoder layers (plain RMSNorm, q / k norms, rope theta
 //             theta from config.json over all 128 dims (27B 1e7, Flash-Next 1e4), 32 q / 8 kv heads, SwiGLU (17,408 / 7,680)), each sublayer wrapped in the grouped dynamic two-tap
 //             convolution (prepare on its input, finish on its output; kernels::df_conv); attention is NON-causal over the
-//             block and reads the context keys at positions (s + j - 2,048, s) for row j
+//             block (z-lab's checkpoints; is_causal true, RadixArk's Qwen4 drafter: row j reads block rows 0..j) and reads
+//             the context keys at positions (s + j - 2,048, s) for row j
 //   drafts    h = rms_norm(x, norm); logits = the target's lm_head (h); per row j >= 1 the 16 best tokens, then the candidate
 //             selector walks from the anchor: draft_j = argmax_b logit_j(b) + <P[draft_{j-1}] * proj(h_j), S[b]> (greedy:
 //             the drafts are deterministic, so the engine's acceptance rule p(draft) keeps sampling exact)
@@ -27,6 +29,7 @@
 // shape (segments, context rows, block rows, first context row, wire parity), replayed together; the stages go out
 // stage-major over the cards and no host-blocking call sits between a card's mailbox sum and its peer's (a device-to-host
 // copy in the card loop would hold card 1's submission until card 0's 1 s mailbox wait times out).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <algorithm>

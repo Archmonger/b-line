@@ -1,0 +1,48 @@
+[14:49:18] proof runner start, deadline 15:15:14 UTC (25 min)
+[14:49:18] == on: start server (25 min left)
+on ready (health 200) in 18 s, pid 4015171 (xenithium-serve), cwd ~/xen-build-8aa68ea
+[14:49:38] on evidence saved
+[14:49:38] on reproduce.sh (6 cases x 3, needle 1)
+[14:50:31] on reproduce rc 0
+story-t06    run 3:  512 tokens  decode  186.5 tok/s  end-to-end  184.3 tok/s  first token    33 ms  (length)
+
+case          decode tok/s: median (min-max)    end-to-end median
+chat-t06       249.1 (245.7-250.6)              244.5
+chat-greedy    266.8 (265.9-266.9)              262.0
+code-t06       377.2 (376.7-407.4)              367.6
+code-greedy    425.9 (423.8-428.7)              413.7
+maths-t06      419.4 (413.9-452.3)              403.6
+story-t06      186.5 (186.0-190.8)              184.3
+all runs       321.8 median of 18 runs
+
+needle: 127667 prompt tokens, first token after 21.6 s (5921 tok/s prompt read), answer 'violet-anchor-4127' -> FOUND
+[14:50:34] on: xenithium-bench concurrency 1 x3 (the 4 Dec bench, thinking off)
+  bench 1 user run 1: 333 tok/s
+  bench 1 user run 2: 324 tok/s
+  bench 1 user run 3: 333 tok/s
+[14:53:23] on server REQ_DONE lines: 128
+stopped test server 4015171
+[14:53:25] == off: start server (21 min left)
+off ready (health 200) in 17 s, pid 4052152 (xenithium-serve), cwd ~/xen-build-8aa68ea
+[14:53:42] off evidence saved
+[14:53:42] off reproduce.sh (6 cases x 3, needle 0)
+[14:54:48] off reproduce rc 0
+story-t06    run 1:  512 tokens  decode  141.1 tok/s  end-to-end  139.9 tok/s  first token    31 ms  (length)
+story-t06    run 2:  512 tokens  decode  141.4 tok/s  end-to-end  140.2 tok/s  first token    31 ms  (length)
+story-t06    run 3:  512 tokens  decode  141.2 tok/s  end-to-end  140.0 tok/s  first token    31 ms  (length)
+
+case          decode tok/s: median (min-max)    end-to-end median
+chat-t06       140.9 (140.4-141.1)              139.4
+chat-greedy    143.2 (143.1-143.3)              141.8
+code-t06       141.2 (140.9-141.6)              139.8
+code-greedy    142.9 (142.8-143.1)              141.5
+maths-t06      141.3 (140.2-141.6)              139.5
+story-t06      141.2 (141.1-141.4)              140.0
+all runs       141.4 median of 18 runs
+[14:54:51] off server REQ_DONE lines: 19
+stopped test server 4052152
+[14:54:53] restore
+no test server running
+started serve-qwen4-b70.sh
+health 200 after 24 s; :18120 pid 4068936 build ~/xen-build-8aa68ea parent serve-qwen4-b70.sh
+[14:55:16] RUN-DONE

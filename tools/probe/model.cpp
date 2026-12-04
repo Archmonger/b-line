@@ -53,6 +53,7 @@
 // The timed steps also report the MoE split: each launch's time on both cards and the cold
 // experts per step (unique routed experts not in VRAM: per card per layer, and the critical path
 // = sum over layers of the larger card's count, since the combine waits for the slower card).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -176,6 +177,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;
@@ -209,6 +211,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       if (!t.empty()) mo.w4_tensors.push_back(t);
   }
   mo.w4_mse = g_w4_mse != 0;
+  mo.w4_rot = g_w4_rot != 0;
   mo.gdn_w4 = g_gdn_w4;
   mo.moe_down_bf16 = moe_down_bf16;
   mo.moe_dn_ksplit = moe_dn_ks;
@@ -278,7 +281,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
                 bf16.empty() ? "-" : bf16.c_str(), moe_down_bf16 ? "bf16 (reference)" : "fp32 (shipped)",
                 moe_dn_ks > 0 ? std::to_string(moe_dn_ks).c_str() : "default");
   if (!mo.w4_tensors.empty())
-    std::printf("model: numerics switch (engine round 122): %d dense matrices int8 -> int4 g128 RTN (--w4 %s)\n", ls.w4_overrides, g_w4_tensors.c_str());
+    std::printf("model: numerics switch (engine round 122): %d dense matrices int8 -> int4 g128 RTN (--w4 %s%s%s)\n", ls.w4_overrides, g_w4_tensors.c_str(),
+                g_w4_mse ? ", MSE clip" : "", g_w4_rot ? ", Hadamard-128 basis" : "");
   std::printf("model: MoE card balance: %s\n", g_tp == 1 ? "TP1 (every expert whole on the one card)"
                                                 : g_tp == 4 ? "TP4 (each card 1/4 of every expert, 32-column quarters)"
                                                 : moe_tp    ? "expert TP (each card 1/2 of every expert)"

@@ -1,0 +1,59 @@
+## server process: comm xenithium-serve, card selection variables from its own environment:
+XEN_DRAFTER_CUT=0
+XEN_DRAFTER_MODEL=~/models-qwen4/Qwen4-35B-A3B-Dflash2
+XEN_EFFORT_RAISE=1
+XEN_KV=int8-v4
+XEN_KV_POOL_TOKENS=auto
+XEN_MOE_CPU=off
+XEN_PORT=8019
+XEN_PREFILL_CHUNK=4096
+XEN_Q38_TP=1
+XEN_QWEN38_MROPE=1
+XEN_RESERVE=1.6
+XEN_SAMPLE_THREADS=8
+XEN_SLOTS=16
+XEN_VISION=1
+ZE_AFFINITY_MASK=8
+ZE_FLAT_DEVICE_HIERARCHY=FLAT
+## server command line flags (after the binary; model and drafter paths shortened)
+--model ~/models/qwen4-35b-a3b-w4 --host 127.0.0.1 --port 8019 --served-model-name qwen4-35b-a3b --slots 16 --context 1048576 --kv-pool-tokens auto --kv int8-v4 --kv-split heads --reserve 1.6 
+--graphs 1 --prefill-chunk 4096 --prefill-stall-ms 100 --prefill-part-ms -1 --prefill-merge 16 --prefill-moe auto --prefill-dense w8a8-row --decode-moe w4a16 --gdn-w4 int8 --prefill-cold-stage 128 
+--prefill-fetch 0 --prefill-graphs 0 --sample-threads 8 --warmup 1 --max-queue 0 --queue-policy fifo --queue-aging 10 --queue-timeout 0 --idle-timeout 300 --log-interval 10 --drafter 1 --draft-vocab 
+98304 --drafter-defer 64 --drafter-cut 0 --drafter-tree 7 --drafter-tree-seqs 2 --drafter-tree-noise auto --step-rows 0 --seg-rows 16 --drafter-wide 7 --drafter-tree-wide 15 --drafter-mtp-from 9 
+--drafter-int4 1 --wire bf16 --prefill-wire auto --yarn-tiers on --tp 1 --card 0 --emu-card off --w4-items 1024 --attn-select 0 --prefill-select 0 --decode-attn auto --decode-w4 exact --prefill-attn 
+auto --prefill-w4 a8 --prefill-gemm onednn --attn-tail 2 --prefill-short 32 --prefill-a8-body auto --lm-head auto --lm-head-tiles 32 --draft-head auto --prefill-gemm-rows 1024 --kv-lend on 
+--kv-lend-keep 32768 --kv-lend-park-s 3600 --kv-lend-pressure kv --kv-lend-grace-s 60 --expert-exchange on --prefix-cache 1 --prefix-cache-gib 8 --prefix-mark-min 1024 --prefix-live 0 
+--adaptive-depth 1 --unequal-segments 1 --lookup 4 --conf-rows 1 --mtp-depth 3 --chat-template auto --vision 1 --vision-max-pixels 1048576 --vision-images 16 --media-urls 1 --media-timeout 30 
+--vision-ffmpeg ffmpeg --video-max-pixels 25165824 --video-fps 2 --drafter-model ~/models-qwen4/Qwen4-35B-A3B-Dflash2 --select-heads auto --moe-cpu off --moe-cpu-threads 8 --moe-cpu-pct 70 
+--moe-cpu-min-rows 1 --moe-cpu-min-cold 2 --moe-cpu-timeout-ms 500 --model-alias my-alias --drafter-feat-tap 1 --step-rows 32 --decode-wire bf16
+
+## server startup lines (its own log)
+start-server: per-model settings from models/presets/qwen4-35b-a3b.env
+server: sampling defaults (a request's own values win): temperature 1, top_p 0.95, top_k 20, min_p 0, presence_penalty 0, repetition_penalty 1 (generation_config.json)
+card 0: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 31.3 GiB, 608 GB/s, 2,800 MHz; Intel(R) Arc(TM) Pro B70 Graphics at 0000:c3:00.0
+ple: table resident in host memory: 19.67 GiB (160003584 rows x 132 B) in 0.5 s
+server: model loaded in 11.4 s (TP1 on card 0); 16 slots x 1048576 tokens, KV int8-v4; hot experts 8522 of 10240 (whole on the card); graphs on; DFlash 2 drafter ~/models-qwen4/Qwen4-35B-A3B-Dflash2 (block 8) (draft vocabulary 98432)
+server: DFlash features = the attention input (HC mix) of the next layer (--drafter-feat-tap 1)
+server: KV lending on: 1718 cold experts lent into the KV pool's free pages (1718 slots), KV limit 725440 tokens, keep 32768
+server: KV pool shared by the slots, 1048576 tokens (8.52 / 8.52 GiB on the cards); one request up to 1048576 tokens (max_model_len)
+server: vision on: tower 27 blocks (hidden 1152, 16 heads) loaded in 0.5 s; images up to 1048576 pixels (~1024 tokens each), 16384 image rows on each of 1 cards (1.012 GiB per card); image_url / input_image parts take PNG / JPEG
+server: warm-up took 2840 ms (step graphs recorded 19, drafter graphs 17)
+server: bound-bucket graphs recorded ahead: 11 (step 11, drafter 0) in 80 ms, 2 of 2 buckets, up to 65536 of 1048576 tokens; VRAM free 1.394 -> 1.377 GiB
+server: rows by the drafts' confidence: 10 layouts, 40 step graphs (bound buckets up to 65536 tokens) recorded in 312 ms; VRAM free 1.377 -> 1.311 GiB
+server: bound-bucket graphs recorded ahead: 225 (step 225, drafter 0) in 1787 ms, 15 of 15 buckets, up to 1048576 of 1048576 tokens; VRAM free 1.311 -> 0.939 GiB
+## SYCL runtime view with the server's card selection (Level Zero, ZE_AFFINITY_MASK=8)
+INFO: Output filtered by ONEAPI_DEVICE_SELECTOR environment variable, which is set to level_zero:*.
+To see device ids, use the --ignore-device-selectors CLI option.
+
+[level_zero:gpu] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.18.40734+8]
+## kernel DRM accounting: GPU memory per process on the pair's two cards
+# every process with a DRM handle on the pair's two cards (others skipped), resident VRAM
+c3 (0000:c3:00.0): 1 process(es), 30.91 GiB
+   pid 4015171 xenithium-serve 30.91 GiB
+cf (0000:cf:00.0): 0 process(es), 0.00 GiB
+# processes not readable by this user are not counted
+## versions
+kernel 7.3.7-070307-generic (xe driver in-tree); GPU user-space: Intel compute runtime (NEO) 18.40734 (26.44.40734.8 package), Level Zero loader 1.34.0, IGC 2.43.9
+engine build: commit 8aa68ead368921946f22ce0cb9ad5519f9a93e15 (build rev qwen4-intel-442-1204-2-g8aa68ea), Xenithium + our Qwen4 port and patches, AOT-compiled for the B70 with ocloc 26.44
+cards: c3: Intel Corporation Battlemage G31 [Intel Graphics] ; cf: Intel Corporation Battlemage G31 [Intel Graphics] ; 
+host: AMD EPYC 7713 64-Core Processor, 499 GiB RAM

@@ -16,9 +16,10 @@
 //   score(b)  = sum_h relu(iq_h . kc[b]) / sqrt(128) over the complete blocks b < (p + 1) / 4
 //   select    the top 512 blocks (ties: lowest block; all of them when there are <= 512),
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
-//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / 12); a card's work-group
-//             takes its q heads of one kv head: 12 (one or two cards), 6 (four cards: the kv head on
-//             two cards, each with 6 of its q heads; the same bits per head)
+//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / G, G = q / kv heads: 12 for
+//             qwen4_exp, 8 for qwen4_moe); a card's work-group takes its q heads of one kv head: 12 (one or two cards),
+//             6 (four cards: the kv head on two cards, each with 6 of its q heads; the same bits per head), 8 (qwen4_moe,
+//             one or two cards)
 //   out       bf16(bf16(attn) bf16(sigmoid(gate))) . Wo^T: per card a k slice -> fp32 partials,
 //             two-card sum (wire.hpp).
 //
@@ -66,12 +67,14 @@
 // compression), score (DPAS, every complete block), select (radix top-k on a floor's candidates; a work-group per row up
 // to kQsaSelWholeMax blocks, deeper rows in kQsaChunk-block chunks + one merge), attn (64-token tiles), merge (LSE over tiles, gate), o GEMM (int8, fp32
 // partial), pair_reduce.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 #include <sycl/sycl.hpp>
 
@@ -98,6 +101,14 @@ struct QsaShape {
   float eps = 1e-6f;
   QsaKv kv = QsaKv::i8;
   QsaKvSplit split = QsaKvSplit::heads;
+  // (XEN_QWEN38_MROPE): [call rows][kQsaRopeRow] bf16 (cos 32 | sin 32) rope rows the prep kernel uses instead of the table for the
+  // call's q / k / indexer-q rows and the compressed keys of blocks starting inside the call (qsa_prep_rope_row); null = the table
+  // (the kernel's bits are then unchanged).
+  const qsa_bf16 *rope_rows = nullptr;
+  // (qwen4_moe, XEN_KV_FP4_QAT=1): K and V pass the QAT NVFP4 round-trip (qsa_ref_fp4_roundtrip: per 16 values an
+  // E4M3 scale and E2M1 codes, dequantised) in prep before the cache store, as the model was trained to see them (SGLang
+  // serves Qwen4 that way over a BF16 cache). The store's own format (int8 / int8-v4 / bf16) follows. false: unchanged.
+  bool fp4_qat = false;
   int hq() const { return q_heads / cards; }   // this card's q heads (the ones whose output it gates and projects)
   // this card's kv heads: kv_heads / cards, or (TP4: 2 kv heads over 4 cards) one kv head that
   // cards / kv_heads cards hold alike (cards 2k and 2k + 1 hold kv head k, each with half its q heads)
@@ -129,6 +140,11 @@ struct QsaShape {
   int v_row_bytes() const { return qsa_kv_v4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's V of one head
   int v_scale_bytes() const { return qsa_kv_v4(kv) ? kQsaV4Scales * 2 : 4; }  // V scale bytes per (token, kv head)
 };
+
+// The attention kernel's built head groups: qwen4_exp's 12 q heads per kv head (12 or 6 per card, or 12 with the split by
+// tokens) and qwen4_moe's 8 (8 per card: one or two cards; four cards would need a 4-head or a split-by-tokens 8-head
+// instance, not built). qsa_decode / qsa_rows refuse any other shape.
+bool qsa_heads_built(const QsaShape &s);
 
 struct QsaWeights {
   DenseWeights qkv;  // int8 [q|gate of each head | the partner's q heads (the split) | k | v] of this card's heads x hidden
@@ -324,9 +340,19 @@ struct QsaRowsScratch {
   QsaPairMail pair{};
   int pair_parity = 0;
 };
+// PF_FUSED: one member of a fused group: its rows [rel, rel + m) of the call, its first slice record (words, word_stride
+// as qsa_rows') and its first position. A group's members are contiguous, in the cache, and each ends within kQsaTopBlocks
+// blocks (no score / select launch, which are tied to one segment).
+struct QsaMember {
+  int rel = 0, m = 0;
+  const int32_t *words = nullptr;
+  int64_t pos0 = 0;
+};
+// With `mem` non-empty the call's m rows are the members' rows: the projections, the pair combine and the o stage run once over
+// all m rows, the rest per member (pos0 / words / bound are then ignored). The same bits as a call per member.
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const qsa_bf16 *x, const QsaWeights &w, const QsaCache &c, const qsa_bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
-                   int wire_parity, qsa_bf16 *out, std::optional<int64_t> bound = std::nullopt);
+                   int wire_parity, qsa_bf16 *out, std::optional<int64_t> bound = std::nullopt, std::span<const QsaMember> mem = {});
 
 // Prefill-only experimental native XMX score: 8 queries x 16 keys,
 // with BF16 operands, FP32 accumulation and no post-scale. The caller

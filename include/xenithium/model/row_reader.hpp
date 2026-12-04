@@ -4,6 +4,9 @@
 // one pread on a pool of threads (the caller works too) and returns when all are in `out.
 // Reads go through the page cache: rows that repeat (common n-grams) are memory reads.
 // A random read from NVMe is latency-bound, so a step's rows are read in parallel.
+// Resident (make_resident, Qwen4's 21 GB int8-row PLE table on a host with RAM to spare): the whole table is copied
+// once into one anonymous host buffer and a gather is a memcpy per row (no syscalls, no page-cache misses).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <atomic>
@@ -36,6 +39,13 @@ class RowReader {
   void gather(const int64_t *ids, size_t n, uint8_t *out);
   // Evict the table's files from the page cache (posix_fadvise DONTNEED; clean pages only).
   void drop_cache() const;
+  // Copies every segment into one host buffer (anonymous memory, transparent huge pages advised), read in parallel on
+  // `threads` threads; later gathers copy from it. Throws when /proc/meminfo's MemAvailable is below the table +
+  // reserve_bytes (nothing is allocated then) or on a short read. Returns the bytes held.
+  size_t make_resident(uint64_t reserve_bytes, int threads);
+  bool resident() const { return res_ != nullptr; }
+  // MemAvailable of /proc/meminfo in bytes (0 when unreadable).
+  static uint64_t mem_available();
 
  private:
   void work();
@@ -69,6 +79,8 @@ class RowReader {
   std::atomic<size_t> done_{0};
   std::atomic<bool> failed_{false};
   std::string error_;
+  uint8_t *res_ = nullptr;  // make_resident: rows_ x row_bytes_
+  size_t res_bytes_ = 0;
 };
 
 }  // namespace xenithium:model

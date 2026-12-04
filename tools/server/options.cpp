@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 // xenithium-server's options: the flag table, the shared validation and the help text. Model-specific resolution (an
 // arch's `auto` values, the options it ignores) is in its serving backend (src/arch/<id>/serve.cpp).
 //
@@ -46,6 +47,8 @@
 //   --prefill-chunk calls) --sample-threads N [4]
 // --temperature X --top-p X --top-k N --min-p X --presence-penalty X --repetition-penalty X [the checkpoint's
 //   generation_config.json]: the sampling of requests that send no value of their own
+// --effort-raise 0|1 [0] (Qwen4) "high" and an unset reasoning effort render as xhigh
+//   (XEN_EFFORT_RAISE when the flag is not given; the thinking-budget table still keys on the word sent)
 // --prefill-moe auto|w4a8|w4a16|w4a16-fast [auto] the prefill experts' activations: int8 or bf16 (w4a16-fast: bf16 with
 //   the int4 widen's offset outside the DPAS operand, not the same bits); auto = w4a8 on four cards (the faster form
 //   there), w4a16 on one or two (where the W4A8 kernels are slower)
@@ -56,6 +59,10 @@
 // --gdn-w4 int8|int4|int4-qkvz [int8] the GDN projections' format: int8 rows (converted from the BF16 checkpoint) or
 //   the directory's int4 GPTQ tensors (`xenithium-bake gdn4-calib`; int4-qkvz: in_proj_qkv | z only, out_proj int8):
 //   a numerics change
+// --w4-tensors PAT[,PAT..] [empty] qwen38: the int8 plan matrices whose name contains a pattern load as int4 g128 by
+//   round-to-nearest at load (no bake; only the GDN in_proj_qkv | z and out_proj have a W4 consumer, e.g.
+//   linear_attn.in_proj_qkv,linear_attn.out_proj): a numerics change; --w4-mse 0|1 [0] their scales by the MSE clip search;
+//   --w4-rot 0|1 [0] those matrices in a block-Hadamard basis (H128 along k; their GEMMs rotate the input)
 // --prefill-gemm-rows N [1024] qwen35 with --prefill-gemm onednn: the rows per call from which the wide W4A8 GEMMs
 //   take oneDNN (128..4096). Below 1024: shorter prompts take oneDNN's rounding (a numerics change), and it pays only
 //   while --kv-lend keeps the layouts
@@ -115,7 +122,11 @@
 //
 // qwen38: --drafter-model DIR (~/models/qwen38-flash-next-dflash2) serves the DFlash 2 drafter instead of --mtp (which
 // is then not loaded; --drafter-mtp-from does not apply): 7 drafts per step and an 8-row verify per sequence,
-// --drafter-defer / --drafter-cut / --draft-vocab as above; --mtp-depth applies to MTP only.
+// --drafter-defer / --drafter-cut / --draft-vocab as above; --mtp-depth applies to MTP only. --drafter-int4 does not apply
+// (the drafter's matrices are int8 per row). --drafter-feat-shift 0|1 [0]: a feature of target layer t is captured after
+// the attention mixer of layer t + 1 - shift (0 = layer t's completed output, the mean of its hyper-connection streams:
+// SGLang's capture; 1 = one layer earlier). --drafter-feat-tap 0|1 [0]: 1 = the feature is that layer's attention input
+// (its hyper-connection mixer's learned mix of the 4 streams) instead of the streams' mean.
 //
 // --tp 1|2 [2]: qwen35 on two cards (TP2: every matrix split by head / column, the sums on the two-card wire) or on one
 // (TP1: every matrix whole, no wire; the other card stays free, e.g. for a second server); --card N [0]: TP1's card
@@ -144,6 +155,10 @@
 // the drafters and lm_head stay W4A16; the dense 27B only).
 // --wire bf16|fp32|int8 [bf16] the decode two-card sums' wire: bf16 partials, fp32 partials, or int8 (the dense 27B,
 // TP2: 8-bit codes per 32 columns, 56 % of bf16's bytes, a numerics change).
+// --rows32-from N [0 = 6] (qwen38 with --step-rows 32 / 64) the stream count from which a decode step takes the
+//   32-row budget (2..6): fewer streams then draft deeper (e.g. 4 x 8 rows); the adaptive layouts pick by measured time.
+// --decode-wire auto|bf16|fp32 [auto] (qwen38) the decode GDN / QSA two-card sums' wire: bf16 partials (half the
+//   link bytes; a numerics change, KL-gated) or fp32; auto = fp32. qwen38 does not read --wire.
 // --w4-items N [1024] the decode W4 GEMMs' k split target in work-items (512 = another fp32 order of the group sums).
 // --prefill-attn auto|exact|fast|int8|int8-fast|onednn [auto = int8-fast on int8 KV, fast on bf16 KV] the prefill
 // attention's numerics: exact = the decode path's; fast = the P.V sums as one bf16 number per term (half the P.V work,
@@ -181,6 +196,18 @@
 // next turn continues from against other slots' snapshots; 0 and 0 = the plain least-recently-used store). The two
 // policy switches move no call boundary: outputs are those of the store without them.
 //
+// The Tier-2 KV spillover (--kv-spill-dir DIR, off by default): what the prefix cache's RAM tier gives up - a parked
+// sequence whose KV pages were handed to another request, a preempted request, an evicted cache entry - is written to
+// that directory on NVMe (one file per record, .tmp + fsync + rename, so a reader sees a whole record or none) and its
+// tokens kept in the engine's Tier-2 index. The next request whose prompt starts with those tokens reads the bytes back
+// onto a slot and prefills only its new tail, instead of the whole prompt from token 0. --kv-spill-gib F [0] caps the
+// directory's bytes (the oldest-written records go first, never the one just written; a record the cap took reads as a
+// miss and the sequence takes the cold prefill), --kv-spill-records N [64] bounds how many sequences are held,
+// --kv-spill-min-tokens N [1024] skips writes for sequences too short to be worth one. Standard file I/O only: no
+// /dev/shm (a directory under it is refused) and no driver host-buffer registration, so the tier costs no pinned memory
+// beyond the caller's bounce buffer and survives a restart. XEN_KV_SPILL_DIR / XEN_KV_SPILL_GIB name the same two
+// settings when the flags are not given.
+//
 // --step-rows 8|16|32|64 [0 = the model's], --seg-rows 8|16 [16], --draft-depths D1,D2.. [the built-in table] (qwen35):
 // a step's rows in all; one sequence's verify rows (16 = a DSpine b16 drafter, 16-row GDN logs; 8 = an 8-block DFlash 2
 // drafter, the 8-row GDN logs; llama / flint run 8); drafts per sequence at 1, 2.. sequences.
@@ -210,7 +237,9 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::server_cli {
 
@@ -251,6 +280,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--emu-card", "off|b60|b65", str(o.emu_card)},
       {"--wire", "bf16|fp32|int8", str(o.wire)},
       {"--prefill-wire", "auto|bf16|fp32", str(o.prefill_wire)},
+      {"--decode-wire", "auto|bf16|fp32", str(o.decode_wire)},
+      {"--rows32-from", "0|2..6", i32(o.rows32_from)},
       {"--yarn-tiers", "on|off", str(o.yarn_tiers)},
       {"--threads", "N", i32(o.threads)},
       {"--graphs", "0|1", on(o.graphs)},
@@ -259,6 +290,9 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--prefill-stall-ms", "MS", f64(o.prefill_stall_ms)},
       {"--prefill-part-ms", "MS", f64(o.prefill_part_ms)},
       {"--prefill-merge", "1..16", i32(o.prefill_merge)},
+      {"--prefill-burst-min", "N", i32(o.pf_burst_min)},
+      {"--prefill-burst-ms", "MS", f64(o.pf_burst_ms)},
+      {"--prefill-group-ms", "MS", f64(o.pf_group_ms)},
       {"--prefill-attn", "auto|exact|fast|int8|int8-fast|onednn", str(o.prefill_attn)},
       {"--prefill-w4", "exact|dequant|a8", str(o.prefill_w4)},
       {"--prefill-gemm", "onednn|onednn-all|esimd", str(o.prefill_gemm)},
@@ -284,6 +318,9 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--draft-head", "auto|int8|int4", str(o.draft_head)},
       {"--decode-moe", "auto|w4a8|w4a16", str(o.decode_moe)},
       {"--gdn-w4", "int8|int4|int4-qkvz", str(o.gdn_w4)},
+      {"--w4-tensors", "PAT,PAT", str(o.w4_tensors)},
+      {"--w4-mse", "0|1", i32(o.w4_mse)},
+      {"--w4-rot", "0|1", i32(o.w4_rot)},
       {"--w4-items", "512|1024", i32(o.w4_items)},
       {"--attn-select", "0|32..4096", i32(o.attn_select)},
       {"--select-heads", "auto|same", str(o.select_heads)},
@@ -318,6 +355,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree-wide", "N", i32(o.drafter_tree_wide)},
       {"--drafter-mtp-from", "N", i32(o.drafter_mtp_from)},
       {"--drafter-int4", "0|1", i32(o.drafter_int4)},
+      {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
+      {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
@@ -331,6 +370,15 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--prefix-live", "0|1", i32(o.prefix_live)},
       {"--pc-mark-last", "0|1", i32(o.pc_mark_last)},
       {"--pc-slot-reserve", "0|1", i32(o.pc_slot_reserve)},
+      // Tier-2 KV spillover (off by default; XEN_KV_SPILL_DIR / XEN_KV_SPILL_GIB when the flags are not given)
+      {"--kv-spill-dir", "DIR", str(o.kv_spill_dir)},
+      {"--kv-spill-gib", "F", f64(o.kv_spill_gib)},
+      {"--kv-spill-records", "N", i32(o.kv_spill_records)},
+      {"--kv-spill-min-tokens", "N", i64(o.kv_spill_min_tokens)},
+      // thinking budget (0 = off; XEN_THINKING_BUDGET when the flag is not given)
+      {"--thinking-budget", "N", i32(o.thinking_budget)},
+      {"--thinking-budget-table", "TABLE", str(o.thinking_budget_table)},
+      {"--thinking-end-str", "STR", str(o.thinking_end_str)},
       // image input
       {"--vision", "0|1", i32(o.vision)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
@@ -348,6 +396,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--min-p", "X", str(o.min_p)},
       {"--presence-penalty", "X", str(o.presence_penalty)},
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
+      {"--effort-raise", "0|1", i32(o.effort_raise)},
       // serving loop
       {"--warmup", "0|1", on(o.warmup)},
       {"--sample-threads", "N", i32(o.sample_threads)},
@@ -357,6 +406,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--queue-timeout", "S", f64(o.queue_timeout_s)},
       {"--idle-timeout", "S", i32(o.idle_timeout_s)},
       {"--cors-origin", "O", str(o.cors_origin)},
+      {"--api-key-file", "FILE", str(o.api_key_file)},
+      {"--model-alias", "A,B", str(o.model_alias)},
       {"--log-interval", "S", f64(o.log_interval_s)},
   };
 }
@@ -375,7 +426,7 @@ int validate(const serve::Options &o) {
   };
   if (o.model_dir.empty()) return bad("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
-  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
+  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
       !one_of(o.lm_head, {"auto", "int8", "int4", "int4-rescore"}) || o.lm_head_tiles < 1 || o.lm_head_tiles > 32 || !one_of(o.draft_head, {"auto", "int8", "int4"}) ||
       o.prefill_chunk < 0 || o.prefill_chunk % 4 || o.draft_vocab < 0 || o.draft_vocab % 32 || !one_of(o.prefill_moe, {"auto", "w4a8", "w4a16", "w4a16-fast"}) ||
@@ -383,12 +434,18 @@ int validate(const serve::Options &o) {
       !one_of(o.kv_lend, {"on", "off"}) || o.kv_lend_keep < 0 || o.kv_lend_park_s < 0 || o.kv_lend_grace_s < 0 ||
       !one_of(o.kv_lend_pressure, {"kv", "lru", "idle"}) || !one_of(o.kv_split, {"heads", "tokens"}) ||
       !one_of(o.expert_exchange, {"on", "off"}))
-    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast, --decode-moe auto|w4a8|w4a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
+    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast, --decode-moe auto|w4a8|w4a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
   if (o.drafter_defer < 0 || (o.drafter_defer > 0 && o.drafter_defer < 8) || o.drafter_defer > 512 || !(o.drafter_cut >= 0 && o.drafter_cut < 1) ||
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
+  if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
+  if (o.w4_mse != 0 && o.w4_mse != 1) return bad("--w4-mse takes 0 or 1");
+  if (o.w4_rot != 0 && o.w4_rot != 1) return bad("--w4-rot takes 0 or 1");
+  if (o.rows32_from != 0 && (o.rows32_from < 2 || o.rows32_from > 6)) return bad("--rows32-from takes 0 (the default, 6) or 2..6");
+  if (o.w4_rot != 0 && o.w4_tensors.empty()) return bad("--w4-rot 1 rotates the --w4-tensors matrices: name them (e.g. linear_attn.in_proj_qkv)");
   if (!one_of(o.drafter_tree_noise, {"auto", "on", "off"})) return bad("--drafter-tree-noise takes auto, on or off");
   {  // Step rows
     std::vector<int> dd;
@@ -414,6 +471,9 @@ int validate(const serve::Options &o) {
   if (!one_of(o.decode_attn, {"auto", "exact", "fast", "int8", "int8-fast"}) || (o.decode_attn.rfind("int8", 0) == 0 && o.kv == "bf16"))
     return bad("--decode-attn takes auto|exact|fast|int8|int8-fast (int8* need --kv int8 | int8-v4)");
   if (o.prefill_select != 0 && (o.prefill_select < 32 || o.prefill_select > 4096)) return bad("--prefill-select takes 0 (dense) or 32..4096 pages");
+  if (!(o.pf_group_ms >= 0)) return bad("--prefill-group-ms takes a time >= 0 (ms, 0 = off)");
+  if (o.pf_burst_min < 0 || !(o.pf_burst_ms >= 0))
+    return bad("--prefill-burst-min takes a waiting-prompt count >= 0 (0 = off), --prefill-burst-ms a time >= 0 (ms)");
   if (o.prefill_merge < 1 || o.prefill_merge > 16) return bad("--prefill-merge takes 1 (a call per prompt) to 16 prompts per call");
   if (!one_of(o.select_heads, {"same", "auto"})) return bad("--select-heads takes auto (each sequence measures its heads' page counts) or same (N pages for every head)");
   if (o.attn_select != 0 && !one_of(o.decode_attn, {"auto", "exact", "int8-fast"}))
@@ -433,6 +493,16 @@ int validate(const serve::Options &o) {
   if (o.attn_tail < 0 || o.attn_tail > 2 || (o.prefix_cache != 0 && o.prefix_cache != 1) || (o.prefix_live != 0 && o.prefix_live != 1) || !(o.prefix_cache_gib >= 0) || o.prefix_mark_min < 0 ||
       (o.pc_mark_last != 0 && o.pc_mark_last != 1) || (o.pc_slot_reserve != 0 && o.pc_slot_reserve != 1))
     return bad("--attn-tail takes 0, 1 or 2, --prefix-cache, --prefix-live, --pc-mark-last and --pc-slot-reserve take 0 or 1, --prefix-cache-gib a size >= 0, --prefix-mark-min a token count >= 0");
+  if (!(o.kv_spill_gib >= 0) || o.kv_spill_records < 0 || o.kv_spill_min_tokens < 0)
+    return bad("--kv-spill-gib takes a size >= 0 GiB (0 = uncapped), --kv-spill-records a record count >= 0 (0 = no bound), --kv-spill-min-tokens a token count >= 0");
+  if (!o.thinking_budget_table.empty()) {
+    xenithium::server::ThinkingTable tt;
+    std::string terr;
+    if (!xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr)) return bad(("--thinking-budget-table: " + terr).c_str());
+  }
+  if (o.thinking_budget < 0)
+    return bad("--thinking-budget takes a reasoning-token count >= 0 (0 = off: no request's reasoning block is touched)");
+  if (o.effort_raise != 0 && o.effort_raise != 1) return bad("--effort-raise takes 0 or 1 (XEN_EFFORT_RAISE the same)");
   if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
     return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))
@@ -482,6 +552,31 @@ int parse(int argc, char **argv, serve::Options &o) {
       std::fprintf(stderr, "--kv-pool-tokens 0 (a fixed context per slot) was removed: the slots share one KV pool; pass auto or a token count\n");
       return 2;
     }
+  }
+  // The environment names the Tier-2 spill settings when the flags were not given (a unit file or container env that
+  // carries the directory for every launch); --kv-spill-dir / --kv-spill-gib on the command line win over it.
+  if (o.kv_spill_dir.empty())
+    if (const char *v = util::env_value("XEN_KV_SPILL_DIR")) o.kv_spill_dir = v;
+  if (o.kv_spill_gib == 0)
+    if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = std::atof(v);
+  // Burst admission (XEN_PREFILL_BURST_MIN) the same way; --prefill-burst-min wins.
+  if (o.pf_burst_min == 0)
+    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = std::atoi(v);
+  // The same for the thinking budget (a launcher that sets it for every model on the host); --thinking-budget wins.
+  if (o.thinking_budget == 0)
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = std::atoi(v);
+  if (o.thinking_budget_table.empty())
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET_TABLE")) o.thinking_budget_table = v;
+  // the effort raise the same way; --effort-raise wins
+  if (o.effort_raise < 0) {
+    const char *v = util::env_value("XEN_EFFORT_RAISE");
+    o.effort_raise = v ? std::atoi(v) : 0;
+  }
+  if (!o.thinking_budget_table.empty()) {  // the table switches the feature on at its own default
+    xenithium::server::ThinkingTable tt;
+    std::string terr;
+    if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && o.thinking_budget == 0)
+      o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
   }
   return validate(o);
 }

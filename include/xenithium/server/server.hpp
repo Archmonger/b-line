@@ -16,6 +16,7 @@
 // guided_choice, structured_outputs json / choice) is enforced token by token
 // (text/json_constraint.hpp); guided_regex / guided_grammar answer 400. No API key: `Authorization` is accepted and ignored. A client that
 // disconnects mid-generation cancels its request in the engine immediately.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -29,6 +30,8 @@
 #include "xenithium/util/machine.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/chat_request.hpp"
+#include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
@@ -87,6 +90,16 @@ struct Config {
   size_t max_output_buffer = 64ull * 1024 * 1024;  // per connection; a slower reader is dropped
   int idle_timeout_s = 300;  // close a connection with no traffic and no request; 0 = never
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
+  // non-empty = every /v1/* route needs "Authorization: Bearer <api_key>" (401 otherwise); /health, /ping, /version and
+  // /metrics stay open, as in vLLM. Empty = no auth (the old behaviour).
+  std::string api_key;
+  // model names a request may send besides the served name (exact match; /v1/models still lists the served name only).
+  std::vector<std::string> model_aliases;
+  // per-effort thinking budgets (on = the table decides every chat request's budget; see thinking_budget.hpp).
+  ThinkingTable thinking;
+  // Qwen4: "high" and an unset reasoning effort render as xhigh (text::ChatOptions::effort_raise).
+  // --effort-raise 1 / XEN_EFFORT_RAISE=1.
+  bool effort_raise = false;
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;

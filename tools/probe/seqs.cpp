@@ -31,6 +31,7 @@
 // DFlash drafter loaded (--dflash DIR: its verify segments of 5-8 rows).
 // XEN_PROBE_PROFILING=0: queues without event profiling, as the server (the prompt reads at the
 // served rate; the eager profile is skipped).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <concepts>
@@ -459,6 +460,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;
