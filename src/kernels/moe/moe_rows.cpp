@@ -1,4 +1,5 @@
 // Xenithium · MoE block over many rows.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 #include <algorithm>
@@ -674,8 +675,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   if (!parts.empty() && covered != m) throw std::invalid_argument("moe_rows: the split's parts cover every row");
   const bool routed = wire && wire->routed;
-  if (routed && (parts.empty() || !wire->shared_own_rows || !blocks8))
-    throw std::invalid_argument("moe_rows: routed rows need the split's parts, the shared expert on own rows and the W4A8 blocks");
+  // (W4A16: the routing alone is shared, x stays the bf16 rows every card holds; W4A8: the int8 x too, which only the
+  // block kernels read as the owners quantised it)
+  if (routed && (parts.empty() || !wire->shared_own_rows || (a8 && !blocks8)))
+    throw std::invalid_argument("moe_rows: routed rows need the split's parts, the shared expert on own rows, and W4A16 or the W4A8 blocks");
   const int max_segs = moe_rows_max_segs(s, m);
   MoeEvents ev;
   // Split mode with a send: the peer's rows of the expert sum first, their copy to the peer

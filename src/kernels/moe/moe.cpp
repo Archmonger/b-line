@@ -1,4 +1,5 @@
 // Xenithium · MoE decode block.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/moe/moe.hpp"
 
 #include <algorithm>
@@ -13,10 +14,15 @@
 
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "xenithium/kernels/moe/moe_wire_ref.hpp"  // the combine sum's host form (moe_ref)
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
+
+// the host form of the bf16 combine wire (moe_wire_ref.hpp) names the device's words
+static_assert(xenithium::kernels::kMoeWire16Empty == xenithium::kernels::kMoeMailEmpty, "moe_wire_ref.hpp: the empty word");
+static_assert(xenithium::kernels::kMoeWire16NanWord == xenithium::kernels::mail::kNanPairWord, "moe_wire_ref.hpp: the bf16 pair NaN word");
 
 namespace xenithium::kernels {
 namespace {
@@ -51,7 +57,8 @@ template <int M, int KS, bool A8, bool FH, int MC, int PK, int TW, bool OV>
 class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
 // sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
-enum class CombineSum { local, pair, quad, owner, fp32 };  // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows)
+// pair16 (MoeWire::bf16): the two-card exchange of bf16(own), both cards bf16(bf16(own) + bf16(peer)).
+enum class CombineSum { local, pair, quad, owner, fp32, pair16 };  // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows)
 template <int M, CombineSum SUM>
 class MoeCombineK;
 
@@ -1487,6 +1494,16 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
           esimd::block_store<uint32_t, COLS>(wire.inbox + at, esimd::simd<uint32_t, COLS>(kMoeMailEmpty), uc);
           const esimd::simd<float, COLS> other = got.template bit_cast_view<float>();
           acc = acc + other;
+        } else if constexpr (SUM == CombineSum::pair16) {
+          // (MoeWire::bf16): bf16(own) packed two per word into the first COLS / 2 words of this chunk's fp32
+          // slot (words are their own flags: a word of two bf16 NaN halves 0xFFFF would be the empty pattern, mail_send
+          // sends kNanPairWord instead), then bf16(own) + bf16(peer) in fp32 on both cards: the same bits on both (fp32
+          // addition commutes). Host form: moe_wire_ref.hpp moe_pair_sum16 (moe_ref's wire_bf16).
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          const esimd::simd<bf16, COLS> mb = acc;
+          mail::mail_send_words<COLS / 2>(wire.peer_inbox + at, mail::pack_bf16<COLS>(mb), kMoeMailEmpty, mail::kNanPairWord);
+          const esimd::simd<uint32_t, COLS / 2> got = mail::mail_take_words<COLS / 2>(wire.inbox + at, kMoeMailEmpty, wire.wait_cycles, wire.error, mail::kNanPairWord);
+          acc = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(mail::unpack_bf16<COLS>(got));
         }
         const esimd::simd<bf16, COLS> o = acc;
         o.copy_to(out + static_cast<size_t>(r) * H + c0);
@@ -1735,6 +1752,7 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   }
   if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
   if (wire->quad.on()) return combine<kM, CombineSum::quad>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->bf16) return combine<kM, CombineSum::pair16>(q, s, rows, sc, *wire, parity & 1, out);  // XEN_MOE_WIRE_BF16
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
 
@@ -1936,10 +1954,11 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
   }
 }
 
-void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force) {
+void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force, bool wire_bf16) {
   moe_route_ref(s, rows, x, w, o);
   o.h.clear();
   const int H = s.hidden, I = s.inter, SI = s.shared_inter, K = s.topk, C = s.cards, per = s.experts / s.cards;
+  const bool wire16 = wire_bf16 && C == 2;  // MoeWire::bf16 is the pair wire's alone
   o.out.assign(static_cast<size_t>(rows) * H, 0.f);
   auto silu = [](float g) { return g / (1.f + std::exp(-g)); };
   // block Hadamard (host), bf16-rounded like the device
@@ -2026,7 +2045,8 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
         for (int k = i0; k < i1; ++k) y += static_cast<double>(h[k]) * w.s_down[static_cast<size_t>(n) * SI + k];
         p[n] = std::fma(static_cast<float>(y), sgate, p[n]);
       }
-      for (int n = 0; n < H; ++n) total[n] += p[n];
+      // the two-card bf16 wire adds bf16(p) (moe_wire_ref.hpp; the pair wire only: C == 2)
+      for (int n = 0; n < H; ++n) total[n] += moe_wire_operand(p[n], wire16);
     }
     for (int n = 0; n < H; ++n) o.out[static_cast<size_t>(r) * H + n] = bf(total[n]);
   }

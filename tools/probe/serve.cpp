@@ -201,6 +201,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
   mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
+  mo.decode_moe_wire_bf16 = g_q38_dec_moe_wire_bf16;
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;
@@ -399,6 +400,8 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   bc.prefill_stall_ms = stall_ms;
   if (const char *e = std::getenv("XEN_ADAPTIVE_DEPTH"); e && *e) bc.adaptive_depth = *e == '1';  // A/B
   if (const char *e = std::getenv("XEN_LOOKUP"); e && *e) bc.lookup = std::atoi(e);  // A/B
+  if (const char *e = std::getenv("XEN_VERIFY_FETCH"); e && *e && std::strcmp(e, "0") != 0) bc.verify_fetch = true;
+  if (const char *e = std::getenv("XEN_STEP_TIMERS"); e && *e && std::strcmp(e, "0") != 0) bc.step_timers = true;
 
   // ---- 2 engine: all K at once on N slots; the reference replays each prompt's prefill calls ----
   {

@@ -9,6 +9,7 @@
 // 3. gate = bf16(s. Wup^T) (dense GEMM, n = S * hidden)
 // The GEMMs are kernels:dense_gemm_m4; this header holds the element-wise launches and the
 // host reference of the whole mixer with the same rounding points.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -60,6 +61,22 @@ sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *l
 bool hc_sum_norm_supported(const HcShape &s);
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn);
+// XEN_HC_PAIR_NORM: a two-card decode sum still to be made - the GDN / QSA output projection's fp32 partial,
+// pair_reduce on the plain pair wire (fp32 or bf16; not the int8, four-card or owner forms) - taken into the next
+// mixer's combine + norm: one launch instead of pair_reduce's and the norm's. One work-group per row: its 32 items run
+// pair_reduce's 64-column item each (the same exchange and rounding; out gets the sum's bf16 rows as pair_reduce's out),
+// the row's sum goes through SLM, then each (stream, part) item runs norm_reg's body (hc_combine_norm_fast at hidden
+// 2048). The same bits as pair_reduce + hc_combine_norm_fast; both cards must take this form for the same sum (the
+// wire's slot words are laid out per 64 columns). Hidden 2048, 4 streams, 1..kPairRows rows.
+struct HcPairSum {
+  const float *part = nullptr;     // this card's fp32 partial [rows][hidden]
+  const PairWire *wire = nullptr;  // the plain two-card wire
+  int parity = 0;                  // the sum's wire parity (as pair_reduce's)
+  hc_bf16 *out = nullptr;          // the sum's bf16 rows [rows][hidden] (pair_reduce's out: the mixer's block)
+};
+bool hc_pair_norm_supported(const HcShape &s, const PairWire *wire);
+sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
+                                 const hc_bf16 *norm_w, hc_bf16 *xn);
 // ---- one whole mixer ------------------------------------------------------------------------
 struct HcWeights {
   const hc_bf16 *norm = nullptr;  // [S * hidden]
@@ -95,14 +112,15 @@ struct HcEvents {
 // [combine with the pending block (non-null) and the injection logits in st.lora[st.lcur]
 // +] norm -> down(|inject) -> silu -> up -> gate mix -> out. Falls back to the unfused path
 // when the shape does not support the fast one.
+// pair: block is the pending two-card sum pair->out, made by the norm's launch (hc_pair_combine_norm).
 HcEvents hc_mixer(sycl::queue &q, const HcShape &s, int rows, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &scratch,
-                  hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0);
+                  hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0, const HcPairSum *pair = nullptr);
 // The same mixer on rows `own` of the state (res, the injection logits, the down output), of block and of out; the
 // scratch from its start. For a card that runs only the rows of a step it owns (comm/wire.hpp, rows by owner): each row
 // gets hc_mixer's bits. The down GEMM writes its whole row shape, so the state's buffers must hold
 // own.lo + row_shape(own.rows) rows, and the rows past own.hi it overwrites must be this card's to lose.
 HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &scratch,
-                     hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0);
+                     hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0, const HcPairSum *pair = nullptr);
 // Standalone combine (no norm): a block that adds to the multi-stream state itself (PLE)
 // needs the pending combine materialised first. Writes res[cur ^ 1] and flips. Any row count
 // (decode: rows past `rows` up to 4 are carried over; prefill: exactly `rows`).

@@ -17,6 +17,7 @@ int g_head_rescore = 0, g_draft_head = -1;
 std::string g_pf_a8_keep;  // --pf-a8-keep SPEC (ModelOptions:prefill_a8_keep)
 std::string g_head_x_out;
 int g_dflash_bytes = 1;
+int g_count_experts = 0;  // --count-experts 1: model --rows R, distinct routed experts per layer of each step's R rows
 int g_dflash_check = 0;
 bool g_draft_conf = false;  // --draft-conf FILE (audit C2): per-step draft confidences of --spec (DFlash)
 std::string g_draft_conf_path;
@@ -68,6 +69,7 @@ int g_pf_dense_a8 = 0;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC
 // --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
 bool g_q38_pf_wire_bf16 = false;
 bool g_q38_dec_wire_bf16 = false;  // --dec-wire bf16 (ModelOptions::decode_wire_bf16)
+bool g_q38_dec_moe_wire_bf16 = false;  // --dec-moe-wire bf16 (ModelOptions::decode_moe_wire_bf16; env XEN_MOE_WIRE_BF16 too)
 int g_q38_moe_dn_ks = 0;
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -100,6 +102,17 @@ int g_pf_fetch = 0;
 bool g_pf_graphs = false;
 int g_pf_graph_gate = 0;
 std::string g_pf_graph_sizes = "16,32,64,96,127";
+// --pf-exact-gate N, --pf-exact-sizes P,P, --pf-exact-reps R, --df-feat-tap 0|1 (probe.hpp)
+int g_pf_exact_gate = 0;
+std::string g_pf_exact_sizes = "8192,32768";
+int g_pf_exact_reps = 3;
+std::string g_pf_exact_modes;  // --pf-exact-modes NAME,NAME (empty = every mode)
+int g_df_feat_tap = 0;
+// --pf-dfctx-gate N, --pf-dfctx-sizes P,P, --pf-dfctx-reps R (probe.hpp)
+int g_pf_dfctx_gate = 0;
+std::string g_pf_dfctx_sizes = "8192,32768";
+int g_pf_dfctx_reps = 3;
+int g_pf_onednn = -1;
 // --moe-cpu off|auto|avx512|avx2 [off], --moe-cpu-pct P [70], --moe-cpu-threads N [8]: qwen38
 // ModelOptions:moe_cpu for probe model (the decode MoE's CPU path for cold experts; rank takes its own flags).
 std::string g_moe_cpu = "off";

@@ -25,6 +25,7 @@
 // place in the call, so a prompt prefilled in calls of any size gives the same rows.
 // The partial sums group differently from decode (the shared term), so prefill and decode outputs
 // differ by fp32 summation order.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <span>
@@ -125,6 +126,8 @@ struct MoeRowsWire {
   // With parts (W4A8 blocks only): every row's routing (ids, topw, sg) and int8 x (xq, xs) are already in the scratch -
   // moe_rows_route on the row's owner, which shares them with the other cards - so the router, topk and the x quantiser
   // are skipped. x is then read on the card's own rows only (the shared expert).
+  // also W4A16 (a8 false) - the routing (ids, topw; sg on the owner) by owner, x the bf16 rows every card
+  // holds (the routed experts read every row of it, the shared expert the card's own rows).
   bool routed = false;
   // TP4: four cards (comm/wire.hpp WireQuad; not with split): ((e0 + e1) + (e2 + e3)) on every card, the inbox a slot
   // region per hop (moe_rows_wire_words with MoeShape:cards 4). inbox / peer_inbox unused.
@@ -146,7 +149,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const moe_bf16 *x, 
 // of sc's logits, ids, topw, sg, xq and xs. Four cards run it on each card's own rows of a split call and copy those rows
 // of ids / topw / xq / xs to the other cards (int8 x: about half the bytes of the bf16 rows), then moe_rows with
 // MoeRowsWire:routed. Every step is per row, so a row gets the bits the whole call's steps give it. Returns the last
-// launch's event in `route` (the router's in `router`, topk's in `topk`).
+// launch's event in `route` (the router's in `router`, topk's in `topk`). Two cards with a8 false share
+// ids / topw beside the bf16 x rows (qwen38 XEN_PF_ROUTE_OWNER_TP2).
 MoeEvents moe_rows_route(sycl::queue &q, const MoeShape &s, int lo, int hi, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, bool a8);
 
 // Internal to moe_rows: the W4A16 gate_up launch -> sc.h, in moe_rows_gu.cpp. It spills at 128 GRF, so it is built in

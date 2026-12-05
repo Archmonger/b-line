@@ -115,6 +115,7 @@ void Model::prefill_abort() {
 
 std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int seqs) {
   if (!dflash_ && !mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir / dflash_dir)");
+  drafter_ctx_flush();  // the prompt's kept DFlash pass into the ring before the first drafts read it
   const bool mtp_drafting = mtp_drafts(seqs);
   if (mtp_) {
     Mtp &M = *mtp_;
@@ -202,6 +203,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after, const pfm::Plan *mg) {
+  drafter_ctx_flush();  // a kept DFlash pass reads the features and buffers this call rewrites
   if (!mg) pf_members_.clear();  // a call of one sequence: the head's row is the call's own last row (prefill_member_row is for merged calls)
   if (!mg) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter); a merged call's were taken per member
   pf_run_ = std::make_unique<PfRun>();
@@ -253,14 +255,8 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   } else if (const int lanes = pf_lane_count(m); lanes > 0) {  // the rows by owner, in lanes
     // A lane ends where a call may end and keep every bit: at a position that is a multiple of kPfLaneAlign, at least
     // kPfOwnerMinRows rows from the lane's start and from the call's end (a live resume's call starts at any position,
-    // so the cuts are placed by position, not by row).
-    std::vector<int> cuts{0};
-    for (int j = 1; j < lanes; ++j) {
-      const int64_t pos = (R.pos0 + static_cast<int64_t>(m) * j / lanes) / kPfLaneAlign * kPfLaneAlign;
-      const int r = static_cast<int>(pos - R.pos0);
-      if (r - cuts.back() >= kPfOwnerMinRows && m - r >= kPfOwnerMinRows) cuts.push_back(r);
-    }
-    cuts.push_back(m);
+    // so the cuts are placed by position, not by row): pf_exact.hpp pf_lane_cuts.
+    const std::vector<int> cuts = pf_lane_cuts(pf_lane_rule(), R.pos0, m, lanes);
     int w0 = 0;
     for (size_t j = 0; j + 1 < cuts.size(); ++j) {
       PfRun::Lane ln;
@@ -273,10 +269,14 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       w0 += (ln.m + 3) / 4;
       R.lanes.push_back(ln);
     }
-    R.moe_lanes = static_cast<int>(m < kPfMoeTwoCallRows ? R.lanes.size() : (R.lanes.size() + 1) / 2);
+    R.moe_lanes = pf_moe_lanes(pf_lane_rule(), nc_, static_cast<int>(R.lanes.size()), m, pfx_);
     const Card &K0 = *cards_[0];
     R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
-    R.gdn_owner = K0.pf.gx_q != nullptr;
+    // two cards' W4A16 MoE routed by owner too (XEN_PF_ROUTE_OWNER_TP2; pf_exact.hpp pf_route_owner_bf16)
+    R.moe_route_bf16 = pf_route_owner_bf16(pfx_, nc_, true, opt_.prefill_moe_a8, R.moe_routed);
+    R.gdn_owner = K0.pf.gx_q != nullptr && (nc_ == kMaxCards || pfx_.owner_tp2 == 1);  // two cards with OWNER_TP2=1
+    if (nc_ == 2) ++pfx_stats_.owner_calls;
+    if (R.moe_route_bf16) ++pfx_stats_.route_owner_calls;
   }
   const int32_t *tk = R.tokens.data();
 
@@ -517,10 +517,64 @@ void Model::pf_ple_rows() {
 int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
-  // Four cards only: two cards would run this path with the same bits, but a mixer row is saved once there, not three
-  // times, against the same copies.
-  if (nc_ != kMaxCards || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
-  return m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
+  // Four cards; two only with XEN_PF_OWNER_TP2 (pf_exact.hpp): the same bits, but a mixer row is saved once there,
+  // not three times, against the same copies (a measured A/B decides).
+  return pf_owner_lanes(pf_lane_rule(), nc_, ms_.shape.tp, whole_state, m, pfx_);
+}
+
+PfLaneRule Model::pf_lane_rule() const {
+  PfLaneRule r;
+  r.max_cards = kMaxCards;
+  r.owner_min_rows = kPfOwnerMinRows;
+  r.two_lane_rows = kPfTwoLaneRows;
+  r.four_lane_rows = kPfFourLaneRows;
+  r.lanes_max = kPfLanesMax;
+  r.moe_two_call_rows = kPfMoeTwoCallRows;
+  r.lane_align = kPfLaneAlign;
+  return r;
+}
+
+PfExact Model::set_prefill_exact(const PfExact &want) {
+  if (pf_run_) throw std::logic_error("qwen38 model: set_prefill_exact while a split prefill call is pending");
+  pfx_ = pf_exact_effective(want, nc_, ms_.shape.tp, pfx_gdn_bufs_, pfx_sel_bufs_, !opt_.prefill_moe_a8);
+  return pfx_;
+}
+
+// ---- the DFlash context pass off the first token's path (pf_exact.hpp PfDfCtx) ----
+PfDfCtx Model::set_prefill_dfctx(const PfDfCtx &want) {
+  if (pf_run_) throw std::logic_error("qwen38 model: set_prefill_dfctx while a split prefill call is pending");
+  drafter_ctx_flush();  // a pass kept under the old setting goes first
+  dfx_ = pf_dfctx_effective(want, dflash_ != nullptr, opt_.calib);
+  return dfx_;
+}
+
+void Model::df_ctx_pass(int m, int64_t pos0, int slot, int parity, int row0, int64_t call_pos0) {
+  std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
+  k::PairRowsWire pw[kMaxCards];
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    pw[c] = K.pf.pw;  // (set at load only: the same wire whenever the pass is queued)
+    pw[c].split = false;
+    pw[c].send = nullptr;
+    lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
+  }
+  // prefill_ctx settles the slot's deferred decode rows below its own first position; a pass of a call's later rows
+  // (`ring`) settles them below the call's first position instead, as the whole call's pass would
+  if (pos0 != call_pos0) dflash_->settle(slot, call_pos0);
+  dflash_->prefill_ctx(m, pos0, slot, lend, parity, row0);
+}
+
+// The kept pass, queued now. Its inputs are as pf_finish left them: every model call that could write them (the
+// prompt's features, the borrowed chunk buffers, the prefill wire's mailbox and parity) or read what the pass writes
+// (the drafter's ring and its deferred rows) calls this first; the head reads between (the pick, the logits) touch
+// neither. So the pass runs the same kernels on the same bits in the same order relative to every other access of
+// them as when pf_finish queued it.
+void Model::drafter_ctx_flush() {
+  if (!df_kept_.armed) return;
+  const DfKept d = df_kept_;
+  df_kept_ = DfKept{};
+  df_ctx_pass(d.m, d.pos0, d.slot, d.parity, d.row0, d.call_pos0);
+  ++dfx_stats_.flushed;
 }
 
 template <class BufOf>
@@ -616,7 +670,7 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
   auto weights_of = [&](int c) -> const k::HcWeights & { return attention ? hs_.attn[c][layer] : hs_.mlp[c][layer]; };
   // The block's pending sum (the previous module's: the MoE's into ym, GDN / QSA's into ya) made by the mixer's first
   // launch, which waits for the other cards' partials itself: two launches less a lane, the same bits.
-  const bool sum_in_mixer = has_block && k::hc_sum_norm_supported(hs_.shape);
+  const bool sum_in_mixer = has_block && nc_ == kMaxCards && k::hc_sum_norm_supported(hs_.shape);  // (a four-card sum: pair_split_owner_sum)
   for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) {
     const PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
     k::QuadOwnerSum block_sum[kMaxCards];
@@ -645,6 +699,15 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
       pf_lane_share(j, sets, std::span<const sycl::event>(written, static_cast<size_t>(nc_)));
       continue;
     }
+    if (!attention && R.moe_route_bf16) {  // the W4A16 MoE's router + top-k on the owner, shared with the bf16 row
+      for (int c = 0; c < nc_; ++c) {
+        const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
+        if (own.rows() > 0) written[c] = pf_moe_route_own(c, own.lo, own.hi, layer, false);
+      }
+      const std::array<PfShared, 3> sets = pf_moe_route_bf16_sets();
+      pf_lane_share(j, sets, std::span<const sycl::event>(written, static_cast<size_t>(nc_)));
+      continue;
+    }
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
     std::vector<PfShared> sets;
     if (attention && R.gdn_owner && !cfg_.full_attention[layer]) {  // a GDN layer: its input by owner
@@ -667,10 +730,11 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
 }
 
 // The MoE's routing and int8 input of the card's own rows (the rows' places in the chunk-sized scratch: pf_lanes_moe
-// reads them there). Returns the last launch's event (what pf_lane_share copies after).
-sycl::event Model::pf_moe_route_own(int c, int lo, int hi, int layer) {
+// reads them there). a8 false: the routing only (logits, ids, topw, sg), the router on the bf16 rows as
+// moe_rows' own router launch reads them. Returns the last launch's event (what pf_lane_share copies after).
+sycl::event Model::pf_moe_route_own(int c, int lo, int hi, int layer, bool a8) {
   Card &K = *cards_[static_cast<size_t>(c)];
-  const k::MoeEvents e = k::moe_rows_route(fab_.compute(c), ms_.shape_of(c), lo, hi, K.pf.xm, ms_.w[c][layer], K.pf.moe, true);
+  const k::MoeEvents e = k::moe_rows_route(fab_.compute(c), ms_.shape_of(c), lo, hi, K.pf.xm, ms_.w[c][layer], K.pf.moe, a8);
   return e.route;
 }
 
@@ -711,6 +775,15 @@ std::array<Model::PfShared, 4> Model::pf_moe_route_sets() {
   const int H = cfg_.hidden, K = cfg_.topk;
   return {pf_shared([](Card &C) { return C.pf.moe.xq; }, static_cast<size_t>(H)),
           pf_shared([](Card &C) { return C.pf.moe.xs; }, static_cast<size_t>(H / k::kMoeXGroup) * sizeof(float)),
+          pf_shared([](Card &C) { return C.pf.moe.ids; }, static_cast<size_t>(K) * sizeof(int32_t)),
+          pf_shared([](Card &C) { return C.pf.moe.topw; }, static_cast<size_t>(K) * sizeof(float))};
+}
+
+// (two cards, W4A16): what a row's owner shares of the MoE input - the bf16 row (the routed experts read every
+// row of it), the top-k ids and weights (the shared gate stays with the owner, as above).
+std::array<Model::PfShared, 3> Model::pf_moe_route_bf16_sets() {
+  const int H = cfg_.hidden, K = cfg_.topk;
+  return {pf_shared([](Card &C) { return C.pf.xm; }, static_cast<size_t>(H) * sizeof(bf16)),
           pf_shared([](Card &C) { return C.pf.moe.ids; }, static_cast<size_t>(K) * sizeof(int32_t)),
           pf_shared([](Card &C) { return C.pf.moe.topw; }, static_cast<size_t>(K) * sizeof(float))};
 }
@@ -813,7 +886,9 @@ void Model::pf_lane_attention(int lane, int layer) {
   // The QSA indexer by owner rows on four cards: each card scores and selects its own rows of the lane and shares their
   // selection (sel, sel_n), instead of every card selecting every row (the same bits: a row's top-512 depends only on
   // its own scores). Only where a select runs: the lane's last row past 512 complete blocks.
-  const bool sel_owner = cfg_.full_attention[layer] && nc_ == kMaxCards && (ln.pos + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
+  // two cards with XEN_PF_SEL_OWNER_TP2 (their selection flag lines set up at load)
+  const bool sel_owner = cfg_.full_attention[layer] && pf_sel_by_owner(pf_lane_rule(), nc_, pfx_) && (ln.pos + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
+  if (sel_owner && nc_ == 2) ++pfx_stats_.sel_owner_lanes;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
   k::PairSplitSend send[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
@@ -915,7 +990,7 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
       parts[c][i] = {ln.r0 - r0, ln.m, &send[c][i]};
     }
     mw.parts = std::span<const k::MoeSplitPart>(parts[c], static_cast<size_t>(count));
-    mw.routed = R.moe_routed;
+    mw.routed = R.moe_routed || R.moe_route_bf16;  // (W4A16 routed by owner, the bf16 x shared)
     // Per-row buffers at the rows' places in the chunk: what the lanes' sums read later (the partial, the shared term)
     // and what the rows' owners routed and shared before the call (pf_lane_mixers).
     k::MoeRowsScratch sc = K.pf.moe;
@@ -1135,6 +1210,9 @@ void Model::pf_layers(int count) {
   // pf_split_sum finishes. TP1 has no two-card sum (no split, no sends); TP4 splits as TP2 (each card owns a quarter of
   // the rows; the thresholds are TP2's).
   const bool split = nc_ > 1 && m >= kPfSplitMinRows, send_ok = nc_ > 1 && m >= k::kPairSplitSendMinRows;
+  // XEN_PF_SHARED_OWN (two cards; not with a calibration that reads every row's shared term)
+  const bool shared_own = pf_shared_own_rows(pfx_, nc_, send_ok, false, calib_cap_ != nullptr || calib_hook_ != nullptr);
+  if (shared_own && R.l == 0) ++pfx_stats_.shared_own_calls;
   const int l_end = std::min(L, R.l + count);
   // the layer-ahead fetch: nothing is fetched across the parts of a split call (the lending may change between them),
   // so a part starts with its first layer's fetch
@@ -1271,6 +1349,9 @@ void Model::pf_layers(int count) {
           send[c] = {&*K.pf.side, &msp, k::pair_split_next_seq(pf_split_seq_)};
           mw.send = &send[c];
         }
+        // XEN_PF_SHARED_OWN: the split sum adds the shared term on each row's owner only (pf_split_sum ->
+        // pair_split_finish reads PairSplitAdd at the owner's rows), so the shared expert runs on the own rows only
+        mw.shared_own_rows = shared_own;
         const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
@@ -1573,19 +1654,25 @@ void Model::pf_finish() {
     pf_mark(6);
   }
   if (dflash_) {  // every row of the chunk into the drafter's context (its features need no next token);
-    // the chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head
-    std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
-    k::PairRowsWire pw[kMaxCards];
-    for (int c = 0; c < nc_; ++c) {
-      Card &K = *cards_[static_cast<size_t>(c)];
-      pw[c] = K.pf.pw;
-      pw[c].split = false;
-      pw[c].send = nullptr;
-      lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
+    // the chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head.
+    // (XEN_PF_DFLASH_CTX, pf_exact.hpp): `ring` runs the rows the ring keeps only (the rows before them write
+    // entries the later rows of this pass write again); `after` keeps the prompt's last call's pass past its pick: the
+    // same pass (rows, buffers, the wire parity taken here) is queued by drafter_ctx_flush at the start of the next call
+    // that queues device work, after the pick has been read.
+    const int skip = pf_dfctx_skip(dfx_, m, dflash_->ring_tokens());
+    if (skip > 0) {
+      ++dfx_stats_.ring_calls;
+      dfx_stats_.ring_rows_skipped += skip;
     }
-    dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
+    const int parity = pf_pair_parity_;
     pf_pair_parity_ ^= 1;
-    pf_mark(6);
+    if (pf_dfctx_keep(dfx_, next_after)) {
+      df_kept_ = DfKept{.armed = true, .m = m - skip, .row0 = skip, .slot = R.slot, .parity = parity, .pos0 = pos0 + skip, .call_pos0 = pos0};
+      ++dfx_stats_.kept;
+    } else {
+      df_ctx_pass(m - skip, pos0 + skip, R.slot, parity, skip, pos0);
+      pf_mark(6);
+    }
   }
   for (int mc = 0; mc < nc_ && (prof || dprof); ++mc) {
     const auto &mev = mc == 0 ? R.moe_ev : R.moe_ev1;
@@ -1777,6 +1864,7 @@ void Model::prefill_begin(const PrefillSeg *in, int count) {
   }
   if (pf_run_) throw std::logic_error("qwen38 model: prefill_begin while a split prefill call is pending");
   if (count > prefill_merge_max()) throw std::invalid_argument("qwen38 model: a prefill call carries at most " + std::to_string(prefill_merge_max()) + " sequences");
+  drafter_ctx_flush();  // before the members' KV pages and the call (pf_start would too)
   std::vector<pfm::SegIn> si;
   std::vector<int32_t> ids;
   for (int i = 0; i < count; ++i) {

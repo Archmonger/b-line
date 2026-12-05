@@ -41,6 +41,8 @@ struct Options {
   // qwen38's decode attention-side two-card sums: bf16 partials or fp32; auto = fp32 (qwen38 ignores --wire,
   // whose default bf16 would otherwise change the live numerics). qwen35 keeps --wire.
   std::string decode_wire = "auto";
+  // qwen38's decode MoE combine two-card sum: bf16 partials or fp32; auto = fp32 (a numerics change: opt-in, KL-gated)
+  std::string decode_moe_wire = "auto";
   int threads = 16;
   bool graphs = true;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)

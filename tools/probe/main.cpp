@@ -57,9 +57,9 @@
 // per card against the raw-tensor reference
 // rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] a hot-expert ranking (XRC1) for a MoE
 // checkpoint (qwen38) from the decode routes of chat prompts (rank.cpp; scripts/make-hot-rank.sh)
-// model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
+// model --model DIR [--ppl FILE] [--rows 1,4 (1..8 with --dflash DIR)] [--count-experts 1] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
-// [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-wire fp32|bf16] [--w4-rot 0|1] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
+// [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-wire fp32|bf16] [--dec-moe-wire fp32|bf16] [--w4-rot 0|1] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-exact-gate N] [--pf-exact-sizes P,P] [--pf-exact-reps R] [--pf-exact-modes M,M] [--df-feat-tap 0|1] [--pf-dfctx-gate N] [--pf-dfctx-sizes P,P] [--pf-dfctx-reps R] [--pf-onednn N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
 // the whole model on both cards (model.cpp): teacher-forced perplexity on a token file at
 // each row count, then greedy decode timing; one load for everything
 // Every timed loop warms the card by wall time first (warmup.hpp), uses full-entropy data and
@@ -1797,7 +1797,7 @@ int main(int argc, char **argv) {
     }
   }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-wire fp32|bf16] [--w4-rot 0|1] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
+    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-wire fp32|bf16] [--dec-moe-wire fp32|bf16] [--w4-rot 0|1] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-exact-gate N] [--pf-exact-sizes P,P] [--pf-exact-reps R] [--pf-exact-modes M,M] [--df-feat-tap 0|1] [--pf-dfctx-gate N] [--pf-dfctx-sizes P,P] [--pf-dfctx-reps R] [--pf-onednn N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -1870,6 +1870,10 @@ int main(int argc, char **argv) {
     else if (a == "--pf-dense-a8") g_pf_dense_a8 = static_cast<int>(v);
     else if (a == "--pf-wire") g_q38_pf_wire_bf16 = std::string(val) == "bf16";
     else if (a == "--dec-wire") g_q38_dec_wire_bf16 = std::string(val) == "bf16";
+    else if (a == "--dec-moe-wire") {  // (any other value, e.g. 1 / on, would leave the KL gate on fp32 silently)
+      if (std::string(val) != "bf16" && std::string(val) != "fp32") throw std::invalid_argument("--dec-moe-wire fp32|bf16");
+      g_q38_dec_moe_wire_bf16 = std::string(val) == "bf16";
+    }
     else if (a == "--dec-moe-a8") g_dec_moe_a8 = v != 0 ? 1 : 0;
     else if (a == "--kv-lend") g_kv_lend = std::atoi(val) != 0;
     else if (a == "--kv-lend-keep") g_kv_lend_keep = std::atoll(val);
@@ -1888,6 +1892,15 @@ int main(int argc, char **argv) {
     else if (a == "--pf-graphs") g_pf_graphs = v != 0;
     else if (a == "--pf-graph-gate") g_pf_graph_gate = static_cast<int>(v);
     else if (a == "--pf-graph-sizes") g_pf_graph_sizes = val;
+    else if (a == "--pf-exact-gate") g_pf_exact_gate = static_cast<int>(v);
+    else if (a == "--pf-exact-sizes") g_pf_exact_sizes = val;
+    else if (a == "--pf-exact-reps") g_pf_exact_reps = std::max(1, static_cast<int>(v));
+    else if (a == "--pf-exact-modes") g_pf_exact_modes = val;
+    else if (a == "--df-feat-tap") g_df_feat_tap = static_cast<int>(v);
+    else if (a == "--pf-dfctx-gate") g_pf_dfctx_gate = static_cast<int>(v);
+    else if (a == "--pf-dfctx-sizes") g_pf_dfctx_sizes = val;
+    else if (a == "--pf-dfctx-reps") g_pf_dfctx_reps = std::max(1, static_cast<int>(v));
+    else if (a == "--pf-onednn") g_pf_onednn = static_cast<int>(v);
     else if (a == "--moe-cpu") g_moe_cpu = val;
     else if (a == "--moe-cpu-pct") g_moe_cpu_pct = static_cast<int>(v);
     else if (a == "--moe-cpu-threads") g_moe_cpu_threads = static_cast<int>(v);
@@ -1924,6 +1937,7 @@ int main(int argc, char **argv) {
     else if (a == "--pf-a8-keep") g_pf_a8_keep = val;
     else if (a == "--head-x-out") g_head_x_out = val;
     else if (a == "--dflash-bytes") g_dflash_bytes = static_cast<int>(v);
+    else if (a == "--count-experts") g_count_experts = static_cast<int>(v);
     else if (a == "--dflash-check") g_dflash_check = static_cast<int>(v);
     else if (a == "--dflash-prof") g_dflash_prof = v != 0;
     else if (a == "--step-reset") g_step_reset = v != 0;

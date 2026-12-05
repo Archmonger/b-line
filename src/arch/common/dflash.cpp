@@ -22,6 +22,7 @@
 #include "xenithium/kernels/gemm/mlp.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -903,6 +904,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       throw std::invalid_argument("dflash: pass slot / positions");
   const size_t C = cards_.size();
   const int rb = ns * block_rows;
+  wait_ms_ = 0;
   if (opt_.ctx_defer > 0) {  // the deferred context
     if (block_rows == 0) {   // context only: stash the rows, no pass
       const auto t0 = std::chrono::steady_clock::now();
@@ -983,14 +985,23 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
       it = graphs_.emplace(key, std::move(e)).first;
       ++graphs_n_;
-      graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+      const double rec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+      graphs_ms_ += rec_ms;
+      // XEN_GRAPH_LOG=1: every pass graph recorded (a recording while serving costs about a pass or more)
+      static const bool rec_log = util::env_flag("XEN_GRAPH_LOG");
+      if (rec_log)
+        std::fprintf(stderr, "dflash-graph-record at %.1f segs %d ctx %d block %d row0 %d par %d tree %d took %.1f ms (alive %zu, recorded %d, evicted %lld)\n",
+                     std::chrono::duration<double, std::milli>(tr.time_since_epoch()).count(), ns, ctx_rows, block_rows, ctx_row0, p0, tree, rec_ms, graphs_.size(),
+                     graphs_n_, static_cast<long long>(graphs_evicted_));
     }
     it->second.used = ++graph_tick_;
     // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
     for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
     par_ = it->second.end_par;
   }
+  const auto tw = std::chrono::steady_clock::now();
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
+  wait_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment

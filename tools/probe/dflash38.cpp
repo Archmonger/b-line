@@ -123,6 +123,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
   mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
+  mo.decode_moe_wire_bf16 = g_q38_dec_moe_wire_bf16;
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;
@@ -174,9 +175,9 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   std::vector<int64_t> pos_drafted(static_cast<size_t>(depth), 0), pos_accepted(static_cast<size_t>(depth), 0);
   int64_t steps_all = 0, toks_all = 0, trees_all = 0, branch_all = 0, rec_n = 0;
   double rec_ms = 0;
-  struct DecSum {
+  struct DecSum {  // [card]: card 1 too (card 0 only before)
     int steps = 0;
-    double ms[q38::StepProfile::kParts] = {}, span = 0, moe[4] = {};
+    double ms[2][q38::StepProfile::kParts] = {}, span[2] = {}, moe[2][4] = {};
   } dsum[2];
   double plain_all = 0, spec_all = 0, verify_all = 0, draft_all = 0, first_all = 0;
   bool same_all = true;
@@ -235,9 +236,11 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
         if (dp.steps == 1) {
           DecSum &ds = dsum[tree ? 1 : 0];
           ++ds.steps;
-          for (int k = 0; k < q38::StepProfile::kParts; ++k) ds.ms[k] += dp.ms[0][k];
-          ds.span += dp.span[0];
-          for (int k = 0; k < 4; ++k) ds.moe[k] += dp.moe[0][k];
+          for (int c = 0; c < std::min(2, m.cards()); ++c) {
+            for (int k = 0; k < q38::StepProfile::kParts; ++k) ds.ms[c][k] += dp.ms[c][k];
+            ds.span[c] += dp.span[c];
+            for (int k = 0; k < 4; ++k) ds.moe[c][k] += dp.moe[c][k];
+          }
         }
       }
       int a = 0;
@@ -296,12 +299,17 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   std::printf("\ndflash: plain %.2f ms per token (%.1f tok/s), spec %.2f (%.1f tok/s, verify %.2f + drafts %.2f ms per step; first drafts %.2f ms) = %.2fx\n",
               plain_all / toks_all, 1e3 * toks_all / plain_all, spec_all / toks_all, 1e3 * toks_all / spec_all, verify_all / std::max<int64_t>(steps_all, 1),
               draft_all / std::max<int64_t>(steps_all, 1), first_all / prompts, plain_all / spec_all);
-  if (dsum[0].steps + dsum[1].steps > 0) {  // XEN_DEC_PROFILE, card 0, 8-row verifies
-    std::printf("dflash: 8-row verify stamps (XEN_DEC_PROFILE, card 0, ms per step): %-10s %9s %9s\n", "part", "chain", "tree");
+  if (dsum[0].steps + dsum[1].steps > 0) {  // XEN_DEC_PROFILE, 8-row verifies, both cards (card 1 added)
+    std::printf("dflash: 8-row verify stamps (XEN_DEC_PROFILE, ms per step): %-14s %11s %11s %11s %11s\n", "part", "chain c0", "chain c1", "tree c0", "tree c1");
+    auto per = [&](int t, double v) { return v / std::max(1, dsum[t].steps); };
     for (int k = 0; k < q38::StepProfile::kParts; ++k)
-      std::printf("  %-26s %9.3f %9.3f\n", q38::StepProfile::name(k), dsum[0].ms[k] / std::max(1, dsum[0].steps), dsum[1].ms[k] / std::max(1, dsum[1].steps));
-    std::printf("  %-26s %9.3f %9.3f\n", "span", dsum[0].span / std::max(1, dsum[0].steps), dsum[1].span / std::max(1, dsum[1].steps));
-    std::printf("  %-26s %9d %9d\n", "steps", dsum[0].steps, dsum[1].steps);
+      std::printf("  %-26s %11.3f %11.3f %11.3f %11.3f\n", q38::StepProfile::name(k), per(0, dsum[0].ms[0][k]), per(0, dsum[0].ms[1][k]), per(1, dsum[1].ms[0][k]),
+                  per(1, dsum[1].ms[1][k]));
+    const char *mn[4] = {"  MoE: router", "  MoE: route", "  MoE: experts", "  MoE: combine + all-reduce"};
+    for (int k = 0; k < 4; ++k)
+      std::printf("  %-26s %11.3f %11.3f %11.3f %11.3f\n", mn[k], per(0, dsum[0].moe[0][k]), per(0, dsum[0].moe[1][k]), per(1, dsum[1].moe[0][k]), per(1, dsum[1].moe[1][k]));
+    std::printf("  %-26s %11.3f %11.3f %11.3f %11.3f\n", "span", per(0, dsum[0].span[0]), per(0, dsum[0].span[1]), per(1, dsum[1].span[0]), per(1, dsum[1].span[1]));
+    std::printf("  %-26s %11d %11s %11d\n", "steps", dsum[0].steps, "", dsum[1].steps);
   }
   // The step graphs recorded on first use (a shape / bound / parity the run had not seen) inside the
   // spec timing; steady state = without them
