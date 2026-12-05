@@ -37,8 +37,11 @@ What we learned:
   more scale bytes. So the live build keeps round-to-nearest group 128.
 - **Sergio's XeBit4** has the best experts we measured, but its 4-bit trunk takes back most of the gain, and our
   engine cannot load his format at full speed yet. Credit and thanks to SergiioB for publishing it.
-- A chat-calibrated version is being re-done (its first calibration used the wrong tokenizer); results go in
-  [UPDATES.md](../UPDATES.md).
+- **Chat-calibrated, rotated group-128 experts (redone with Qwen4's own tokenizer):** on held-out chat text its
+  error is 37 % lower than live (KL 0.033 vs 0.052 on assistant tokens, same top token 92.3 % vs 89.9 %), but on the
+  two cards it answered no better (question bank 253 vs 254 of 315, code 91 vs 88 of 108) and ran 4-15 % slower
+  (426 vs 443 tok/s for one user, 966 vs 1,133 total at 16). So the live build keeps round-to-nearest group 128.
+  Details in [UPDATES.md](../UPDATES.md).
 
 ## The official FP8 checkpoint, for comparison
 
