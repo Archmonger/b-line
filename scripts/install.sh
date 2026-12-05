@@ -323,8 +323,12 @@ layout_summary() {
     else info "speed (measured, 1 card): 1 user 334 tok/s; 16 users together 773 tok/s"; fi
   else
     info "speed: one user stays 443 tok/s on a 2-card copy and about 334 on a 1-card copy (measured on single copies)."
-    info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t2*1122 + t1*773)) tok/s at 16 users per copy"
-    info "(per copy measured: 1,122 for 2 cards, 773 for 1 card; the router and the copies sharing one host are not measured)"
+    if [ $t2 = 0 ] && [ $t1 = 2 ]; then
+      info "all users together: 1,557-1,570 tok/s at 16 users per copy (measured on our two B70 cards through the router, 2 runs)"
+    else
+      info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t2*1122 + t1*773)) tok/s at 16 users per copy"
+      info "(per copy measured: 1,122 for 2 cards, 773 for 1 card; the router and the copies sharing one host are not measured)"
+    fi
   fi
 }
 
@@ -336,7 +340,10 @@ uninstall() {
     info "$BLINE_HOME holds no B-Line state (no state, added.list or layout): nothing to do, nothing removed."; exit 0
   fi
   if [ -d "$BLINE_HOME/run" ]; then
-    act "stop the servers" env BLINE_HOME="$BLINE_HOME" "$REPO/scripts/bline-ctl.sh" stop </dev/null || true
+    # a copy that is still running keeps its pid file: removing the files below would leave it running with nothing
+    # that can stop it (BLINE_STOP_KILL=0 makes stop leave one that outlives SIGTERM)
+    act "stop the servers" env BLINE_HOME="$BLINE_HOME" "$REPO/scripts/bline-ctl.sh" stop </dev/null ||
+      die "not everything stopped (named above), so nothing was removed. Stop it (scripts/bline-ctl.sh stop), then run --uninstall again."
   fi
   if [ ! -f "$ADDED" ]; then info "nothing recorded as added ($ADDED missing)"; fi
   local t p
@@ -371,7 +378,7 @@ uninstall() {
     fi
   fi
   local x
-  for x in state added.list paths.conf layout api-key run logs spill clocks.saved aspm.saved hdr copies.env experts; do
+  for x in state added.list paths.conf layout layout.new api-key run logs spill clocks.saved aspm.saved hdr copies.env experts; do
     [ -e "$BLINE_HOME/$x" ] && act "remove $BLINE_HOME/$x" rm -rf -- "${BLINE_HOME:?}/$x"
   done
   [ $DRY = 1 ] || rmdir "$BLINE_HOME" 2>/dev/null || true
@@ -473,12 +480,15 @@ fi
 soft() { if [ $DRY = 1 ] || [ $NOSERVE = 1 ]; then warn "$1$([ $NOSERVE = 1 ] && echo " (--no-serve: it has to be sorted out before you serve)")"; else die "$1"; fi; }
 hard() { if [ $DRY = 1 ]; then warn "$1"; else die "$1"; fi; }   # a stop, only warned about in a dry run
 # the cards in use must be free: a process that has one of their render nodes open (other than our own copies) uses it
-NODES=() busy=
+NODES=() busy= nonode=
 for ((i = 0; i < USE_CARDS; i++)); do
   NODES[$i]=$(render_nodes "${CARD_ADDR[$i]}")
+  [ -n "${NODES[$i]}" ] || nonode="$nonode ${CARD_ADDR[$i]}"
   while read -r hp hc; do [ -n "$hp" ] && busy="$busy ${CARD_ADDR[$i]} (pid $hp $hc)"; done < <(node_holders "${NODES[$i]}")
 done
 [ -z "$busy" ] || soft "card(s) in use by another program:$busy. A card runs one server at a time: stop that program, or pick other cards with --pci."
+# beside other programs the render node is the only guard of B-Line's cards (here and in bline-ctl.sh before every start)
+[ -z "$nonode" ] || [ $SHARE = 0 ] || soft "--share-host: no render node found for card(s)$nonode ($SYSFS/bus/pci/devices/<address>/drm/renderD*), so whether another program uses them cannot be checked. Check that the xe driver is bound to them."
 # other GPU programs on the OTHER cards: a xenithium-server B-Line did not start, or any process with another card open
 others=
 while read -r fp; do
@@ -516,6 +526,22 @@ if [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/config.json" ]; then
     *) die "$MODEL_OUT holds another model (not this port's 4-bit bake), and the bake would write into it. Move it, or pick another place with --models-dir." ;;
   esac
 fi
+# --model-dir folders are only read: a download or the bake never writes into one of them (or into a folder of yours
+# inside one), nor into a folder that holds one. A new folder of the installer's own beside your files is fine.
+w_into() {  # w_into TARGET MODEL_DIR : writing TARGET would change MODEL_DIR's files
+  [ "$1" = "$2" ] || [[ $2 == "$1"/* ]] || { [[ $1 == "$2"/* ]] && [ -e "$1" ] && ! is_added model "$1"; }
+}
+for md in "${MODEL_DIRS[@]}"; do
+  tgt=()
+  [ -n "$BAKED_DIR" ] || tgt+=("$MODEL_OUT" "$MODEL_OUT.work")
+  [ -n "$BAKED_DIR" ] || [ -n "$BF16_DIR" ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B")
+  [ -n "$DRAFTER_DIR" ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B-Dflash2")
+  for t in "${tgt[@]}"; do
+    if w_into "$t" "$md"; then
+      hard "--model-dir $md is only read, but the installer would write $t (a download or the bake). Point --models-dir at another place, or leave out --model-dir and let the installer find and resume its own files."
+    fi
+  done
+done
 disk_src=$(free_gib "$SRC_DIR"); disk_out=$(free_gib "$MODEL_OUT")
 if [ $((d_src+d_out)) -le 1 ]; then
   [ "$disk_src" -ge $((d_src+1)) ] || die "disk: $disk_src GiB free at $SRC_DIR, the drafter needs about 1 GiB. Free space or use --models-dir."
@@ -812,14 +838,20 @@ probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MAS
     ( if [ -n "${1:-}" ]; then export ZE_AFFINITY_MASK=$1; else unset ZE_AFFINITY_MASK; fi; eval "$BLINE_PROBE_CMD" ) 2>&1 || true
   else
     ( cd "$REPO" && unset ZE_AFFINITY_MASK && . scripts/oneapi-env.sh && . "$SCRIPTS/b70/env-neo.sh" 2>/dev/null &&
-      if [ -n "${1:-}" ]; then export ZE_AFFINITY_MASK=$1; fi &&
+      if [ -n "${1:-}" ]; then export ZE_AFFINITY_MASK=$1; else unset ZE_AFFINITY_MASK; fi &&
       LD_LIBRARY_PATH=$BD:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT "$BD/xenithium-probe" devices ) 2>&1 || true
   fi
 }
 probe_map() {
-  local out line n i j a k missing= moved=0 mask= gl=()
+  local out line n i j a k m missing= moved=0 mask= gl=()
   if [ $DRY = 1 ]; then plan "ask xenithium-probe which Level Zero number each card has (matched by PCI address; until then: PCI order)$([ "${#PCI_LIST[@]}" = 0 ] || echo "; with --pci it looks at the chosen cards only (ZE_AFFINITY_MASK=$(printf '%s\n' "${POS[@]}" | sort -n | paste -sd, -)) when the PCI order guess holds")"; return 0; fi
-  if [ -z "${BLINE_PROBE_CMD:-}" ] && [ ! -x "$BD/xenithium-probe" ]; then warn "no xenithium-probe: card numbers follow PCI order (unchecked)"; return 0; fi
+  # with --pci or --share-host a wrong number would put a copy on a card that is not in the list (maybe another
+  # program's; the render node check guards the listed card, not the one the number picks): checked, never guessed
+  local strict=0; [ "${#PCI_LIST[@]}" = 0 ] && [ $SHARE = 0 ] || strict=1
+  if [ -z "${BLINE_PROBE_CMD:-}" ] && [ ! -x "$BD/xenithium-probe" ]; then
+    [ $strict = 0 ] || die "no $BD/xenithium-probe, so the Level Zero numbers of the cards cannot be checked; with --pci / --share-host they are never guessed. Run again with --force (it rebuilds)."
+    warn "no xenithium-probe: card numbers follow PCI order (unchecked)"; return 0
+  fi
   declare -A at=()
   parse_at() { at=(); while IFS= read -r line; do
       if [[ $line =~ ^([0-9]+)[[:space:]].*[[:space:]]([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])[[:space:]] ]]; then at[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}; fi
@@ -829,19 +861,24 @@ probe_map() {
   if [ "${#PCI_LIST[@]}" -gt 0 ]; then
     mapfile -t gl < <(printf '%s\n' "${POS[@]}" | sort -n); mask=$(IFS=,; echo "${gl[*]}")
     out=$(probe_run "$mask"); parse_at
+    # exactly the masked cards, each at its place in the mask (more devices: the mask was not applied)
+    [ "${#at[@]}" = "${#gl[@]}" ] || mask=
     for ((i = 0; i < USE_CARDS; i++)); do
+      [ -n "$mask" ] || break
       k=-1; for j in "${!gl[@]}"; do [ "${gl[$j]}" = "${POS[$i]}" ] && k=$j; done
       [ "${at[${CARD_ADDR[$i]}]:-x}" = "$k" ] || { mask=; break; }
     done
     if [ -n "$mask" ]; then
-      for a in "${!at[@]}"; do at[$a]=${gl[${at[$a]}]}; done   # the masked numbers back to the machine's numbers
+      for a in "${!at[@]}"; do at[$a]=${gl[${at[$a]}]:-}; done   # the masked numbers back to the machine's numbers
       ok "Level Zero: the $USE_CARDS chosen card(s) have the numbers $mask (checked with ZE_AFFINITY_MASK=$mask; the other cards were not opened)"
     else info "Level Zero numbers differ from the PCI order guess (another Intel GPU is seen too): asking about every card"; fi
   fi
   if [ -z "$mask" ]; then out=$(probe_run); parse_at; fi
   n=$(grep -cE '^card [0-9]+:' <<<"$out" || true)
   if [ "${#at[@]}" = 0 ]; then
-    warn "xenithium-probe gave no PCI addresses (it shows $n device(s)); card numbers follow PCI order, unchecked. Check with: build/xenithium-probe devices (after sourcing scripts/oneapi-env.sh and scripts/b70/env-neo.sh)."
+    m="xenithium-probe gave no PCI addresses (it shows $n device(s)). Check with: build/xenithium-probe devices (after sourcing scripts/oneapi-env.sh and scripts/b70/env-neo.sh)."
+    [ $strict = 0 ] || die "$m With --pci / --share-host the card numbers are never guessed."
+    warn "$m Card numbers follow PCI order, unchecked."
     return 0
   fi
   for ((i = 0; i < USE_CARDS; i++)); do
@@ -916,7 +953,10 @@ else
     skip "already serving with this layout, every copy healthy: not restarted ($CTL restart restarts them)"
   else
     # stop what runs (the old layout's copies and router) before the new layout replaces it
-    if compgen -G "$BLINE_HOME/run/*.pid" >/dev/null; then plan "stop what an earlier run started (it restarts with the layout below)"; BLINE_HOME=$BLINE_HOME "$CTL" stop; fi
+    if compgen -G "$BLINE_HOME/run/*.pid" >/dev/null; then
+      plan "stop what an earlier run started (it restarts with the layout below)"
+      BLINE_HOME=$BLINE_HOME "$CTL" stop || die "what an earlier run started did not all stop (named above). Stop it (scripts/bline-ctl.sh stop), then run again."
+    fi
     mv "$BLINE_HOME/layout.new" "$BLINE_HOME/layout"
     plan "start the servers"; BLINE_HOME=$BLINE_HOME "$CTL" start
   fi

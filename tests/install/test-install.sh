@@ -359,6 +359,8 @@ chk "--pci with a card twice: refused" bash -c "[ $RC = 2 ] && grep -q 'listed t
 inst --dry-run --pci 03:00.0 --cards 1
 chk "--pci with --cards: refused" bash -c "[ $RC = 2 ] && grep -q 'not both' <<<\"\$1\"" _ "$OUT"
 # render nodes (reverse PCI order): 03 -> renderD131, 04 -> 130, 05 -> 129, 06 -> 128
+# with --pci / --share-host the card numbers must come from the probe (never guessed): a fake probe of this machine
+BLINE_PROBE_CMD="PROBE_LOG=/dev/null; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0"
 RENDER=1 machine busy4 4; hold "$D/dev/dri/renderD130"; H1=$HP
 inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "a card another program has open: stops in the checks, names the card and the pid, nothing fetched" bash -c "[ $RC != 0 ] && grep -q 'card(s) in use by another program: 0000:04:00.0 (pid $H1 sleep)' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
@@ -387,13 +389,14 @@ for _ in $(seq 1 10); do grep -q 'copy1 not started' "$D/home/.bline/logs/superv
 chk "bline-ctl: a copy is not started while another program has its card open (supervisor log names the pid)" bash -c "grep -q 'copy1 not started: its card(s) are open in another program (pid $H3 sleep' '$D/home/.bline/logs/supervisor.log' && ! curl -fsS -m 2 http://127.0.0.1:$((BP+92))/health"
 $CTLB stop >/dev/null 2>&1; kill "$H2" "$H3" 2>/dev/null
 # a xenithium-server B-Line did not start (a process named xenithium-serve)
-machine xs 3; mkdir -p "$W/xs-bin"; cp "$(command -v sleep)" "$W/xs-bin/xenithium-serve"; "$W/xs-bin/xenithium-serve" 300 & XS=$!; echo "$XS" >> "$W/holders.pid"; sleep 0.3
+RENDER=1 machine xs 3; mkdir -p "$W/xs-bin"; cp "$(command -v sleep)" "$W/xs-bin/xenithium-serve"; "$W/xs-bin/xenithium-serve" 300 & XS=$!; echo "$XS" >> "$W/holders.pid"; sleep 0.3
 inst --yes --port $((BP+94))
 chk "another xenithium-server, no --share-host: stops before anything" bash -c "[ $RC != 0 ] && grep -q 'other GPU programs run on this machine (pid $XS (xenithium-serve))' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
-inst --yes --port $((BP+94)) --share-host
+BLINE_PROBE_CMD="PROBE_LOG=/dev/null; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0" inst --yes --port $((BP+94)) --share-host
 chk "another xenithium-server with --share-host: both copies start with XEN_OTHER_SERVER_OK=1" bash -c "[ $RC = 0 ] && grep '^serve-2card CARDS=0,1 ' '$D/calls.log' | grep -q ' OK=1 ' && grep '^serve-1card CARD=2 ' '$D/calls.log' | grep -q ' OK=1 '" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1; kill "$XS" 2>/dev/null
 # --no-serve: a busy port is a warning
+unset BLINE_PROBE_CMD
 machine nsp 1; ( python3 -I -m http.server $BP --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > "$W/busy.pid" )
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$BP") 2>/dev/null && break; sleep 0.1; done; inst --yes --no-serve --port $BP
 chk "--no-serve: a busy port is only warned about" bash -c "[ $RC = 0 ] && grep -q 'port(s) $BP already in use' <<<\"\$1\" && grep -q 'Stopped before serving' <<<\"\$1\"" _ "$OUT"
@@ -448,6 +451,51 @@ chk "BLINE_STAGGER=3: copy2 starts >= 3 s after copy1, the router at once after 
 inst --yes --port $((BP+100)) --copies-of 1
 chk "rerun while serving: not restarted, router smoke test passes" bash -c "[ $RC = 0 ] && grep -q 'already serving with this layout' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 $CTLS stop >/dev/null 2>&1
+
+echo "== review fixes: card numbers never guessed with --pci / --share-host, --model-dir never written, stop that fails"
+# --pci or --share-host: a probe that cannot tell the card numbers stops (a guess could pick another program's card)
+machine prs 4; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+102)) --pci 05:00.0,06:00.0
+chk "--pci, probe without PCI addresses: stops before serving (numbers never guessed)" bash -c "[ $RC != 0 ] && grep -q 'never guessed' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
+RENDER=1 machine prs2 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+102)) --share-host
+chk "--share-host, probe without PCI addresses: stops before serving" bash -c "[ $RC != 0 ] && grep -q 'never guessed' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
+# a probe that ignores ZE_AFFINITY_MASK (prints every card): the masked check must not pass by chance
+machine pig 4; PROBE_LOG=$D/probe.log
+BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out); echo \${ZE_AFFINITY_MASK:-all} >> $PROBE_LOG; probe_out 0000:05:00.0 0000:06:00.0 0000:03:00.0 0000:04:00.0" inst --yes --port $((BP+102)) --pci 05:00.0,06:00.0
+chk "--pci, probe that ignores the mask: not taken as checked, every card asked, copy on Level Zero 0,1" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '2,3 all' ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+102)) ' '$D/calls.log'" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# --share-host needs each card's render node (the only guard of B-Line's cards beside other programs)
+machine nrn 2; inst --dry-run --port $BP --share-host
+chk "--share-host, a card with no render node: named (a stop in a real run)" bash -c "grep -q 'no render node found for card(s) 0000:03:00.0 0000:04:00.0' <<<\"\$1\"" _ "$OUT"
+inst --yes --port $BP --share-host
+chk "...real run: stops before anything is fetched" bash -c "[ $RC != 0 ] && grep -q 'no render node found' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
+# --model-dir is only read: the bake never redoes a partial bake inside it, a download never resumes inside it
+machine mdw 1; MO=$D/home/models/qwen4-35b-a3b-w4; mkdir -p "$MO" "$D/home/a"
+( cd "$MO"; OUT=$PWD FAKE_CALLS=/dev/null "$D/scripts/b70/bake.sh" ); rm "$MO/experts-L01.safetensors"
+( cd "$D/home/a"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B --local-dir bf; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B-Dflash2 --local-dir dr )
+before=$(cd "$MO" && find . -type f -printf '%p %s %T@\n' | sort | sha256sum)
+inst --yes --port $((BP+104)) --model-dir "$MO" --model-dir "$D/home/a"
+after=$(cd "$MO" && find . -type f -printf '%p %s %T@\n' | sort | sha256sum)
+chk "--model-dir = the bake target with a partial bake in it: stops, nothing baked, its files unchanged" bash -c "[ $RC != 0 ] && grep -q -- '--model-dir $MO is only read, but the installer would write $MO' <<<\"\$1\" && [ '$(calls bake)' = 0 ] && [ '$before' = '$after' ]" _ "$OUT"
+inst --dry-run --port $((BP+104)) --model-dir "$D/home"
+chk "--model-dir above the bake target, a partial bake of yours in it: named (not redone in place)" bash -c "grep -q -- '--model-dir $D/home is only read, but the installer would write $MO' <<<\"\$1\"" _ "$OUT"
+rm -rf "$MO" "$MO.work"; inst --dry-run --port $((BP+104)) --model-dir "$D/home"
+chk "--model-dir above a new bake target: allowed (a new folder of the installer's own; your files untouched)" bash -c "[ $RC = 0 ] && ! grep -q 'is only read' <<<\"\$1\"" _ "$OUT"
+mkdir -p "$D/home/src/Qwen4-35B-A3B"; : > "$D/home/src/Qwen4-35B-A3B/part.incomplete"
+inst --dry-run --port $((BP+104)) --model-dir "$D/home/src" --models-dir "$D/home"
+chk "--model-dir with a half download where the installer would download: named, not resumed into" bash -c "grep -q -- '--model-dir $D/home/src is only read, but the installer would write $D/home/src/Qwen4-35B-A3B' <<<\"\$1\"" _ "$OUT"
+# a copy that outlives SIGTERM with BLINE_STOP_KILL=0: --uninstall and a rerun stop and remove nothing
+machine unk 1; inst --yes --port $((BP+106)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+( export BLINE_TAG="$D/home/.bline:copy1"; trap '' TERM; exec setsid sleep 300 ) & TP=$!; echo "$TP" >> "$W/holders.pid"; echo "$TP" > "$D/home/.bline/run/copy1.pid"; sleep 0.3
+BLINE_STOP_KILL=0 BLINE_STOP_WAIT=2 inst --yes --port $((BP+106))
+chk "rerun, an earlier copy does not stop (BLINE_STOP_KILL=0): stops, the layout is not replaced, nothing started" bash -c "[ $RC != 0 ] && grep -q 'did not all stop' <<<\"\$1\" && [ -e '$D/home/.bline/layout.new' ] && kill -0 $TP && [ \$(grep -c '^serve-' '$D/calls.log') = 1 ]" _ "$OUT"
+BLINE_STOP_KILL=0 BLINE_STOP_WAIT=2 inst --uninstall --yes
+chk "--uninstall, a copy does not stop (BLINE_STOP_KILL=0): stops, removes nothing (pid file, key, driver kept)" bash -c "[ $RC != 0 ] && grep -q 'nothing was removed' <<<\"\$1\" && [ -f '$D/home/.bline/run/copy1.pid' ] && [ -f '$D/home/.bline/api-key' ] && [ -e '$D/home/neo-26.44.40734.8' ] && kill -0 $TP" _ "$OUT"
+kill -9 "$TP" 2>/dev/null; wait "$TP" 2>/dev/null
+inst --uninstall --yes
+chk "...once it is gone: --uninstall removes everything it added" bash -c "[ $RC = 0 ] && [ ! -e '$D/home/.bline' ] && [ ! -e '$D/home/neo-26.44.40734.8' ]" _ "$OUT"
+# the one multi-copy layout we measured is labelled measured, the others stay estimates
+machine m21 2; inst --dry-run --port $BP --copies-of 1
+chk "2 cards as 2 x 1: the measured total, not an estimate" bash -c "grep -q '1,557-1,570 tok/s at 16 users per copy (measured' <<<\"\$1\" && ! grep -q 'ESTIMATE ONLY' <<<\"\$1\"" _ "$OUT"
 
 echo
 echo "$PASS passed, $FAIL failed"

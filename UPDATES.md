@@ -17,6 +17,29 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-05: the installer's first run on real cards (two Arc Pro B70, beside other servers)
+
+- What changed: `scripts/install.sh` gained `--pci`, `--share-host`, `--no-serve` and a busy-card check; then fixes from
+  this run: the router turns Nagle off towards the client (TCP_NODELAY), and `bline-ctl.sh` waits `BLINE_STAGGER` only
+  between copy starts. See CHANGES.md.
+- Measured on: our box, 2 x Arc Pro B70 of 12 (the other cards were serving other models), compute-runtime 26.44.40734.8,
+  the installer's own build. The copies ran at the lowest CPU priority on 30 host threads. Bench: xenithium-bench,
+  concurrency, thinking off, the same bench and settings as our hand-started server on the same two cards.
+- Result:
+  - Steps 1-5 (`--no-serve`): checks 3 s, driver download and unpack 4 s, build with the host tests 9 min 21 s (16 jobs;
+    30 of 31 host tests passed, the known thinking-budget-host failure), model and drafter found and checked in 1 s.
+  - One 2-card copy: up 26 s after its start; without the key or with a wrong key, 401. Greedy output identical to our
+    hand-started server on 3 prompts. 1 user 438 and 421 tok/s, 4 users 767, 16 users 1,077 total (the hand-started
+    server: 443, 786 and 1,122).
+  - Two 1-card copies behind the router (`--copies-of 1`): 1 user 296 tok/s through the router before the TCP_NODELAY
+    fix and 333 after it (each copy on its own: 333); 16 users 1,217 before and 1,255 after; 32 users 1,570 before and
+    1,557 after (the estimate was 1,546). Each conversation stayed on one copy. `kill -9` of one idle copy, requests for
+    150 s: 275 of 276 got 200; the one sent into the dying copy got 502. The supervisor started the copy again 60 s
+    later (`BLINE_RETRY_MIN=60`).
+  - `--uninstall` removed only what the installer had added; both model folders were unchanged.
+- Raw logs: not published.
+- Replaces: the 2 x 1-card estimate in docs/install.md (about 1,550 at 16 users per copy), now measured.
+
 ## 2026-12-05: one-command install (`scripts/install.sh`) and several copies behind a router
 
 - What changed: new `scripts/install.sh` (checks, Intel 26.44 runtime, build, model + drafter at pinned revisions with

@@ -100,8 +100,9 @@ scripts/install.sh               # checks, GPU driver, build, download, bake, se
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
 small router. Every step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
-manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New, not yet run end to end on real cards**
-(tested with fakes): if a step fails, the cookbook is the proven route, and an issue with the installer's output helps.
+manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New:** run end to end once on real cards (two
+of our B70s, 5 Dec 2026; results in [docs/install.md](docs/install.md)), otherwise tested with fakes. If a step fails, the
+cookbook is the proven route, and an issue with the installer's output helps.
 
 The rest of this section is the upstream route for the other models. Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
 

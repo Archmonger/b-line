@@ -175,5 +175,9 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   After the first run on real cards: the router turns Nagle off towards the client (TCP_NODELAY; one streaming user
   was 11 % slower through it: 296 vs 333 tok/s), and `bline-ctl.sh` waits `BLINE_STAGGER` only between copy starts, no
   longer after the last one (with `BLINE_STAGGER=60` the router came up after the installer's 30 s wait for it).
+  After a review: with `--pci` / `--share-host` the Level Zero card numbers are never guessed (no probe answer: stop),
+  and a masked probe that lists more cards than the mask is not taken as a check; `--share-host` stops when a card in
+  use has no render node; a download or bake never writes into a `--model-dir` folder; `--uninstall` and a rerun stop
+  and remove nothing when a server does not stop; the installer prints the measured 2 x 1-card total.
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.
