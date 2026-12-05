@@ -17,6 +17,24 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-05: 8-bit experts option (int8 rows, W8A16): built, not yet measured on cards
+
+- What changed: a second routed-expert format for Qwen4-35B-A3B, int8 with one fp32 scale per output row and bf16
+  activations (`scripts/b70/bake.sh` `BITS=8`; the server reads the format from the checkpoint). Bake, loader, decode and
+  prompt-read kernels, presets, `serve-2card.sh` support, refusals; see [CHANGES.md](CHANGES.md) and
+  [docs/qwen4-quant.md](docs/qwen4-quant.md) ("Q8 experts option"). The int4 build is unchanged.
+- Measured on: CPU only (a 64-core EPYC host, 16 threads; no card was used). The host gates (`moe-w8-host`, `qwen4-host`,
+  `quant-host`); the bake; the quality harness behind docs/qwen4-quant.md on the baked files.
+- Result: the bake took 2 minutes and wrote 92.6 GB (86.2 GiB: experts 32.3 GB, two-card packs 32.4 GB, engram table
+  21.1 GB, trunk 6.7 GB); its files are the int8 math bit for bit (every layer's weights equal the in-memory rule;
+  `check-layout --bits 8`: about 1.3-1.7 % weight error against BF16, codes and scales equal). Against BF16, experts only:
+  KL 0.0158 and same top token 95.97 % on our chats (int4: 0.0615 / 91.56 %), KL 0.0061 / 97.99 % on
+  public plain text (int4: 0.0334 / 95.28 %). Speed, memory and the served KL are estimates until a card window: two cards
+  only (15.1 GiB of experts per card), about half the int4 KV pool, decode about 12-23 % slower. Host gates: 26 of 27
+  pass (`thinking-budget-host` keeps its 4 known failures); the GPU `moe` gate's W8 sections compile and wait for cards.
+- Raw logs: not published (CPU logs and reports stay on the test host).
+- Replaces: nothing.
+
 ## 2026-12-05: one-command install (`scripts/install.sh`) and several copies behind a router
 
 - What changed: new `scripts/install.sh` (checks, Intel 26.44 runtime, build, model + drafter at pinned revisions with
