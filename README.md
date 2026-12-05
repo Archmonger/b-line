@@ -39,14 +39,16 @@ The full proof image, with the greedy rows, min-max ranges and the one-card evid
 ### Replications
 
 Two people have re-run this port on their own machines. The numbers are theirs, from their own runs, as posted in
-the issues.
+the issues (#1's second run in its follow-up on r/LocalLLM).
 
 | Setup | Cards | Kernel | 1 user, tok/s | 16 users, total tok/s | Prompt read, tok/s | Issue |
 |---|---|---|---|---|---|---|
-| WRX80 / EPYC workstation, runtime 26.44, oneAPI 2026.2 in Docker, an earlier build (`6e43f18`) | 2 x Arc Pro B70 | 7.0.0-44 (Ubuntu stock) | 407 (433 on the bench mix) | 1,223 | 9,123 / 9,240 / 8,792 at 8K / 32K / 128K | [#1](https://github.com/nxtlvlyt/b-line/issues/1) |
+| WRX80 / EPYC workstation, x16 slots, runtime 26.44, oneAPI 2026.2 in Docker | 2 x Arc Pro B70 | 7.0.0-44 (Ubuntu stock) | 503 at `e703e6c` with the `serve-2card.sh` defaults (407 on an earlier build, `6e43f18`) | 1,105 at `e703e6c` (1,223 on `6e43f18`) | 11,300 / 11,300 / 11,060 at 8K / 32K / 128K with the prompt-read switches (9,240 / 9,250 / 8,760 without) | [#1](https://github.com/nxtlvlyt/b-line/issues/1) |
 | EPYC 7302, runtime 26.44.40734.8, oneAPI component layout, icpx 2026.2.1 | 2 x Arc Pro B65 (32 GB) | 7.0.0-44 (Ubuntu 26.04.1 stock) | 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 | 7,700-8,100 flat from 2K to 128K | [#2](https://github.com/nxtlvlyt/b-line/issues/2) |
 
-Quality checks passed 34/34 on both. Their setup snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
+Quality checks passed 34/34 on both. #1's prompt-read numbers with the switches are within 0.3-1.9 % of ours on x8
+slots, and on kernel 7.0.0-44 `XEN_UNCOMPRESSED=none` changed nothing in #1's control run (no driver compression there).
+Their setup snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
 Tried it on another card or board? Please open an issue with your hardware, kernel, runtime and `xenithium-bench` output.
 
 ---
@@ -98,8 +100,8 @@ scripts/install.sh               # checks, GPU driver, build, download, bake, se
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
 small router. Every step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
-manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). Not yet run end to end on real cards (tested with
-fakes).
+manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New, not yet run end to end on real cards**
+(tested with fakes): if a step fails, the cookbook is the proven route, and an issue with the installer's output helps.
 
 The rest of this section is the upstream route for the other models. Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
 

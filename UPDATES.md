@@ -50,8 +50,12 @@ Template for a new entry:
   The engine is unchanged. Docs: kernel 7.0.0-44 marked as replicated in the cookbook; a Replications table in the README.
 - Measured on: the testers' own machines, not ours. [#1](https://github.com/nxtlvlyt/b-line/issues/1): 2 x Arc Pro B70, WRX80 / EPYC workstation,
   kernel 7.0.0-44, runtime 26.44, an earlier build (`6e43f18`). [#2](https://github.com/nxtlvlyt/b-line/issues/2): 2 x Arc Pro B65, EPYC 7302, Ubuntu 26.04.1 stock kernel 7.0.0-44, runtime 26.44.40734.8.
-- Result: #1: one user 407 tok/s (433 on the bench mix), 16 users 1,223 total, prompt read 9,123 / 9,240 / 8,792 tok/s
-  at 8K / 32K / 128K, quality 34/34. #2: TP2 328 tok/s for one user and 931 at 16
+- Result: #1, first run (`6e43f18`): one user 407 tok/s (433 on the bench mix), 16 users 1,223 total, prompt read
+  9,123 / 9,240 / 8,792 tok/s at 8K / 32K / 128K, quality 34/34. #1, second run at `e703e6c` (follow-up on r/LocalLLM,
+  x16 slots): one user 503 with the new `serve-2card.sh` defaults, 16 users 1,105, prompt read 11,300 / 11,300 / 11,060
+  with the switches and 9,240 / 9,250 / 8,760 without (+22 / +22 / +26 %; ours on x8 are within 0.3-1.9 %), KV pool
+  3.96M -> 3.41M tokens, quality 34/34; `XEN_UNCOMPRESSED=none` changed nothing on 7.0.0-44 (11,260 / 11,221 / 11,042,
+  16 users 1,105 vs 1,107). #2: TP2 328 tok/s for one user and 931 at 16
   (172 for one user with the drafter off), one card 263 (130 with the drafter off), quality 34/34, prompt read
   7.7-8.1K tok/s flat from 2K to 128K.
 - Raw logs: in the two issues.
