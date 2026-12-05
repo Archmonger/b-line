@@ -27,7 +27,9 @@ mkdir -p "$NEO_DIR/debs" "$NEO_DIR/root" "$NEO_DIR/ocd"
 cd "$NEO_DIR/debs"
 for f in $FILES; do
   case "$f" in intel-igc-*) base=$IGC ;; *) base=$CR ;; esac
-  if [ ! -f "$f" ]; then curl -fL --retry 3 -o "$f.part" "$base/${f//+/%2B}"; mv "$f.part" "$f"; fi
+  # a progress bar on a terminal; in a log (install.sh, cron) only errors
+  if [ -t 2 ]; then prog=--progress-bar; else prog=-sS; fi
+  if [ ! -f "$f" ]; then echo "downloading $f" >&2; curl -fL --retry 3 "$prog" -o "$f.part" "$base/${f//+/%2B}"; mv "$f.part" "$f"; fi
 done
 printf '%s\n' "$SUMS" > SHA256SUMS
 sha256sum -c SHA256SUMS
