@@ -2272,11 +2272,31 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
   free_card(f, d);
 }
 
+// The int8-row expert sections (W8A16, MoeWFmt::w8r1): inter 256 on one card = a TP2 card's slice of Qwen4's experts.
+void test_w8_all(xenithium::Fabric &f, bool two) {
+  const Model w8x = make_model_w8(2048, 256, 512, 256, 8, 6, 23u, true);
+  test_w8_exact(f, w8x, "qwen4 TP2 slice, exact data", true);
+  const Model w8h = make_model_w8(2048, 256, 512, 256, 8, 6, 29u, false);
+  test_w8_exact(f, w8h, "qwen4 TP2 slice", false);
+  const Model w8 = make_model_w8(2048, 512, 512, 256, 8, 12, 31u, false);
+  test_w8_exact(f, w8, "qwen4 whole experts", false);
+  Model tp = w8;
+  tp.s.tp = true;
+  test_one(f, tp, "qwen4 dims, W8, TP");  // the reference bounds and the row-shape invariances
+  if (two) test_cards(f, tp, "qwen4 dims, W8, TP");
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
+    // XEN_TEST_MOE_W8_ONLY=1: the int8-row sections alone (a short card window); unset: every section, as before
+    if (const char *w8o = std::getenv("XEN_TEST_MOE_W8_ONLY"); w8o && std::string(w8o) == "1") {
+      test_w8_all(f, two);
+      std::printf("%s: %d failure(s) (W8 sections only)\n", g_failures ? "FAILED" : "OK", g_failures);
+      return g_failures ? 1 : 0;
+    }
     test_route_record(f);
     {
       const Model small = make_model(512, 256, 256, 32, 4, 6, 7u);
@@ -2345,18 +2365,7 @@ int main() {
       }
       for (int M : {1, 37, 300}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
     }
-    {  // int8-row experts (W8A16, MoeWFmt::w8r1): inter 256 on one card = a TP2 card's slice of Qwen4's experts
-      const Model w8x = make_model_w8(2048, 256, 512, 256, 8, 6, 23u, true);
-      test_w8_exact(f, w8x, "qwen4 TP2 slice, exact data", true);
-      const Model w8h = make_model_w8(2048, 256, 512, 256, 8, 6, 29u, false);
-      test_w8_exact(f, w8h, "qwen4 TP2 slice", false);
-      const Model w8 = make_model_w8(2048, 512, 512, 256, 8, 12, 31u, false);
-      test_w8_exact(f, w8, "qwen4 whole experts", false);
-      Model tp = w8;
-      tp.s.tp = true;
-      test_one(f, tp, "qwen4 dims, W8, TP");  // the reference bounds and the row-shape invariances
-      if (two) test_cards(f, tp, "qwen4 dims, W8, TP");
-    }
+    test_w8_all(f, two);
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);
