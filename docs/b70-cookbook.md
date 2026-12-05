@@ -324,6 +324,23 @@ finish at different times, so N x each is more than total. Replies of 600-800 to
 At 4 / 8 / 16 users one card gives 38-48 % more total tokens than half of a pair (first 4-user run). A pair is 31 %
 faster for one user and holds about twice the context per card.
 
+**Prompt read by prompt size** (tokens per second; measured 4 Dec 2026 in one session on the setup above). Prompt
+tokens divided by the time to the first token, one request at a time, a fresh prompt each time (nothing from the prefix
+cache), thinking off, drafter on. Median of 2-4 runs; single runs for the repeated-paragraph and 1-card rows at
+64K / 128K and for the switch row at 64K.
+
+| prompt | 8K | 16K | 32K | 64K | 128K |
+|---|---:|---:|---:|---:|---:|
+| 2 cards, real source code | 8,410 | 8,330 | 8,290 | 8,130 | 7,850 |
+| 2 cards, repeated paragraphs (the prompt of the [Radiance R9700 fork](https://github.com/machddev/radiance-r9700-qwen4)'s bench) | 8,210 | 8,280 | 8,290 | 8,060 | 7,800 |
+| 1 card, real source code | 6,530 | 6,450 | 6,370 | 6,210 | 5,960 |
+| 2 cards + two-card prompt-read switches (not in this repo yet), real source code | 10,570 | 10,660 | 10,620 | 10,420 | 10,240 |
+
+First token for a 128K-token prompt: 16.7 s on 2 cards, 12.8 s with the switches, 22.0 s on 1 card. The prompt's
+kind makes no real difference. Two cards read prompts 1.29-1.32x faster than one. The switches (tested 4 Dec, same
+output bits as without them on every check we ran) make each prompt row's mixers, shared expert and attention-index pick
+run on one card instead of both, and overlap the cards' sums in two lanes.
+
 **One user on one card, by prompt type, drafter on and off:** 141 tok/s with no drafter on every prompt; with it,
 186 (free prose) to 426 (greedy code), median 322 over 18 runs, same text either way. Raw stream logs, the recompute
 script and the client are in [proof/](../proof/PROOF.md).

@@ -17,6 +17,37 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-04: prompt read about 5 % faster again (bigger prompt chunks + two more two-card changes)
+
+- What changed: nothing in this repo's code yet. On our test build of this port, on top of the two-card prompt-read
+  switches in the entry below: prompts are read in chunks of 8,192 rows instead of 4,096; each card picks the experts
+  (router and top-k) for its own prompt rows and shares the picks; the drafter's context pass for a prompt's last chunk
+  runs after the first token is picked, and only over the rows its window keeps. Same output bits as without them on
+  every check we ran (greedy and seeded replies, greedy at 32K and 128K, last-token logits bit for bit).
+- Measured on: 2 x Arc Pro B70, compute-runtime 26.44.40734.8, DFlash2 drafter on; one session, the previous setup
+  measured first with the same prompts.
+- Result: prompt tokens / time to the first token, one request at a time, fresh prompts, real source code, median of
+  3-4 runs. 8K / 32K / 128K: 10,770 / 10,720 / 10,330 -> 11,160 / 11,270 / 10,850 tok/s (+3.5 / +5.2 / +5.1 %). The
+  bigger chunks alone: 11,070 / 11,130 / 10,700. First token for a 128K prompt: 12.7 s -> 12.1 s. A 1M-token prompt:
+  3 of 3 needles found, first token 173 s (178 s earlier the same day). Decode unchanged: 1 user 441 -> 442 tok/s,
+  16 users 1,133 -> 1,132 tok/s total. Cost: the context pool shared by the 16 slots on the two cards drops from
+  3.96M to 3.41M tokens; one request can still be 1M tokens.
+- Raw logs: not published.
+- Replaces: nothing; the entry below stays as measured.
+
+## 2026-12-04: prompt read measured at 8K to 128K tokens
+
+- What changed: nothing in this repo's code; new measurements (cookbook, Results, "Prompt read by prompt size").
+- Measured on: the cookbook setup (2 x Arc Pro B70, and 1 card), the 26.44 runtime, a build of this
+  repo's engine code; DFlash2 drafter on.
+- Result: prompt tokens / time to the first token, one request at a time, fresh prompts, real source code. 2 cards:
+  8,410 / 8,330 / 8,290 / 8,130 / 7,850 tok/s at 8K / 16K / 32K / 64K / 128K; 1 card: 6,530 / 6,450 / 6,370 / 6,210 /
+  5,960. The repeated-paragraph prompt of the Radiance R9700 fork's bench reads at the same speed (8,210-8,290 up to
+  32K). With two-card prompt-read switches tested the same day (not in this repo yet; same output bits): 10,570 /
+  10,660 / 10,620 / 10,420 / 10,240 tok/s, 128K first token 16.7 s -> 12.8 s.
+- Raw logs: not published.
+- Replaces: nothing. The earlier 2-card 64K / 128K figures (8,120 / 7,880) agree within 0.4 %.
+
 ## 2026-12-04: new image set
 
 - What changed: docs only. New phone-readable images in `docs/images/`: `hero.png` (README), `drafter-on-off.png`
