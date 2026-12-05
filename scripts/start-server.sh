@@ -81,6 +81,11 @@ if [[ -n "$model_env_file" ]]; then
   echo "start-server: per-model settings from $model_env_file" >&2
 fi
 XEN_MODEL=${XEN_MODEL:-$HOME/models/qwen38-w4a16}
+# XEN_UNCOMPRESSED (docs/server-env.md): the engine accepts only these; refuse anything else before anything loads
+case "${XEN_UNCOMPRESSED:-}" in
+  ""|peer|all|none) ;;
+  *) echo "start-server: XEN_UNCOMPRESSED=${XEN_UNCOMPRESSED}: use peer (the default, also when empty), all or none" >&2; exit 1 ;;
+esac
 # The launcher's models folder (the m list scans it); the server itself never reads it (empty = the project's models/).
 XEN_MODELS_DIR=${XEN_MODELS_DIR:-}
 XEN_HOST=${XEN_HOST:-0.0.0.0}
@@ -276,11 +281,14 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$XEN_PORT") 2>/dev/null; then
   echo "start-server: port $XEN_PORT is in use" >&2
   exit 1
 fi
-# other containers hold the cards; this project's own (label org.xenithium, docker/Dockerfile) share the host's
-# process table, so a server in one was caught by the check above
-others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ' || true)
+# other containers that can reach the cards (privileged, a /dev/dri device or bind mount) hold them; this project's own
+# (label org.xenithium, docker/Dockerfile) share the host's process table, so a server in one was caught by the check
+# above. Containers that map no card (CPU-only services) are fine. XEN_OTHER_CONTAINERS_OK=1 skips the check.
+# shellcheck disable=SC1091
+source scripts/container-check.sh
+others=$(xen_gpu_containers)
 if [[ "$XEN_STUB" != 1 && -n "$others" ]]; then
-  echo "start-server: containers hold the cards ($others); stop them first" >&2
+  echo "start-server: containers that can reach the cards are running ($others); stop them first, or set XEN_OTHER_CONTAINERS_OK=1 if they do not use the cards" >&2
   exit 1
 fi
 exec "${cmd[@]}"

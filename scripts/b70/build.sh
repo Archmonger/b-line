@@ -8,8 +8,9 @@
 #
 # Usage (from the port's repo root, after `git checkout <tag>`):
 #   scripts/b70/build.sh [--test]
-#   NEO_DIR=...        the unpacked runtime (default $HOME/neo-26.44.40734.8)
-#   XEN_ONEAPI=...     oneAPI 2026.2 (default /opt/intel/oneapi/2026.2, Xenithium's scripts/oneapi-env.sh)
+#   NEO_DIR=...        the unpacked runtime (default $HOME/neo-26.44.40734.8); export it if elsewhere
+#   XEN_ONEAPI=...     oneAPI 2026.2 (default /opt/intel/oneapi/2026.2, Xenithium's scripts/oneapi-env.sh; a component-layout
+#                      install without that folder is found through /opt/intel/oneapi/setvars.sh or compiler/2026.2*/bin)
 #   ZE_LOADER_DIR=...  optional loader build (default $HOME/ze-loader-1.34.0 if it exists; else the system libze-dev)
 #   JOBS=...           parallel jobs (default: nproc). We built with 16 jobs on a 512 GiB host; if the build runs out
 #                      of memory on a smaller one, lower JOBS.
@@ -20,12 +21,12 @@ JOBS=${JOBS:-$(nproc)}
 if [ -z "${ZE_LOADER_DIR:-}" ] && [ -e "$HOME/ze-loader-1.34.0/lib/libze_loader.so.1" ]; then ZE_LOADER_DIR=$HOME/ze-loader-1.34.0; fi
 [ -f CMakeLists.txt ] && [ -f scripts/oneapi-env.sh ] || { echo "run from the port's repo root" >&2; exit 1; }
 OCLOC_REAL=$NEO_DIR/root/usr/bin/ocloc-26.44.1
-[ -x "$OCLOC_REAL" ] || { echo "no $OCLOC_REAL (run get-neo-26.44.sh, or set NEO_DIR)" >&2; exit 1; }
+[ -x "$OCLOC_REAL" ] || { echo "no $OCLOC_REAL: NEO_DIR=$NEO_DIR has no unpacked runtime (run get-neo-26.44.sh, or: export NEO_DIR=<the folder it unpacked into>)" >&2; exit 1; }
 
 # oneAPI 2026.2 (icpx + SYCL + oneDNN 3.13), Xenithium's own env script (XEN_ONEAPI / XEN_DNNL_ROOT select other installs)
 # shellcheck disable=SC1091
 source scripts/oneapi-env.sh
-command -v icpx > /dev/null || { echo "icpx not found: install oneAPI 2026.2 (Xenithium scripts/install-deps.sh)" >&2; exit 1; }
+command -v icpx > /dev/null || { echo "icpx not found: install oneAPI 2026.2 (Xenithium scripts/install-deps.sh), or point XEN_ONEAPI at it (umbrella /opt/intel/oneapi/2026.2, or the component layout under /opt/intel/oneapi/compiler/2026.2*)" >&2; exit 1; }
 
 # put a wrapper named `ocloc` first on PATH so the AOT step uses the 26.44 compiler with its own libraries
 W=$BUILD/.ocloc-2644; mkdir -p "$W"

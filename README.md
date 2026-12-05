@@ -242,6 +242,20 @@ Dense attention scales quadratically with context length by reading the entire K
 
 ---
 
+## Replications
+
+Two people have re-run this port on their own machines. The numbers are theirs, measured on their bench, not ours;
+the issues have the details.
+
+| Setup | Cards | Slots | Kernel | 1 user, tok/s | 16 users, total tok/s | Prompt read, tok/s | Issue |
+|---|---|---|---|---|---|---|---|
+| Runtime 26.44, `serve-2card.sh` | 2 x Arc Pro B70 | x16 | 7.0.0-44 (Ubuntu stock) | 503 (407 before the drafter feature tap + `XEN_PF_DFLASH_CTX=3` defaults) | 1,105 | 11,300 / 11,300 / 11,060 at 8K / 32K / 128K (9,240 / 9,250 / 8,760 with the prompt-read switches off) | [#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1) |
+| Runtime 26.44.40734.8, oneAPI component layout, icpx 2026.2.1, EPYC 7302 | 2 x Arc Pro B65 (32 GB) | not stated | 7.0.0-44 (Ubuntu 26.04.1 stock) | 328 (TP2); 263 (one card); 130 (drafter off) | 931 | 7,700-8,100 flat from 2K to 128K | [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2) |
+
+Quality checks passed 34/34 on both. Our own numbers on x8 slots are within 0.3-1.9 % of #1's. On kernel 7.0.0-44
+(no driver memory compression) `XEN_UNCOMPRESSED=none` changed nothing in #1's control run, so that switch does nothing
+there. Their snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
+
 ## 📦 Supported Models
 
 | Model Name | Architecture | GPU Cards | Checkpoint (`~/models/...`) | Drafter (`~/models/...`) |

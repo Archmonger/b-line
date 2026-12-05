@@ -17,6 +17,28 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-05: replications on kernel 7.0.0-44 (#1, #2) and the script fixes they led to
+
+- What changed: four script fixes from the testers' snags. (1) `NEO_DIR`: the old hint printed by `get-neo-26.44.sh`
+  was a plain `NEO_DIR=...` line, which the scripts started from that shell never saw; it now says `export`, and
+  `env-neo.sh` / `build.sh` name `NEO_DIR` when the folder has no driver. (2) `env-neo.sh` finds oneAPI in the umbrella
+  folder, the component layout (`compiler/2026.2*`, `compiler/latest`, oneDNN in `dnnl/...`) or beside `icpx`, takes the
+  first with `libsycl.so*`, and names `ONEAPI_LIB` when none; `scripts/oneapi-env.sh` has the same component fallback.
+  (3) `start-server.sh` and `make-hot-rank.sh` refuse only containers that can reach the cards (privileged, `/dev/dri`
+  device or bind), not every container; `XEN_OTHER_CONTAINERS_OK=1` skips the check (new `scripts/container-check.sh`).
+  (4) `start-server.sh` rejects an `XEN_UNCOMPRESSED` other than `peer`, `all` or `none` with a message naming them.
+  The engine is unchanged. Docs: kernel 7.0.0-44 marked as replicated in the cookbook; a Replications table in the README.
+- Measured on: the testers' own machines, not ours. [#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1): 2 x Arc Pro B70 in x16 slots, kernel 7.0.0-44,
+  runtime 26.44. [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2): 2 x Arc Pro B65, EPYC 7302, Ubuntu 26.04.1 stock kernel 7.0.0-44, runtime 26.44.40734.8.
+- Result: #1: one user 407 -> 503 tok/s with the new `serve-2card.sh` defaults, 16 users 1,105 total, prompt read
+  11,300 / 11,300 / 11,060 tok/s at 8K / 32K / 128K (9,240 / 9,250 / 8,760 with the switches off, +22 / +22 / +26 %),
+  quality 34/34, KV pool 3.96M -> 3.41M tokens. Our x8 numbers were within 0.3-1.9 % of theirs. On this kernel
+  `XEN_UNCOMPRESSED=none` changed nothing (11,260 / 11,221 / 11,042 against 11,300 / 11,300 / 11,060; 16 users 1,105
+  against 1,107): without driver compression the switch does nothing. #2: TP2 328 tok/s for one user and 931 at 16,
+  one card 263, drafter off 130, quality 34/34, prompt read 7.7-8.1K tok/s flat from 2K to 128K.
+- Raw logs: in the two issues.
+- Replaces: "kernel 7.0 untested" in the cookbook.
+
 ## 2026-12-05: chat-calibrated experts measured on the cards; not adopted
 
 - What changed: nothing in the live build. We re-did the chat calibration of the rotated group-128 experts with
