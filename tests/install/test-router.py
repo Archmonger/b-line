@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+# Tests for scripts/bline-router.py against fake backends (tests/install/fake-backend.py). Host only, no GPU.
+#   python3 -I tests/install/test-router.py [WORKDIR]
+import http.client, json, os, signal, socket, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROUTER = os.path.join(HERE, "..", "..", "scripts", "bline-router.py")
+FAKE = os.path.join(HERE, "fake-backend.py")
+work = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp()
+os.makedirs(work, exist_ok=True)
+KEY = "bline-testkey-0123456789"
+keyfile = os.path.join(work, "key"); open(keyfile, "w").write(KEY + "\n")
+procs, results = [], []
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def spawn(cmd, **kw):
+    p = subprocess.Popen(cmd, **kw); procs.append(p); return p
+
+
+def wait_port(port, path="/health", t=10):
+    end = time.time() + t
+    while time.time() < end:
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=1); c.request("GET", path); r = c.getresponse(); r.read(); c.close()
+            if r.status == 200: return
+        except OSError: pass
+        time.sleep(0.1)
+    raise SystemExit("port %d did not come up" % port)
+
+
+def backend(name, port=None, key=True):
+    port = port or free_port()
+    p = spawn([sys.executable, "-I", FAKE, "--port", str(port), "--name", name] + (["--key-file", keyfile] if key else []))
+    wait_port(port); return port, p
+
+
+def router(ports, extra=(), errfile=None):
+    rp = free_port()
+    cmd = [sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % rp, "--key-file", keyfile, "--health-interval", "0.5",
+           "--health-fails", "1"] + sum([["--backend", "http://127.0.0.1:%d" % p] for p in ports], []) + list(extra)
+    p = spawn(cmd, stderr=open(errfile, "w") if errfile else None)
+    wait_port(rp); return rp, p
+
+
+def post(port, user, system=None, stream=False, key=KEY, path="/v1/chat/completions", extra_msgs=()):
+    msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}] + list(extra_msgs)
+    body = json.dumps({"model": "qwen4-35b-a3b", "messages": msgs, "stream": stream}).encode()
+    h = {"Content-Type": "application/json"}
+    if key: h["Authorization"] = "Bearer " + key
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("POST", path, body=body, headers=h)
+    r = c.getresponse(); data = r.read(); c.close()
+    return r.status, r.getheader("X-Backend"), data, r
+
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond)))
+    print(("PASS  " if cond else "FAIL  ") + name + ((" -- " + str(detail)) if detail and not cond else ""))
+
+
+def cleanup():
+    for p in procs:
+        try: p.kill()
+        except Exception: pass
+
+
+try:
+    # 1 non-stream passthrough + 2 key check + 8 /v1/models
+    bp = [backend("b%d" % i) for i in range(3)]
+    ports = [p for p, _ in bp]
+    rp, _ = router(ports)
+    st, who, data, _ = post(rp, "hi")
+    check("non-stream passthrough", st == 200 and json.loads(data)["choices"][0]["message"]["content"].startswith("hello from b") and who in ("b0", "b1", "b2"))
+    check("key: none -> 401", post(rp, "hi", key=None)[0] == 401)
+    check("key: wrong -> 401", post(rp, "hi", key="nope")[0] == 401)
+    c = http.client.HTTPConnection("127.0.0.1", rp); c.request("GET", "/health"); r = c.getresponse(); r.read()
+    check("router /health needs no key", r.status == 200)
+    c = http.client.HTTPConnection("127.0.0.1", rp); c.request("GET", "/v1/models"); r = c.getresponse(); r.read()
+    check("/v1/models without key -> 401", r.status == 401)
+    c = http.client.HTTPConnection("127.0.0.1", rp); c.request("GET", "/v1/models", headers={"Authorization": "Bearer " + KEY}); r = c.getresponse(); d = json.loads(r.read())
+    check("/v1/models with key passes through", r.status == 200 and d["data"][0]["id"] == "qwen4-35b-a3b")
+
+    # 2 streaming SSE passthrough, incremental
+    body = json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": "stream please"}]}).encode()
+    c = http.client.HTTPConnection("127.0.0.1", rp, timeout=30)
+    t0 = time.time(); c.request("POST", "/v1/chat/completions", body=body, headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+    r = c.getresponse(); first = None; lines = []
+    while True:
+        ln = r.fp.readline()
+        if not ln: break
+        if ln.startswith(b"data: ") and first is None: first = time.time() - t0
+        if ln.strip(): lines.append(ln.strip().decode())
+    total = time.time() - t0; c.close()
+    check("SSE stream: content type + 4 deltas + [DONE]", r.getheader("Content-Type") == "text/event-stream" and len(lines) == 5 and lines[-1] == "data: [DONE]", lines)
+    check("SSE stream: first event arrives before the end (not buffered)", first is not None and first < total - 0.3, (first, total))
+
+    # 4 stickiness
+    seen = set()
+    for i in range(8):
+        seen.add(post(rp, "same first message", system="sys", extra_msgs=[{"role": "assistant", "content": "a%d" % i}, {"role": "user", "content": "later %d" % i}])[1])
+    check("stickiness: one conversation -> one copy", len(seen) == 1, seen)
+    spread = set(post(rp, "conversation number %d" % i, system="sys")[1] for i in range(24))
+    check("stickiness: different conversations spread over copies", len(spread) >= 2, spread)
+
+    # 5 least-busy: 3 slow distinct conversations at once land on 3 different copies
+    out = {}
+    def slow(i): out[i] = post(rp, "SLOW distinct %d" % i)[1]
+    th = [threading.Thread(target=slow, args=(i,)) for i in range(3)]
+    [t.start() for t in th]; [t.join() for t in th]
+    check("least-busy: 3 concurrent -> 3 different copies", len(set(out.values())) == 3, out)
+
+    # 6 dead backend skipped, comes back
+    pinned = post(rp, "pin me", system="pin")[1]
+    idx = int(pinned[1:]); port_dead, proc_dead = bp[idx]
+    proc_dead.kill(); proc_dead.wait(); time.sleep(1.2)
+    res = [post(rp, "after death %d" % i) for i in range(12)]
+    check("dead copy: every request still succeeds", all(s == 200 for s, _, _, _ in res), [s for s, _, _, _ in res])
+    check("dead copy: none is served by the dead one", all(w != pinned for _, w, _, _ in res))
+    st, who, _, _ = post(rp, "pin me", system="pin")
+    check("dead copy: its sticky conversation moves to a live copy", st == 200 and who != pinned, who)
+    bp[idx] = backend(pinned, port=port_dead)
+    time.sleep(1.5)
+    back = set(post(rp, "after return %d" % i)[1] for i in range(30))
+    check("dead copy: back in rotation after it answers /health again", pinned in back, back)
+    # router still up when every copy is dead -> 503
+    rp2, _ = router([ports[0]])
+    bp[0][1].kill(); bp[0][1].wait(); time.sleep(1.2)
+    st = post(rp2, "x")[0]
+    check("all copies dead -> 503 (not a hang)", st == 503, st)
+    c = http.client.HTTPConnection("127.0.0.1", rp2); c.request("GET", "/health"); r = c.getresponse(); r.read()
+    check("router /health 503 when no copy is healthy", r.status == 503)
+
+    # 7 backpressure
+    b2 = [backend("c%d" % i) for i in range(2)]
+    rp3, _ = router([p for p, _ in b2], ["--max-inflight", "1", "--queue-timeout", "1", "--max-queue", "1"])
+    out = {}
+    def slow2(i): out[i] = post(rp3, "SLOW busy %d" % i)
+    th = [threading.Thread(target=slow2, args=(i,)) for i in range(2)]
+    [t.start() for t in th]; time.sleep(0.4)
+    t0 = time.time(); st, _, data, r = post(rp3, "third request"); dt = time.time() - t0
+    check("all full: waits, then 429 with Retry-After", st == 429 and r.getheader("Retry-After") and 0.8 < dt < 1.4, (st, dt))
+    [t.join() for t in th]
+    check("all full: the two running requests finished fine", all(v[0] == 200 for v in out.values()), out)
+    check("all full: a request after they finish is served", post(rp3, "after")[0] == 200)
+    # queue wait that succeeds: one slot frees within the timeout
+    rp4, _ = router([b2[0][0]], ["--max-inflight", "1", "--queue-timeout", "5", "--max-queue", "4"])
+    t = threading.Thread(target=lambda: post(rp4, "SLOW hold")); t.start(); time.sleep(0.3)
+    t0 = time.time(); st = post(rp4, "queued")[0]; dt = time.time() - t0
+    t.join()
+    check("queue: a waiting request is served when a slot frees", st == 200 and dt > 0.8, (st, dt))
+
+    # 9 no body / key in the router log
+    errf = os.path.join(work, "router.err")
+    rp5, p5 = router([b2[1][0]], errfile=errf)
+    post(rp5, "SECRET-MARKER-9f3a prompt text", system="SYSTEM-MARKER-77")
+    post(rp5, "x", key="WRONGKEY-MARKER")
+    time.sleep(0.3); p5.terminate(); p5.wait()
+    log = open(errf).read()
+    check("log: no request body, no key", all(m not in log for m in ("SECRET-MARKER", "SYSTEM-MARKER", KEY, "WRONGKEY-MARKER")) and "POST /v1/chat/completions 200" in log, log[:300])
+
+    # key file empty -> refuses to start
+    open(os.path.join(work, "empty"), "w").write("\n")
+    r = subprocess.run([sys.executable, "-I", ROUTER, "--key-file", os.path.join(work, "empty"), "--backend", "http://127.0.0.1:1"], capture_output=True, text=True)
+    check("empty key file -> refuses to start", r.returncode != 0 and "empty" in r.stderr)
+finally:
+    cleanup()
+
+bad = [n for n, ok in results if not ok]
+print("\n%d checks, %d failed" % (len(results), len(bad)))
+sys.exit(1 if bad else 0)

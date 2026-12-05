@@ -25,7 +25,8 @@ included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). 
 4-bit experts, int8 dense weights, int8 / int4 KV cache, 16 slots, 1M context, vision on, measured 4 Dec 2026 on
 2 x Arc Pro B70 with Intel compute-runtime 26.44.
 
-- [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits.
+- [docs/install.md](docs/install.md): `scripts/install.sh`, one command from a fresh box to a served model (1-8 cards).
+- [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits (the manual path).
 - [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
   acceptance, numbers with it on and off, its licence status and download.
 - [proof/PROOF.md](proof/PROOF.md): the one-card numbers with raw stream logs and a script to recompute them.
@@ -88,7 +89,19 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 
 ## 🚀 Quick Start
 
-Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
+**Qwen4-35B-A3B on Arc Pro B70 / B65 (this port): one command.** On Ubuntu 26.04 with 1 or more 32 GB cards:
+
+```bash
+scripts/install.sh --dry-run     # shows every step, changes nothing
+scripts/install.sh               # checks, GPU driver, build, download, bake, serve; asks before downloads and sudo
+```
+
+It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
+small router. Every step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
+manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). Not yet run end to end on real cards (tested with
+fakes).
+
+The rest of this section is the upstream route for the other models. Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
 
 <details>
 <summary><b>Ubuntu host</b></summary>
