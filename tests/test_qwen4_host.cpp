@@ -14,6 +14,7 @@
 //   * the resident PLE table (RowReader::make_resident) == the pread gathers;
 //   * the shared KV pool's auto size at Qwen4's 1M trained positions.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -404,6 +405,35 @@ void baked_w8() {
   const m::Budget b1 = arch->budget(ck, p);
   expect(b1.hot_experts_fit < b1.experts_per_card, "w8: one card does not hold every int8 expert at 1M context (" + std::to_string(b1.hot_experts_fit) + " of " +
                                                          std::to_string(b1.experts_per_card) + ")");
+  {  // the packer on the bake's tensors (zero data in these sparse files): the whole stride written; a wrong shape refused
+    const auto buf = m::bulk_read(ck, q38::expert_tensors(ck, 3, 7, c.wfmt));
+    std::vector<uint8_t> blob(lay.stride, 0xA5);
+    bool packed = true;
+    try {
+      q38::pack_expert(lay, ck, buf, 3, 7, blob.data());
+    } catch (const std::exception &e) {
+      packed = false;
+      std::printf("    %s\n", e.what());
+    }
+    expect(packed && std::all_of(blob.begin(), blob.end(), [](uint8_t v) { return v == 0; }), "w8: pack_expert packs the bake's tensors (zero data -> a zero blob, every byte written)");
+    const fs::path d5 = temp_dir("w8shape");
+    const std::string p = "model.language_model.layers.0.mlp.experts.0.";
+    w8::write_config(d5, w8::kQc8);
+    sparse_shard(d5 / "experts-L00.safetensors",
+                 {{p + "gate_proj.weight", "I8", {512, 2048}}, {p + "gate_proj.weight_scale", "F32", {512}}, {p + "up_proj.weight", "I8", {512, 2048}},
+                  {p + "up_proj.weight_scale", "F32", {512}}, {p + "down_proj.weight", "I8", {2048, 256}}, {p + "down_proj.weight_scale", "F32", {2048}}},
+                 R"(,"xenithium_expert_format":"w8r1")");
+    const auto ck5 = m::Checkpoint::open(d5.string());
+    const auto buf5 = m::bulk_read(ck5, q38::expert_tensors(ck5, 0, 0, c.wfmt));
+    bool refused = false;
+    try {
+      q38::pack_expert(lay, ck5, buf5, 0, 0, blob.data());
+    } catch (const std::exception &e) {
+      refused = std::string(e.what()).find("not int8 rows of this model's shape") != std::string::npos;
+    }
+    expect(refused, "w8 refusal: pack_expert refuses a tensor of the wrong shape (down_proj.weight [2048][256]) before reading it");
+    fs::remove_all(d5);
+  }
   // ---- refusals ----
   // native/: the other format's packs only -> refused; the own format's -> taken
   fs::create_directories(d / "native");
