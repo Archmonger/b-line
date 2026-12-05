@@ -9,20 +9,23 @@ Qwen4-35B-A3B with an OpenAI API, in one command. It is the [cookbook](b70-cookb
 **Credit:** B-Line, built on Niluthon's Xenithium. The DFlash2 drafter is RadixArk's (no licence published): the
 installer downloads it from their page to your disk and never re-hosts it. Qwen4-35B-A3B is Qwen's.
 
-**Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`). Steps 1-5
-ran for real on a 12-card box that serves other models on its other cards (`--pci` two cards, `--share-host`,
-`--no-serve`, existing model files with `--model-dir`): checks 3 s, driver download and unpack 4 s, build with the host
-tests 9.5 minutes (16 jobs), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same two cards:
-- One 2-card copy answered `/health` 26 s after its start. The smoke test passed, and a request without the key got
-  401. Greedy output was identical to our hand-started server on 3 prompts. Speed matched the cookbook: 1 user 438 and
-  421 tok/s (cookbook 443), 4 users 767 (786), 16 users 1,077 (1,122). The copy ran at the lowest CPU priority on 30
-  host threads.
+**Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`), and run
+once for real (5 Dec 2026) on two Arc Pro B70 cards of our 12-card box, which serves other models on its other cards
+(`--pci` two cards, `--share-host`, existing model files with `--model-dir`). Steps 1-5 with `--no-serve`: checks 3 s,
+driver download and unpack 4 s, build with the host tests 9 min 21 s (16 jobs; 30 of 31 host tests passed, the one
+failure is the known thinking-budget-host), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same
+two cards. Every number below was measured on our box, with the same bench and settings (xenithium-bench, concurrency,
+thinking off) as our hand-started server on those two cards:
+- One 2-card copy answered `/health` 26 s after its start. The smoke test passed, and requests without the key or with
+  a wrong key got 401. Greedy output was identical to our hand-started server on 3 prompts. Speed: 1 user 438 and 421
+  tok/s, 4 users 767, 16 users 1,077; our hand-started server: 443, 786 and 1,122. That is 1-5 % lower; the copy ran at
+  the lowest CPU priority on 30 host threads.
 - `--copies-of 1` started two 1-card copies behind the router. Each conversation stayed on one copy. After a `kill -9`
-  of one copy, the router kept answering: 275 of 276 requests got 200, and the one sent into the dying copy got 502 (by
-  design, a request a copy already took is never sent twice). The supervisor started the copy again after
-  `BLINE_RETRY_MIN`.
-- Speed through the router: 1 user 333 tok/s (the same as one copy on its own), 16 users 1,217-1,255, 32 users
-  1,557-1,570 (the estimate below said about 1,550).
+  of one idle copy, the router kept answering: 275 of 276 requests got 200, and the one sent into the dying copy got 502
+  (by design, a request a copy already took is never sent twice). The supervisor started the copy again after
+  `BLINE_RETRY_MIN` (60 s).
+- Speed through the router: 1 user 333 tok/s, the same as one copy on its own (296 before the router turned Nagle off;
+  see CHANGES.md); 16 users 1,217-1,255 and 32 users 1,557-1,570 (2 runs; the estimate below said about 1,550).
 - `--uninstall` removed only what the installer had added. The model folders kept every file with the same size and
   time, and the files of the other server already on the box were unchanged.
 
@@ -66,7 +69,7 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
 | `--copies-of 1\|2` | with 2 or more cards: copies of 2 cards (default) or of 1 card |
-| `--model-dir PATH` | use files already on disk; give it more than once for files in several places. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake (`quantization_config` with `xenithium_bake`, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are only read: never written into, never deleted. |
+| `--model-dir PATH` | use files already on disk; give it more than once for files in several places. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake (`quantization_config` with `xenithium_bake`, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are only read: never written into, never deleted. A download or the bake that would write into a `--model-dir` folder (or into an existing folder of yours inside one, such as a half-done download or bake) stops the install; point `--models-dir` elsewhere. |
 | `--models-dir PATH` | where downloads and the baked model go: `PATH/src`, `PATH/qwen4-35b-a3b-w4` (default `~/models-src`, `~/models/qwen4-35b-a3b-w4`) |
 | `--port N` | the port you use (default 8000) |
 | `--host ADDR` | IPv4 listen address (default `127.0.0.1`; `0.0.0.0` opens it to the network, the key is then your only guard) |
@@ -93,14 +96,17 @@ scripts/install.sh --pci c3:00.0,cf:00.0 --share-host              # later, with
 - `--pci` takes exactly the cards named, in that order (pairs for 2-card copies are made in that order). Their Level
   Zero numbers are guessed from their place among the B70 / B65 cards in PCI order and checked with
   `xenithium-probe devices` run with `ZE_AFFINITY_MASK` set to the guess, so the probe does not open the other cards.
-  Only when the guess is wrong (another Intel GPU is seen by Level Zero too) does it ask about every card.
+  Only when the guess is wrong (another Intel GPU is seen by Level Zero too) does it ask about every card. With `--pci`
+  or `--share-host` the numbers are never left at the guess: when the probe cannot tell (no probe, or no PCI addresses
+  in its answer), the install stops, because a wrong number would start a copy on a card that is not in the list.
 - A card is busy when a process has its render node (`/dev/dri/renderD*`, from `/sys/bus/pci/devices/<address>/drm/`)
   open; B-Line's own copies do not count. A busy card stops the install (a warning with `--no-serve`). Processes of other
   users cannot be seen without root.
 - `--share-host` allows other GPU programs on the other cards, with a warning: they share the host's CPU, RAM, disk and
   PCIe with B-Line, so speeds can be lower than ours (measured on machines to themselves), and a card or PCIe fault can
   stop every program on the machine. Every copy starts with `XEN_OTHER_SERVER_OK=1`, and `bline-ctl.sh` does not start
-  (or restart) a copy while another program has one of its cards open.
+  (or restart) a copy while another program has one of its cards open. The render node is that guard, so with
+  `--share-host` a card in use without one (no `xe` driver bound) stops the install.
 
 ## How the cards are used
 
@@ -117,10 +123,10 @@ on the machine is one of them. Behind the router they listen on `127.0.0.1` only
 by default half the free disk at `BLINE_HOME`, shared by the copies, at most 64 GiB each, and off when that is under
 4 GiB. `BLINE_SPILL_GIB=N` sets the cap, `BLINE_SPILL_GIB=off` turns it off.
 
-| Cards | Default: copies of 2 | Total at 16 users, estimate | With `--copies-of 1` | Total at 16 users, estimate |
+| Cards | Default: copies of 2 | Total, 16 users per copy | With `--copies-of 1` | Total, 16 users per copy |
 |---:|---|---:|---|---:|
 | 1 | one 1-card copy (measured) | 773 | same | 773 |
-| 2 | one 2-card copy (measured) | 1,122 | 2 x 1 card | 1,557-1,570 (measured once) |
+| 2 | one 2-card copy (measured) | 1,122 | 2 x 1 card | 1,557-1,570 (measured, 2 runs) |
 | 3 | 2 + 1 | about 1,900 | 3 x 1 | about 2,320 |
 | 4 | 2 x 2 | about 2,240 | 4 x 1 | about 3,090 |
 | 5 | 2 + 2 + 1 | about 3,020 | 5 x 1 | about 3,870 |
@@ -217,7 +223,8 @@ repository and the PPA.
 and loader folders, the build folder, models it downloaded or baked, also half-done ones, only with `--purge-models`, the
 repo's `models/*.env` it wrote, state, key, logs), puts back your own `models/qwen4-35b-a3b.env`, and puts the card clocks
 and the PCIe power policy back. It does not remove apt packages and never touches model files you supplied with
-`--model-dir`. A `BLINE_HOME` without B-Line state is left alone. Try it with `--uninstall --dry-run` first.
+`--model-dir`. A `BLINE_HOME` without B-Line state is left alone. If a server does not stop (`BLINE_STOP_KILL=0`), it
+stops there and removes nothing, so `bline-ctl.sh` can still find and stop it. Try it with `--uninstall --dry-run` first.
 
 ## Not covered
 
@@ -228,6 +235,7 @@ Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more tha
 
 `tests/install/test-install.sh WORKDIR` (fake machines for 1, 2, 3, 5, 8 and 12 cards, resume after a failed step,
 restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
-`--pci`, busy cards and other programs with and without `--share-host`, `--no-serve`, a conda oneAPI) and
+`--pci`, busy cards and other programs with and without `--share-host`, card numbers never guessed with `--pci` /
+`--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI) and
 `python3 -I tests/install/test-router.py` (the router against fake backends).
 They run on any Linux host: no GPU, no downloads, no sudo.
