@@ -38,9 +38,9 @@ off, one card gives 141 tok/s for one user ([proof](../proof/PROOF.md)).
 
 **Kernel.** Upstream Xenithium lists the stock Ubuntu 26.04 kernel (7.0) for B70 cards. Every number here ran on 7.3.7;
 we have not run this port on 7.0 ourselves. Two replications did, on the stock Ubuntu kernel 7.0.0-44 with runtime 26.44
-([#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1), [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2); numbers in the README's [Replications](../README.md#replications)): both ran clean, quality 34/34.
-That kernel has no driver memory compression, so `XEN_UNCOMPRESSED` does nothing there (`none` gave the same numbers within
-noise); the crash below is a 7.3.7 problem.
+([#1](https://github.com/nxtlvlyt/b-line/issues/1), [#2](https://github.com/nxtlvlyt/b-line/issues/2); numbers in the README's [Replications](../README.md#replications)): both ran clean, quality 34/34.
+The driver memory compression that `XEN_UNCOMPRESSED` works around needs kernel 7.2.7 or newer, so on 7.0 the switch
+should have nothing to do; the crash below is a 7.3.7 problem.
 
 **The kernel 7.3.7 crash and its fix.** On kernel 7.3.7 with runtime 26.35 or 26.44, our first multi-card Xenithium
 servers crashed about 30 seconds after launch: a card read a GPU address that was not mapped, the driver logged a
@@ -74,7 +74,7 @@ the machine with the cards.
 
 ```bash
 sudo apt install -y git curl build-essential pipx
-git clone https://github.com/nxtlvlyt/qwen4-b70-xenithium ~/qwen4-port && cd ~/qwen4-port
+git clone https://github.com/nxtlvlyt/b-line ~/qwen4-port && cd ~/qwen4-port
 scripts/install-deps.sh                     # Xenithium's: oneAPI 2026.2, oneDNN, Level Zero, the GPU runtime, cmake, ninja, ffmpeg
 sudo usermod -aG render,video "$USER"       # GPU access; log out and in again
 ```
@@ -485,7 +485,7 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 - **The drafter costs ~1 GiB per card** of KV cache: on 2 cards, 15 chats of 262K fit at once instead of 16.
 - **One card needs `XEN_RESERVE` >= 1.6** with vision on (above). One card was tested to 192K-token prompts.
 - **Runtime and kernel:** we measured on runtime 26.44 and kernel 7.3.7; two replications ran runtime 26.44 on kernel
-  7.0.0-44 ([#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1), [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2)). Runtime 26.05 gives wrong results; 26.35 is untested.
+  7.0.0-44 ([#1](https://github.com/nxtlvlyt/b-line/issues/1), [#2](https://github.com/nxtlvlyt/b-line/issues/2)). Runtime 26.05 gives wrong results; 26.35 is untested.
 - **Vision** was checked with simple images only (a colour; left/right and top/bottom layout).
 - **Thinking:** at `high` Qwen4 thinks briefly and sometimes skips thinking on counting tasks. `XEN_EFFORT_RAISE=1`
   maps `high` to `xhigh`. There is no thinking budget unless you set one.
