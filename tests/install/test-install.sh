@@ -426,6 +426,14 @@ machine nk 1; inst --yes --port $((BP+99)); BLINE_HOME=$D/home/.bline "$RR/scrip
 OUT=$(BLINE_HOME=$D/home/.bline BLINE_STOP_WAIT=2 BLINE_STOP_KILL=0 "$RR/scripts/bline-ctl.sh" stop 2>&1); RC=$?
 chk "bline-ctl stop, BLINE_STOP_KILL=0: a copy that outlives SIGTERM is named, not killed, exit 1" bash -c "[ $RC = 1 ] && grep -q 'copy1 (pid $TP) still runs 2 s after SIGTERM; not killed' <<<\"\$1\" && kill -0 $TP" _ "$OUT"
 kill -9 "$TP" 2>/dev/null; wait "$TP" 2>/dev/null
+# BLINE_RETRY_MIN: a copy that ran a while and died is started again only after that many seconds
+CTLR="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=0 BLINE_QUICK_DEATH=2 BLINE_RETRY_MIN=4 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
+rm -f "$D/home/.bline/logs/supervisor.log"; $CTLR start >/dev/null 2>&1
+for _ in $(seq 1 20); do curl -fsS -m 2 http://127.0.0.1:$((BP+99))/health >/dev/null 2>&1 && break; sleep 0.5; done; sleep 3
+pid=$(cat "$D/home/.bline/run/copy1.pid"); kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid"; t0=$(date +%s)
+for _ in $(seq 1 30); do [ "$(grep -c 'started copy1' "$D/home/.bline/logs/supervisor.log")" = 2 ] && break; sleep 0.5; done; t1=$(date +%s)
+chk "BLINE_RETRY_MIN=4: a copy that died after running is started again only after 4 s, and says why" bash -c "grep -q 'copy1 is down (next try in 4s: BLINE_RETRY_MIN' '$D/home/.bline/logs/supervisor.log' && [ $((t1 - t0)) -ge 3 ] && [ \$(grep -c 'started copy1' '$D/home/.bline/logs/supervisor.log') = 2 ]"
+$CTLR stop >/dev/null 2>&1
 
 echo
 echo "$PASS passed, $FAIL failed"
