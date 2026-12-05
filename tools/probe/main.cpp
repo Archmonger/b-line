@@ -554,7 +554,7 @@ int cmd_load(const Options &o) {
   // 1. read: every tensor of the layer's experts, O_DIRECT, merged ranges.
   std::vector<const m::TensorInfo *> ts;
   for (int e = 0; e < E; ++e)
-    for (const auto *t : q38::expert_tensors(ck, L, e)) ts.push_back(t);
+    for (const auto *t : q38::expert_tensors(ck, L, e, cfg.wfmt)) ts.push_back(t);
   const m::BulkBuffer buf = m::bulk_read(ck, ts);
   const auto &rs = buf.stats();
 
@@ -719,7 +719,7 @@ double check_expert(sycl::queue &q, xenithium::Fabric &fab, size_t card, const x
   namespace q38 = xenithium::arch::qwen38;
   using bf16 = sycl::ext::oneapi::bfloat16;
   const int H = cfg.hidden, I = cfg.moe_inter;
-  const auto buf = xenithium::model::bulk_read(ck, q38::expert_tensors(ck, layer, e));
+  const auto buf = xenithium::model::bulk_read(ck, q38::expert_tensors(ck, layer, e, cfg.wfmt));
   std::mt19937 rng(static_cast<unsigned>(layer * 1000 + e));
   std::normal_distribution<float> nd(0.f, 1.f);
   auto *d_a = static_cast<bf16 *>(fab.alloc(card, 4 * static_cast<size_t>(H) * sizeof(bf16)));
@@ -793,15 +793,15 @@ TpBlobCheck check_tp_blob(xenithium::Fabric &fab, size_t card, const xenithium::
   namespace k = xenithium::kernels;
   namespace q38 = xenithium::arch::qwen38;
   const auto &lay = store.layout();
-  const auto buf = xenithium::model::bulk_read(ck, q38::expert_tensors(ck, layer, e));
+  const auto buf = xenithium::model::bulk_read(ck, q38::expert_tensors(ck, layer, e, cfg.wfmt));
   std::vector<uint8_t> full(lay.stride, 0);
   q38::pack_expert(lay, ck, buf, layer, e, full.data());
   size_t tp_stride = 0;
-  const k::MoeBlobLayout tp_lay = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, store.cards(), &tp_stride);
+  const k::MoeBlobLayout tp_lay = q38::expert_tp_layout(cfg, store.cards(), &tp_stride);
   if (tp_stride != store.stride())
     throw std::runtime_error("store: the per-card blob stride is " + std::to_string(store.stride()) + " bytes, moe_tp_layout gives " + std::to_string(tp_stride));
   std::vector<uint8_t> want(tp_stride, 0), got(tp_stride);
-  k::moe_split_tp(q38::moe_blob_layout(lay), cfg.hidden, cfg.moe_inter, store.cards(), static_cast<int>(card), full.data(), tp_lay, want.data());
+  k::moe_split_tp(q38::moe_blob_layout(lay), cfg.hidden, cfg.moe_inter, store.cards(), static_cast<int>(card), full.data(), tp_lay, want.data(), q38::moe_wfmt(cfg));
   fab.compute(card).memcpy(got.data(), blob, got.size()).wait();
   TpBlobCheck r;
   r.bytes = got.size();
@@ -1631,7 +1631,7 @@ int cmd_store(const Options &o) {
   // (ExpertStore's own per_card / stride, without the store: it is made once the Fabric is up)
   constexpr int kStoreCards = 2;
   size_t blob_stride = q38::ExpertLayout::of(cfg).stride;
-  if (o.moe_tp) xenithium::kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, kStoreCards, &blob_stride);
+  if (o.moe_tp) q38::expert_tp_layout(cfg, kStoreCards, &blob_stride);
   const int64_t blobs_all = static_cast<int64_t>(cfg.layers) * (o.moe_tp ? cfg.experts : cfg.experts / kStoreCards);
   const double blobs_per_expert = b.experts_per_card > 0 ? static_cast<double>(blobs_all) / static_cast<double>(b.experts_per_card) : 1.0;
   int64_t hot = o.hot >= 0 ? o.hot : std::min<int64_t>(blobs_all, static_cast<int64_t>(static_cast<double>(b.hot_experts_fit) * blobs_per_expert));

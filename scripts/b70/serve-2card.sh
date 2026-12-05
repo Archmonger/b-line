@@ -13,6 +13,8 @@
 #   CARDS      the two Level Zero device indices (check with xenithium-probe devices, docs/b70-cookbook.md step 6)  default 0,1
 #   PORT       default 8000; HOST default 127.0.0.1
 #   PROMPT_SWITCHES  1 (default) = the prompt-read switches below on; 0 = all of them off (4,096-row chunks, as before)
+#   MODEL may be the 8-bit-experts bake (bake.sh BITS=8, $HOME/models/qwen4-35b-a3b-w8): the server reads the experts'
+#   format from its config.json (W8A16); this script then takes the -w8 preset. About half the KV room of the int4 bake.
 #   Any XEN_* setting below can be overridden from the environment, e.g. XEN_VISION=0, XEN_EFFORT_RAISE=0 or XEN_THINKING_BUDGET=0.
 # Ready when it logs "serving on" (about 20-30 s with the native packs from bake.sh).
 set -euo pipefail
@@ -32,11 +34,17 @@ source "$HERE/env-neo.sh"
 export LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH
 
 # The shipped preset (models/presets/qwen4-35b-a3b.env) names $HOME/models/qwen4-35b-a3b-w4. Write our own copy of it
-# that names MODEL (start-server.sh prefers models/<id>.env over the preset of the same name; git ignores it).
-{ grep -v '^XEN_MODEL=' models/presets/qwen4-35b-a3b.env; printf 'XEN_MODEL=%q\n' "$MODEL"; } > models/qwen4-35b-a3b.env
+# that names MODEL (start-server.sh prefers models/<id>.env over the preset of the same name; git ignores it). An
+# 8-bit-experts bake (its quantization_config names xenithium_expert_format w8r1) takes qwen4-35b-a3b-w8.env.
+ENV_ID=qwen4-35b-a3b
+if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
+  ENV_ID=qwen4-35b-a3b-w8
+  echo "serve-2card: $MODEL has 8-bit experts (int8 rows, W8A16): about half the int4 bake's KV room (docs/qwen4-quant.md)" >&2
+fi
+{ grep -v '^XEN_MODEL=' "models/presets/$ENV_ID.env"; printf 'XEN_MODEL=%q\n' "$MODEL"; } > "models/$ENV_ID.env"
 
 export ZE_AFFINITY_MASK=$CARDS ZE_FLAT_DEVICE_HIERARCHY=FLAT XEN_Q38_TP=2
-export XEN_MODEL_ENV=qwen4-35b-a3b XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
+export XEN_MODEL_ENV=$ENV_ID XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
 export XEN_KV=${XEN_KV:-int8-v4} XEN_VISION=${XEN_VISION:-1} XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto} XEN_SLOTS=${XEN_SLOTS:-16}
 export XEN_DRAFTER_MODEL=$DRAFTER XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0} XEN_QWEN38_MROPE=${XEN_QWEN38_MROPE:-1}
 export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-1}   # high and unset effort think at xhigh (0 = the official template)

@@ -63,7 +63,7 @@ struct Options {
   std::string prefill_gemm = "onednn";  // onednn | onednn-all | esimd: qwen35 W4A8 prefill GEMMs n >= 6144 (onednn-all: every one) on oneDNN; qwen38 int8 trunk with chunks >= 2048
   std::string prefill_a8_keep;
   std::string prefill_a8_body = "auto";  // auto | slm | direct: qwen35 W4A8 prefill GEMM body
-  std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards, else w4a16)
+  std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast | w8a16 (auto: w4a8 on four cards, else w4a16; int8 experts: w8a16)
   std::string prefill_dense = "w8a8-row";  // qwen38
   int prefill_cold_stage = 128;  // qwen38
   int prefill_fetch = 0;        // qwen38 (two cards)
@@ -78,7 +78,7 @@ struct Options {
   std::string lm_head = "auto";  // auto | int8 | int4 | int4-rescore
   int lm_head_tiles = 32;
   std::string draft_head = "auto";
-  std::string decode_moe = "w4a16";  // qwen38: auto | w4a8 | w4a16
+  std::string decode_moe = "w4a16";  // qwen38: auto | w4a8 | w4a16 | w8a16 (int8 experts: W8A16 for all but w4a8)
   std::string gdn_w4 = "int8";  // qwen38
   // qwen38: plan matrices (int8 rows at load) whose name contains one of these comma-separated patterns load as int4 g128
   // by round-to-nearest instead (ModelOptions::w4_tensors: GDN in_proj_qkv | z and out_proj only, the matrices with a W4

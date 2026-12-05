@@ -1,3 +1,5 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md):
+// the int8-row expert export (rtn8_expert, expert_export_tensors_w8).
 #include "xenithium/quant/export.hpp"
 
 #include <cmath>
@@ -7,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "xenithium/kernels/pack.hpp"  // quantize_i8_rows: the trunk's load-time int8 rule
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::quant {
@@ -100,6 +103,37 @@ std::vector<StTensor> expert_export_tensors(const ArShape &s, const std::string 
     proj(b + "gate_proj.", x.gu_q.data(), x.gu_s.data(), I, H);
     proj(b + "up_proj.", x.gu_q.data() + static_cast<size_t>(I) * H, x.gu_s.data() + gs, I, H);
     proj(b + "down_proj.", x.dn_q.data(), x.dn_s.data(), H, I);
+  }
+  return out;
+}
+
+void rtn8_expert(const ArShape &s, const ExpertSource &src, int expert, ExpertW8 &out) {
+  const size_t H = static_cast<size_t>(s.hidden), I = static_cast<size_t>(s.inter), e = static_cast<size_t>(expert);
+  out.gu_q.resize(2 * I * H);
+  out.gu_s.resize(2 * I);
+  out.dn_q.resize(H * I);
+  out.dn_s.resize(H);
+  kernels::quantize_i8_rows(src.gate_up + e * 2 * I * H, static_cast<int>(2 * I), static_cast<int>(H), out.gu_q.data(), out.gu_s.data(), 1);
+  kernels::quantize_i8_rows(src.down + e * H * I, static_cast<int>(H), static_cast<int>(I), out.dn_q.data(), out.dn_s.data(), 1);
+}
+
+std::vector<StTensor> expert_export_tensors_w8(const ArShape &s, const std::string &prefix, int layer, const std::vector<ExpertW8> &q) {
+  const int64_t H = s.hidden, I = s.inter;
+  std::vector<StTensor> out;
+  out.reserve(q.size() * 6);
+  for (size_t e = 0; e < q.size(); ++e) {
+    const ExpertW8 &x = q[e];
+    if (x.gu_q.size() != static_cast<size_t>(2 * I * H) || x.gu_s.size() != static_cast<size_t>(2 * I) || x.dn_q.size() != static_cast<size_t>(H * I) ||
+        x.dn_s.size() != static_cast<size_t>(H))
+      throw std::runtime_error("export w8: expert " + std::to_string(e) + " has no result");
+    const std::string b = prefix + "layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(e) + ".";
+    const uint64_t pb = static_cast<uint64_t>(I * H);
+    out.push_back({b + "gate_proj.weight", "I8", {I, H}, x.gu_q.data(), pb});
+    out.push_back({b + "gate_proj.weight_scale", "F32", {I}, x.gu_s.data(), static_cast<uint64_t>(I) * 4});
+    out.push_back({b + "up_proj.weight", "I8", {I, H}, x.gu_q.data() + pb, pb});
+    out.push_back({b + "up_proj.weight_scale", "F32", {I}, x.gu_s.data() + I, static_cast<uint64_t>(I) * 4});
+    out.push_back({b + "down_proj.weight", "I8", {H, I}, x.dn_q.data(), pb});
+    out.push_back({b + "down_proj.weight_scale", "F32", {H}, x.dn_s.data(), static_cast<uint64_t>(H) * 4});
   }
   return out;
 }

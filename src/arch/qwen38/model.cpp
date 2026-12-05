@@ -110,6 +110,19 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  if (cfg_.wfmt == ExpertFormat::w8r1) {  // int8-row experts (W8A16): the forms their kernels have
+    auto refuse = [](const std::string &what) {
+      throw std::invalid_argument("qwen38 model: this checkpoint's experts are int8 rows (w8r1, W8A16): " + what);
+    };
+    if (!opt.moe_tp) refuse("they run the expert TP layout (moe_tp)");
+    if (opt.decode_moe_a8 == 1) refuse("no W4A8 decode (--decode-moe w4a8); they take bf16 activations");
+    if (opt.prefill_moe_a8) refuse("no W4A8 prompt reads (--prefill-moe w4a8); they take bf16 activations");
+    if (opt.prefill_moe_bias) refuse("no --prefill-moe w4a16-fast (an int4 widen)");
+    if (opt.moe_rotate) refuse("no rotated experts (moe_rotate)");
+    if (opt.moe_cpu.mode != "off" && !opt.moe_cpu.mode.empty()) refuse("no CPU path for cold experts (--moe-cpu off; its kernels read int4)");
+    if (!opt.mtp_dir.empty()) refuse("no MTP drafter yet (its experts are packed in the target's int4 layout); DFlash 2 (--drafter-model) is unaffected");
+    if (opt.step_rows_cap > k::kStepRows32) refuse("steps of at most 32 rows (the 64-row shape is int4 only)");
+  }
   cap_ = std::max<int64_t>(64, (opt.context + 63) / 64 * 64);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
@@ -191,7 +204,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // memory. The dense reads run ahead of their packing (kDenseReadAhead groups) so the drive stays busy from the
   // first read to the last.
   // (the baked native blobs are TP2's halves: TP1 / TP4 pack from the checkpoint)
-  const bool early_reads = !opt.calib && !(opt.moe_tp && fab.size() == 2 && native_blob_dir(dir));
+  const bool early_reads = !opt.calib && !(opt.moe_tp && fab.size() == 2 && native_blob_dir(dir, cfg_.wfmt));
   std::promise<void> dense_read;  // set by the dense reader after its last read
   dense_ = std::make_unique<load::DenseStore>(fab);
   if (early_reads) {
@@ -797,7 +810,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // Blobs per card: EP = the card's experts; TP = its 1/2 of every expert (half the bytes each).
   const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
   size_t stride = ExpertLayout::of(cfg_).stride;
-  if (opt.moe_tp) k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &stride);
+  if (opt.moe_tp) expert_tp_layout(cfg_, nc_, &stride);
   {
     const std::vector<double> vram_free = opt.calib ? std::vector<double>{} : vram_free_per_card(loader, fab, nc_);
     if (!vram_free.empty()) ls_.onednn_gib = onednn_cap_gib(*dense_, nc_);
@@ -809,7 +822,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: calib needs moe_tp");
     // a drafter may load (calib_mtp); its own experts stay where load_mtp put them
     size_t st = ExpertLayout::of(cfg_).stride;
-    k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &st);
+    expert_tp_layout(cfg_, nc_, &st);
     calib_stride_ = st;
     const int per = cfg_.experts;
     for (int c = 0; c < nc_; ++c) {
@@ -840,7 +853,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   so.hash = opt.verify_experts;
   // A baked model's prepacked TP blobs (native_blob_dir), when they match
   // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
-  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir).value_or("");  // TP2's halves only
+  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir, cfg_.wfmt).value_or("");  // TP2's halves only
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
@@ -2684,7 +2697,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     return refuse(o.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-  const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
+  const auto lay = expert_tp_layout(cfg_, nc_, nullptr);
   const uint64_t cycles = static_cast<uint64_t>(std::max(1, o.timeout_ms)) * 2800000ull;  // GPU timestamps, ~2.8 GHz
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
