@@ -29,9 +29,9 @@ cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); everything else needs the layout
 [ -f "$LAYOUT" ] || [ "$cmd" = stop ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
 
-# layout: key=value lines (repo, scripts, model, drafter, keyfile, neo_dir, ze_loader, host, copy_host, port, spill_gib)
-# and "copy NAME CARDS PORT" / "router PORT" lines
-REPO= SCRIPTS= MODEL= DRAFTER= KEYFILE= NEO_DIR_L= ZE_LOADER_L= HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB=
+# layout: key=value lines (repo, scripts, model, drafter, keyfile, neo_dir, ze_loader, xen_oneapi, xen_dnnl_root, host,
+# copy_host, port, spill_gib, share_host) and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
+REPO= SCRIPTS= MODEL= DRAFTER= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L= HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0
 COPIES=()
 ROUTER_PORT=
 while IFS= read -r line; do
@@ -39,7 +39,8 @@ while IFS= read -r line; do
     repo=*) REPO=${line#repo=} ;; scripts=*) SCRIPTS=${line#scripts=} ;; model=*) MODEL=${line#model=} ;;
     drafter=*) DRAFTER=${line#drafter=} ;; keyfile=*) KEYFILE=${line#keyfile=} ;; neo_dir=*) NEO_DIR_L=${line#neo_dir=} ;;
     ze_loader=*) ZE_LOADER_L=${line#ze_loader=} ;; host=*) HOST_L=${line#host=} ;; copy_host=*) COPY_HOST=${line#copy_host=} ;;
-    port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;;
+    xen_oneapi=*) ONEAPI_L=${line#xen_oneapi=} ;; xen_dnnl_root=*) DNNL_L=${line#xen_dnnl_root=} ;;
+    port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;; share_host=*) SHARE_L=${line#share_host=} ;;
     "copy "*) COPIES+=("${line#copy }") ;;
     "router "*) ROUTER_PORT=${line#router } ;;
   esac
@@ -69,18 +70,35 @@ others_ours() {  # 0 when every running xenithium-server was started from this B
   done < <(pgrep -x xenithium-serve 2>/dev/null || true)
 }
 log() { echo "$(date '+%F %T') $*" >> "$LOGS/supervisor.log"; }
+holders() {  # holders NODES : "PID COMM" of each process (not ours) that has one of the render nodes NODES (comma list) open
+  local n args=() f p
+  IFS=, read -ra n <<<"$1"
+  for f in "${n[@]}"; do [ -n "$f" ] && [ "$f" != - ] && args+=(${args[0]+-o} -lname "$(printf '%s' "$f" | sed 's/[][*?\\]/\\&/g')"); done
+  [ "${#args[@]}" -gt 0 ] || return 0
+  { find /proc/[0-9]*/fd -maxdepth 1 \( "${args[@]}" \) 2>/dev/null || true; } | while IFS= read -r f; do p=${f#/proc/}; echo "${p%%/*}"; done | sort -un |
+    while read -r p; do
+      [[ $(env_tag "$p") == "$BLINE_HOME:"* ]] && continue
+      printf '%s %s\n' "$p" "$(cat "/proc/$p/comm" 2>/dev/null || echo '?')"
+    done
+}
 
-start_copy() {  # NAME CARDS PORT
-  local name=$1 cards=$2 port=$3 spill=$BLINE_HOME/spill/$1 script env=() foreign
+start_copy() {  # NAME CARDS PORT [RENDER_NODES]
+  local name=$1 cards=$2 port=$3 nodes=${4:--} spill=$BLINE_HOME/spill/$1 script env=() foreign held
   case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards") ;;
                  *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards") ;; esac
   local extra=(--api-key-file "$KEYFILE")
   if [ -n "$SPILL_GIB" ] && [ "$SPILL_GIB" != off ]; then mkdir -p "$spill"; extra+=(--kv-spill-dir "$spill" --kv-spill-gib "$SPILL_GIB"); fi
+  # a card runs one server at a time: never start a copy while another program has one of its cards open
+  held=$(holders "$nodes" | tr '\n' ' ')
+  if [ -n "$held" ]; then rm -f "$RUN/$name.pid"; log "$name not started: its card(s) are open in another program (pid ${held% }; nodes $nodes)"; return 0; fi
   # start-server.sh refuses a second xenithium-server; the copies run side by side on different cards (each its own
   # ZE_AFFINITY_MASK, set by the serve scripts from CARD / CARDS), so that check is skipped for them, but only while
-  # every running server is one of ours
+  # every running server is one of ours. With share_host=1 (install.sh --share-host) other servers on other cards are
+  # expected: every copy skips it (the render node check above guards its own cards).
+  if [ "$SHARE_L" = 1 ]; then env+=(XEN_OTHER_SERVER_OK=1); fi
   if [ "${#COPIES[@]}" -gt 1 ]; then
-    if foreign=$(others_ours); then env+=(XEN_OTHER_SERVER_OK=1)
+    if [ "$SHARE_L" = 1 ]; then :
+    elif foreign=$(others_ours); then env+=(XEN_OTHER_SERVER_OK=1)
     else log "a xenithium-server that B-Line did not start is running (pid $foreign): $name will not start beside it"; fi
     # the expert ranking each server saves (start-server.sh: .cache/experts/<model>/hot-rank.xrc by default) is one
     # file per copy here, so copies of the same model never write the same file
@@ -90,6 +108,8 @@ start_copy() {  # NAME CARDS PORT
   ( cd "$REPO"
     [ -z "$NEO_DIR_L" ] || export NEO_DIR=$NEO_DIR_L
     [ -z "$ZE_LOADER_L" ] || export ZE_LOADER_DIR=$ZE_LOADER_L
+    [ -z "$ONEAPI_L" ] || export XEN_ONEAPI=$ONEAPI_L
+    [ -z "$DNNL_L" ] || export XEN_DNNL_ROOT=$DNNL_L
     export BLINE_TAG="$BLINE_HOME:$name" SERVE_ENV="$BLINE_HOME/copies.env"
     env "${env[@]}" MODEL="$MODEL" DRAFTER="$DRAFTER" PORT="$port" HOST="$COPY_HOST" \
       setsid "$script" "${extra[@]}" >> "$LOGS/$name.log" 2>&1 < /dev/null &
@@ -99,7 +119,7 @@ start_copy() {  # NAME CARDS PORT
 
 start_router() {
   local backends=() c
-  for c in "${COPIES[@]}"; do read -r _ _ p <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
+  for c in "${COPIES[@]}"; do read -r _ _ p _ <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:router"
     setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" \
@@ -113,12 +133,12 @@ supervise() {
   [ "${BLINE_TAG:-}" = "$BLINE_HOME:supervisor" ] || exec env BLINE_TAG="$BLINE_HOME:supervisor" "$0" supervise
   echo $$ > "$RUN/supervisor.pid"
   trap 'exit 0' TERM INT
-  local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} c name cards port now d f
+  local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} c name cards port nodes now d f
   declare -A started=() fails=() next=()
   log "supervisor up (pid $$)"
   while :; do
     for c in "${COPIES[@]}"; do
-      read -r name cards port <<<"$c"
+      read -r name cards port nodes <<<"$c"
       alive "$name" && continue
       now=$(date +%s)
       if [ -n "${started[$name]:-}" ] && [ -z "${next[$name]:-}" ]; then
@@ -131,7 +151,7 @@ supervise() {
       [ "${next[$name]:-0}" -le "$now" ] || continue
       next[$name]=
       started[$name]=$now
-      start_copy "$name" "$cards" "$port"
+      start_copy "$name" "$cards" "$port" "$nodes"
       # a pause after each start: the serve scripts all write models/qwen4-35b-a3b.env at their start
       sleep "$stagger"
     done
@@ -141,11 +161,16 @@ supervise() {
 }
 
 stop_pid() {  # PIDFILE NAME : only a process that carries our tag is signalled; a stale file is just removed
+  # BLINE_STOP_WAIT seconds after SIGTERM (default 30), then SIGKILL; BLINE_STOP_KILL=0: never SIGKILL (the pid file stays
+  # and stop exits 1 when one is still running)
   local f=$1 p
   tagged "$f" "$2" || { rm -f "$f"; return 0; }
   p=$(cat "$f"); kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
   for _ in $(seq 1 "${BLINE_STOP_WAIT:-30}"); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
-  if kill -0 "$p" 2>/dev/null; then kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; fi
+  if kill -0 "$p" 2>/dev/null; then
+    if [ "${BLINE_STOP_KILL:-1}" = 0 ]; then echo "bline-ctl: $2 (pid $p) still runs ${BLINE_STOP_WAIT:-30} s after SIGTERM; not killed (BLINE_STOP_KILL=0)" >&2; return 1; fi
+    kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+  fi
   rm -f "$f"
 }
 
@@ -162,17 +187,19 @@ case $cmd in
     echo "bline-ctl: started. Copies take about 30 s each to load; check with: scripts/bline-ctl.sh status"
     ;;
   stop)
-    stop_pid "$RUN/supervisor.pid" supervisor   # first, so nothing is restarted
+    rc=0
+    stop_pid "$RUN/supervisor.pid" supervisor || { echo "bline-ctl: the supervisor still runs: not stopping the copies (it would restart them)" >&2; exit 1; }   # first, so nothing is restarted
     # every pid file, also of copies an older layout had
-    for f in "$RUN"/*.pid; do [ -e "$f" ] || continue; n=$(basename "$f" .pid); stop_pid "$f" "$n"; done
-    echo "bline-ctl: stopped"
+    for f in "$RUN"/*.pid; do [ -e "$f" ] || continue; n=$(basename "$f" .pid); stop_pid "$f" "$n" || rc=1; done
+    [ $rc = 0 ] && echo "bline-ctl: stopped" || echo "bline-ctl: not everything stopped (see above)" >&2
+    exit $rc
     ;;
   restart) "$0" stop; "$0" start ;;
   status)
     rc=0
     if alive supervisor; then echo "supervisor: running (pid $(cat "$RUN/supervisor.pid"))"; else echo "supervisor: not running"; rc=1; fi
     for c in "${COPIES[@]}"; do
-      read -r name cards port <<<"$c"
+      read -r name cards port _ <<<"$c"
       st=down; alive "$name" && st=process-up
       health "$port" "$(reach "$COPY_HOST")" && st=healthy
       printf '%-8s cards %-5s port %-5s %s\n' "$name" "$cards" "$port" "$st"

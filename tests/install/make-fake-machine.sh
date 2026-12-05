@@ -5,13 +5,14 @@
 # (and one integrated GPU), os-release, meminfo, fake oneAPI, fake docker, hf and compile tools on bin/, and fake b70
 # scripts that only log their calls (DIR/calls.log) and start fake-backend.py as the "server". Nothing real runs; no GPU.
 # Options (env): CUR_W=N (link width), SWITCHED=1 (cards behind their own switch), EXTRA_B60=1, CLOCKS=1 (drm clock files;
-# drm card numbers in reverse PCI order, as real machines do).
+# drm card numbers in reverse PCI order, as real machines do), RENDER=1 (each card's drm/renderD<128+n> in the PCI tree
+# and a plain file DIR/dev/dri/renderD<128+n> standing in for the device node: install.sh with BLINE_DEV_DRI=DIR/dev/dri).
 set -euo pipefail
 D=$(realpath -m "${1:?DIR}"); N=$2; RAM=${3:-256}
 HERE=$(cd "$(dirname "$0")" && pwd)
 # only ever replace an earlier fake machine (or an empty folder), never anything else
 if [ -e "$D" ] && [ -n "$(ls -A "$D" 2>/dev/null)" ] && [ ! -f "$D/os-release" ]; then echo "make-fake-machine: $D exists and is not a fake machine" >&2; exit 1; fi
-rm -rf "$D"; mkdir -p "$D"/{sys/bus/pci/devices,sys/bus/pci/drivers/xe,bin,scripts/b70,oneapi/compiler/2026.2.0/bin,home,data}
+rm -rf "$D"; mkdir -p "$D"/{sys/bus/pci/devices,sys/bus/pci/drivers/xe,bin,scripts/b70,oneapi/compiler/2026.2.0/bin,oneapi/dnnl/2026.2.0/lib,oneapi/dnnl/2026.2.0/include/oneapi/dnnl,home,data}
 dev() {  # addr vendor device class driver cur max
   local p=$D/sys/bus/pci/devices/$1; mkdir -p "$p"
   echo "$2" > "$p/vendor"; echo "$3" > "$p/device"; echo "$4" > "$p/class"
@@ -30,12 +31,19 @@ if [ -n "${SWITCHED:-}" ]; then   # cards behind their own PCIe switch: the card
   done
 fi
 [ -z "${EXTRA_B60:-}" ] || dev 0000:20:00.0 0x8086 0xe211 0x030000 xe 16 16
+if [ -n "${RENDER:-}" ]; then   # render nodes in reverse PCI order (as card numbers often are), files for /dev/dri
+  mkdir -p "$D/dev/dri"; r=$((128 + N - 1))
+  for i in $(seq 0 $((N-1))); do
+    ad="0000:$(printf '%02x' $((3+i))):00.0"; mkdir -p "$D/sys/bus/pci/devices/$ad/drm/renderD$r"; : > "$D/dev/dri/renderD$r"; r=$((r-1))
+  done
+fi
 printf 'ID=ubuntu\nVERSION_ID="26.04"\nPRETTY_NAME="Ubuntu 26.04 LTS"\n' > "$D/os-release"
 printf 'MemTotal: %d kB\nMemAvailable: %d kB\n' $((RAM*1048576)) $((RAM*1048576)) > "$D/meminfo"
 cat > "$D/oneapi/compiler/2026.2.0/bin/icpx" <<'X'
 #!/bin/sh
 echo "Intel(R) oneAPI DPC++/C++ Compiler 2026.2.0 (2026.2.0.20261001)"
 X
+: > "$D/oneapi/dnnl/2026.2.0/lib/libdnnl.so"; : > "$D/oneapi/dnnl/2026.2.0/include/oneapi/dnnl/dnnl.hpp"
 printf '#!/bin/sh\nexit 0\n' > "$D/bin/dpkg-deb"
 for t in cmake ninja git g++; do printf '#!/bin/sh\nexit 0\n' > "$D/bin/$t"; done
 # sudo: logged; only "tee FILE" into this fake machine is carried out (the clock files), anything else is refused

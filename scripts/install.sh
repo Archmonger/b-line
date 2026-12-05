@@ -4,8 +4,9 @@
 #
 # install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 cards to a served Qwen4-35B-A3B.
 #
-#   scripts/install.sh [--dry-run] [--yes] [--sudo] [--cards N] [--copies-of 1|2] [--model-dir PATH]
-#                      [--models-dir PATH] [--port N] [--host ADDR] [--force] [--uninstall [--purge-models]]
+#   scripts/install.sh [--dry-run] [--yes] [--sudo] [--cards N | --pci LIST] [--copies-of 1|2] [--model-dir PATH]...
+#                      [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve] [--force]
+#                      [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
@@ -36,31 +37,38 @@ RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
-DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0
-CARDS_WANT= COPIES_OF=2 MODEL_DIR= PORT=8000 HOST=127.0.0.1
+DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0
+CARDS_WANT= PCI_SEL= COPIES_OF=2 MODEL_DIRS=() PORT=8000 HOST=127.0.0.1
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 WAIT_S=${BLINE_WAIT:-900}
 
-usage() { sed -n '5,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<'EOF'
+usage() { sed -n '5,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<'EOF'
 
 Flags:
   --dry-run          print every action, change nothing (reads the machine only)
   --yes              answer yes to downloads and disk questions (it never covers sudo; see --sudo)
   --sudo             allow the steps that need root (apt for oneAPI, card clocks) without asking each time
   --cards N          use the first N cards found (default: all, at most 8)
+  --pci LIST         use exactly these cards, by PCI address, in this order (comma list: c3:00.0,cf:00.0 or
+                     0000:c3:00.0,...). Instead of --cards. A card another program has open is refused.
   --copies-of 1|2    with 2 or more cards: copies of 2 cards (default, fastest for one user) or of 1 card
                      (more users in total). Odd counts add one 1-card copy.
   --model-dir PATH   use model files already on disk: PATH and its sub-folders are searched by content
-                     (the BF16 Qwen4-35B-A3B, the baked 4-bit model, the DFlash2 drafter)
+                     (the BF16 Qwen4-35B-A3B, the baked 4-bit model, the DFlash2 drafter). Give it more than once
+                     for files in several places. Files found this way are only read, never changed or deleted.
   --models-dir PATH  where downloads and the baked model go: PATH/src and PATH/qwen4-35b-a3b-w4
                      (default ~/models-src and ~/models/qwen4-35b-a3b-w4)
   --port N           the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
   --host ADDR        IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
+  --share-host       other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
+                     them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
+  --no-serve         stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
+                     that are busy now are only warned about. Run again without it to serve.
   --force            run the driver and build steps again (model files and the bake are found by content)
   --uninstall        stop the servers and remove only what this installer added; model files stay
   --purge-models     with --uninstall: also delete the model files this installer downloaded or baked
 Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GIB (KV spill cap per copy, or off),
-     NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI (as in the cookbook).
+     NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI, XEN_DNNL_ROOT (as in the cookbook), JOBS (parallel build jobs).
 EOF
 }
 
@@ -68,8 +76,10 @@ while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
+    --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
+    --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;;
     --copies-of) COPIES_OF=${2:?--copies-of 1|2}; shift ;;
-    --model-dir) MODEL_DIR=${2:?--model-dir PATH}; shift ;;
+    --model-dir) MODEL_DIRS+=("${2:?--model-dir PATH}"); shift ;;
     --models-dir) m=${2:?--models-dir PATH}; shift; m=$(realpath -m "$m"); SRC_DIR=$m/src; MODEL_OUT=$m/qwen4-35b-a3b-w4 ;;
     --port) PORT=${2:?--port N}; shift ;;
     --host) HOST=${2:?--host ADDR}; shift ;;
@@ -83,7 +93,20 @@ done
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
 [[ $HOST =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $HOST == localhost ]] || { echo "install.sh: --host takes an IPv4 address (127.0.0.1, 0.0.0.0, or one of this machine's)" >&2; exit 2; }
-[ -z "$MODEL_DIR" ] || MODEL_DIR=$(realpath -m "$MODEL_DIR")
+# --pci: full lower-case addresses (0000:c3:00.0), in the order given, each once
+PCI_LIST=()
+if [ -n "$PCI_SEL" ]; then
+  [ -z "$CARDS_WANT" ] || { echo "install.sh: use --pci or --cards, not both" >&2; exit 2; }
+  IFS=, read -ra _pl <<<"$PCI_SEL,"
+  for a in "${_pl[@]}"; do
+    a=${a,,}; [[ $a =~ ^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] && a=0000:$a
+    [[ $a =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || { echo "install.sh: --pci: '$a' is not a PCI address (like c3:00.0 or 0000:c3:00.0; lspci -D lists them)" >&2; exit 2; }
+    [[ " ${PCI_LIST[*]} " != *" $a "* ]] || { echo "install.sh: --pci: $a is listed twice" >&2; exit 2; }
+    PCI_LIST+=("$a")
+  done
+  unset _pl a
+fi
+for i in "${!MODEL_DIRS[@]}"; do MODEL_DIRS[$i]=$(realpath -m "${MODEL_DIRS[$i]}"); done
 SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT")
 # not as root: the downloads, the build and the servers belong to your user; the few root steps ask for sudo themselves
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then
@@ -174,6 +197,26 @@ sys_has_hdr() {  # a header under /usr/include (the build needs level_zero/ze_ap
   [ -e "/usr/include/$1" ]
 }
 du_gib() { [ -e "$1" ] || { echo 0; return; }; du -sk "$1" 2>/dev/null | awk '{printf "%d", $1/1048576}'; }
+# who has a card open: the processes whose open files include one of the card's render nodes (/dev/dri/renderD*).
+# Processes of other users cannot be seen without root.
+DEV_DRI=${BLINE_DEV_DRI:-/dev/dri}
+render_nodes() {  # render_nodes PCI_ADDR : the card's render node paths, comma separated (empty when unknown)
+  local r out=
+  for r in "$SYSFS/bus/pci/devices/$1/drm"/renderD*; do [ -e "$r" ] && out="$out${out:+,}$DEV_DRI/$(basename "$r")"; done
+  printf '%s' "$out"
+}
+node_holders() {  # node_holders NODES : "PID COMM" of each process that has one of NODES (comma list) open and is not ours
+  local n args=() f p
+  IFS=, read -ra n <<<"$1"
+  for f in "${n[@]}"; do [ -n "$f" ] && args+=(${args[0]+-o} -lname "$(printf '%s' "$f" | sed 's/[][*?\\]/\\&/g')"); done
+  [ "${#args[@]}" -gt 0 ] || return 0
+  { find /proc/[0-9]*/fd -maxdepth 1 \( "${args[@]}" \) 2>/dev/null || true; } | while IFS= read -r f; do p=${f#/proc/}; echo "${p%%/*}"; done | sort -un |
+    while read -r p; do
+      [ "$p" != $$ ] || continue
+      [[ $(env_tag "$p") == "$BLINE_HOME:"* ]] && continue   # one of our own copies
+      printf '%s %s\n' "$p" "$(cat "/proc/$p/comm" 2>/dev/null || echo '?')"
+    done
+}
 hf_tool() { if command -v hf >/dev/null 2>&1; then echo hf; elif command -v huggingface-cli >/dev/null 2>&1; then echo huggingface-cli; fi; }
 
 # ---- what is a model folder? (by content, not by name) ----------------------------------------------------------
@@ -361,28 +404,43 @@ if [ "$NC" = 0 ]; then
   die "no Arc Pro B70 / B65 (32 GB) card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -i e223)."
 fi
 ok "cards: $NC found"
-ZE_IDX=(); for ((i = 0; i < NC; i++)); do ZE_IDX[$i]=$i; done   # Level Zero number of each card: PCI order until step 6 checks
-ze_list() { local c out= x; IFS=, read -ra c <<<"$1"; for x in "${c[@]}"; do out="$out${out:+,}${ZE_IDX[$x]}"; done; echo "$out"; }
 for i in "${!CARD_ADDR[@]}"; do
   cw=${CARD_WIDTH[$i]%%/*}; rest=${CARD_WIDTH[$i]#*/}; mw=${rest%% *}; sp=${rest#* }
   info "card $i: ${CARD_NAME[$i]}  at ${CARD_ADDR[$i]}  slot link x$cw (up to x$mw, $sp)  driver ${CARD_DRV[$i]}"
 done
 [ "$SMALL_CARDS" = 0 ] || info "also found $SMALL_CARDS Arc Pro B60 (24 GB): not used (the model needs 32 GB cards)."
 [ "$OTHER_INTEL" = 0 ] || info "also found $OTHER_INTEL other Intel graphics device(s) (for example the CPU's): not used."
+ALL_ADDR=("${CARD_ADDR[@]}")
+POS=(); for ((i = 0; i < NC; i++)); do POS[$i]=$i; done   # each card's place among all the cards found (PCI order)
+# --pci: exactly these cards, in this order (from here on the card lists hold only them)
+if [ "${#PCI_LIST[@]}" -gt 0 ]; then
+  sel=()
+  for a in "${PCI_LIST[@]}"; do
+    j=; for i in "${!ALL_ADDR[@]}"; do [ "${ALL_ADDR[$i]}" = "$a" ] && j=$i; done
+    [ -n "$j" ] || die "--pci $a: no Arc Pro B70 / B65 at that address (the cards found are listed above; lspci -D | grep -i e223)."
+    sel+=("$j")
+  done
+  pick() { local -n arr=$1; local out=() k; for k in "${sel[@]}"; do out+=("${arr[$k]}"); done; arr=("${out[@]}"); }
+  pick CARD_ADDR; pick CARD_DEV; pick CARD_NAME; pick CARD_WIDTH; pick CARD_DRV; POS=("${sel[@]}")
+  ok "using ${#sel[@]} of the $NC cards (--pci, in this order): ${CARD_ADDR[*]}"
+fi
+ZE_IDX=("${POS[@]}")   # Level Zero number of each card: its PCI place until step 6 checks
+ze_list() { local c out= x; IFS=, read -ra c <<<"$1"; for x in "${c[@]}"; do out="$out${out:+,}${ZE_IDX[$x]}"; done; echo "$out"; }
 for i in "${!CARD_ADDR[@]}"; do
-  [ "${CARD_DRV[$i]}" = xe ] || { warn "card $i is not bound to the xe driver (it shows: ${CARD_DRV[$i]}). Without xe the card does not appear as a compute device."; break; }
+  [ "${CARD_DRV[$i]}" = xe ] || { warn "card ${CARD_ADDR[$i]} is not bound to the xe driver (it shows: ${CARD_DRV[$i]}). Without xe the card does not appear as a compute device."; break; }
 done
 for i in "${!CARD_WIDTH[@]}"; do
   w=${CARD_WIDTH[$i]%%/*}; mw=${CARD_WIDTH[$i]#*/}; mw=${mw%% *}
   if [[ $w =~ ^[0-9]+$ ]] && [ "$w" -lt 8 ]; then
-    warn "card $i runs at x$w. Loading the model is slower, and on 2-card copies the card-to-card traffic is too. Another slot may be better."
+    warn "card ${CARD_ADDR[$i]} runs at x$w. Loading the model is slower, and on 2-card copies the card-to-card traffic is too. Another slot may be better."
   elif [[ $w =~ ^[0-9]+$ && $mw =~ ^[0-9]+$ ]] && [ "$w" -lt "$mw" ]; then
-    info "card $i: link x$w of x$mw right now (cards lower the link when idle; fine)."
+    info "card ${CARD_ADDR[$i]}: link x$w of x$mw right now (cards lower the link when idle; fine)."
   fi
 done
 # how many cards to use
 USE_CARDS=$NC
-if [ -n "$CARDS_WANT" ]; then
+if [ "${#PCI_LIST[@]}" -gt 0 ]; then USE_CARDS=${#PCI_LIST[@]}
+elif [ -n "$CARDS_WANT" ]; then
   [ "$CARDS_WANT" -le "$NC" ] || die "--cards $CARDS_WANT asked for, only $NC found."
   USE_CARDS=$CARDS_WANT
 elif [ "$NC" -gt 8 ]; then
@@ -411,21 +469,39 @@ if [ -z "${BLINE_SYSFS:-}" ] && ! render_ok; then
   m="you cannot open /dev/dri/renderD* (the cards): add yourself to the render group (sudo usermod -aG render,video \$USER), log out and in, then run again."
   if [ $DRY = 1 ]; then warn "$m"; else die "$m"; fi
 fi
-# a xenithium-server that B-Line did not start holds cards: our copies would refuse to start beside it
-foreign=
+# soft(): a problem that only matters when the servers start: a warning in a dry run and with --no-serve, else a stop
+soft() { if [ $DRY = 1 ] || [ $NOSERVE = 1 ]; then warn "$1$([ $NOSERVE = 1 ] && echo " (--no-serve: it has to be sorted out before you serve)")"; else die "$1"; fi; }
+hard() { if [ $DRY = 1 ]; then warn "$1"; else die "$1"; fi; }   # a stop, only warned about in a dry run
+# the cards in use must be free: a process that has one of their render nodes open (other than our own copies) uses it
+NODES=() busy=
+for ((i = 0; i < USE_CARDS; i++)); do
+  NODES[$i]=$(render_nodes "${CARD_ADDR[$i]}")
+  while read -r hp hc; do [ -n "$hp" ] && busy="$busy ${CARD_ADDR[$i]} (pid $hp $hc)"; done < <(node_holders "${NODES[$i]}")
+done
+[ -z "$busy" ] || soft "card(s) in use by another program:$busy. A card runs one server at a time: stop that program, or pick other cards with --pci."
+# other GPU programs on the OTHER cards: a xenithium-server B-Line did not start, or any process with another card open
+others=
 while read -r fp; do
   [ -n "$fp" ] || continue
-  [[ $(env_tag "$fp") == "$BLINE_HOME:"* ]] || foreign="$foreign $fp"
+  [[ $(env_tag "$fp") == "$BLINE_HOME:"* ]] || others="$others $fp (xenithium-serve)"
 done < <(pgrep -x xenithium-serve 2>/dev/null || true)
-if [ -n "$foreign" ]; then
-  m="a xenithium-server that B-Line did not start is running (pid$foreign). It holds cards; stop it first, then run again."
-  if [ $DRY = 1 ]; then warn "$m"; else die "$m"; fi
+for a in "${ALL_ADDR[@]}"; do
+  [[ " ${CARD_ADDR[*]:0:$USE_CARDS} " == *" $a "* ]] && continue
+  while read -r hp hc; do [ -n "$hp" ] && [[ $others != *" $hp ("* ]] && others="$others $hp ($hc)"; done < <(node_holders "$(render_nodes "$a")")
+done
+if [ -n "$others" ]; then
+  if [ $SHARE = 1 ]; then
+    warn "--share-host: other GPU programs run on this machine (pid$others). B-Line uses only its own cards ($(IFS=,; echo "${CARD_ADDR[*]:0:$USE_CARDS}")) and starts beside them (XEN_OTHER_SERVER_OK=1)."
+    info "They share this host's CPU, RAM, disk and PCIe with B-Line, so speeds can be lower than ours (measured on machines to themselves), and a card or PCIe fault can stop every program on the machine."
+  else
+    soft "other GPU programs run on this machine (pid$others). B-Line expects the machine to itself: stop them, or pass --share-host to run beside them on other cards (pick the cards with --pci)."
+  fi
 fi
 [ ! -f "$REPO/server.env" ] || info "$REPO/server.env is not used by the B-Line copies (they run the cookbook's settings; see docs/install.md)."
 # models on disk? (read only), then disk space
-scan_dir "${MODEL_DIR:-/nonexistent}"
+for md in "${MODEL_DIRS[@]}"; do [ -d "$md" ] || warn "--model-dir $md: no such folder"; scan_dir "$md"; done
 valid_kind bf16 "$BF16_DIR" || BF16_DIR=; valid_kind baked "$BAKED_DIR" || BAKED_DIR=; valid_kind drafter "$DRAFTER_DIR" || DRAFTER_DIR=
-if [ -z "$MODEL_DIR" ]; then scan_dir "$SRC_DIR"; scan_dir "$MODEL_OUT"; fi
+if [ "${#MODEL_DIRS[@]}" = 0 ]; then scan_dir "$SRC_DIR"; scan_dir "$MODEL_OUT"; fi
 [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/.bline-baked" ] && valid_kind baked "$MODEL_OUT" && BAKED_DIR=$MODEL_OUT
 fs_of() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done; stat -c %d "$p" 2>/dev/null || echo 0; }
 # what is still to come (a download or bake that stopped half way already holds part of it)
@@ -467,11 +543,15 @@ say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo 
 layout_summary
 [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
 if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
+pbusy=
 if ! sup_running; then
   p=$PORT; last=$((PORT+ (NCOP>1 ? NCOP : 0)))
-  while [ "$p" -le "$last" ]; do port_busy "$p" && die "port $p is already in use. Pick another with --port."; p=$((p+1)); done
+  while [ "$p" -le "$last" ]; do
+    if port_busy "$p"; then [ $NOSERVE = 1 ] && pbusy="$pbusy $p" || die "port $p is already in use. Pick another with --port."; fi
+    p=$((p+1))
+  done
 fi
-ok "ports free: $port_list"
+if [ -n "$pbusy" ]; then soft "port(s)$pbusy already in use. Pick another with --port."; else ok "ports free: $port_list"; fi
 mark_done checks
 
 # ---- 2 runtime --------------------------------------------------------------------------------------------------
@@ -523,6 +603,27 @@ else
     ICPX=$(oneapi_find)
     [ $DRY = 1 ] || { [[ $ICPX == *2026.2* ]] || die "oneAPI 2026.2 still not found after install-deps.sh."; }
   else die "install oneAPI 2026.2 as described above, then run again."; fi
+fi
+# oneDNN: the build takes libdnnl.so where CMake finds it ($DNNLROOT/lib first, then oneAPI's) and wants its headers
+# beside it (lib/../include/oneapi/dnnl/dnnl.hpp). A oneAPI without the dnnl-devel part (a conda or pip environment,
+# for example) has the library but not the headers: the build would stop in its first seconds.
+dnnl_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1
+  c=; [ -z "${DNNLROOT:-}" ] || c="$DNNLROOT/lib"
+  IFS=:; for p in ${CMAKE_PREFIX_PATH:-}; do c="$c:$p/lib"; done
+  c="$c:/opt/intel/oneapi/dnnl/latest/lib"
+  for p in $PATH; do case $p in */bin|*/sbin) c="$c:${p%/*}/lib" ;; *) c="$c:$p/lib" ;; esac; done
+  c="$c:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib"
+  for p in $c; do
+    [ -n "$p" ] && [ -e "$p/libdnnl.so" ] || continue
+    if [ -f "$p/../include/oneapi/dnnl/dnnl.hpp" ]; then echo "ok $(realpath -m "$p")"; else echo "noheaders $(realpath -m "$p")"; fi; exit 0
+  done; echo none ) 2>/dev/null || true; }
+if [ -n "$ICPX" ]; then
+  read -r dk dl <<<"$(dnnl_find)"
+  case $dk in
+    ok) ok "oneDNN found ($dl, with its headers)" ;;
+    noheaders) hard "oneDNN: $dl has libdnnl.so but not its headers (../include/oneapi/dnnl/dnnl.hpp), so the build cannot use it. Install Intel's intel-oneapi-dnnl-devel-2026.1 (apt, as above), or point XEN_DNNL_ROOT at a oneDNN 3.13 install that has include/ and lib/, and run again." ;;
+    *) hard "oneDNN (libdnnl.so) was not found. It comes with oneAPI (intel-oneapi-dnnl-devel-2026.1, apt, as above); one installed elsewhere: export XEN_DNNL_ROOT=<its folder with include/ and lib/>." ;;
+  esac
 fi
 mark_done runtime
 
@@ -649,7 +750,8 @@ done
 pol=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$ASPM" 2>/dev/null || true)
 if [ "${#CLK[@]}" = 0 ]; then info "  no clock files for these cards under $SYSFS/class/drm (the layout differs between kernels): skipped."
 elif [ "${#LOW[@]}" = 0 ] && [ "${pol:-performance}" = performance ]; then skip "card clocks already at their maximum, PCIe policy performance"
-elif confirm_sudo "raise the minimum clock of the $USE_CARDS card(s) in use to their maximum, and set PCIe power policy performance"; then
+elif info "  ${#LOW[@]} of ${#CLK[@]} clock folder(s) of the cards in use run below their maximum$([ "${#LOW[@]}" = 0 ] || printf ' (%s)' "$(for d in "${LOW[@]}"; do printf '%s ' "${d#"$SYSFS"/class/drm/}"; done | sed 's/ $//')"); PCIe power policy: ${pol:-unknown}"
+     confirm_sudo "raise the minimum clock of the $USE_CARDS card(s) in use to their maximum, and set PCIe power policy performance"; then
   if [ $DRY = 1 ]; then plan "set min_freq = rp0_freq in ${#LOW[@]} clock folder(s) of the $USE_CARDS card(s); PCIe policy performance"
   else
     mkhome
@@ -666,6 +768,15 @@ elif confirm_sudo "raise the minimum clock of the $USE_CARDS card(s) in use to t
     fi
   fi
 else info "  not applied (you can do it later by hand: docs/b70-cookbook.md step 6b)."; fi
+
+if [ $NOSERVE = 1 ]; then
+  say ""
+  say "${B}Stopped before serving (--no-serve)$([ $DRY = 1 ] && echo ', dry run'):${Z} steps 1-5 are done$([ $DRY = 1 ] && echo ' (in a real run)'); nothing was started."
+  say "  next       the same command without --no-serve: finished steps are skipped, it starts the copies (step 6) and"
+  say "             the router and smoke test (step 7). The cards and ports must be free then."
+  say "  layout     $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies) on card(s) $(IFS=,; echo "${CARD_ADDR[*]:0:$USE_CARDS}"), port(s) $port_list"
+  exit 0
+fi
 
 # ---- 6 serve ----------------------------------------------------------------------------------------------------
 step 6 "serve ($NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies))"
@@ -696,18 +807,38 @@ reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esa
 FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$FRONT; fi
 # Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
 # PCI positions when another Intel GPU (the CPU's, a B60) is seen by Level Zero too.
+probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MASK only (Level Zero numbers) or on all
+  if [ -n "${BLINE_PROBE_CMD:-}" ]; then
+    ( if [ -n "${1:-}" ]; then export ZE_AFFINITY_MASK=$1; else unset ZE_AFFINITY_MASK; fi; eval "$BLINE_PROBE_CMD" ) 2>&1 || true
+  else
+    ( cd "$REPO" && unset ZE_AFFINITY_MASK && . scripts/oneapi-env.sh && . "$SCRIPTS/b70/env-neo.sh" 2>/dev/null &&
+      if [ -n "${1:-}" ]; then export ZE_AFFINITY_MASK=$1; fi &&
+      LD_LIBRARY_PATH=$BD:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT "$BD/xenithium-probe" devices ) 2>&1 || true
+  fi
+}
 probe_map() {
-  local out line n i a missing= moved=0
-  if [ $DRY = 1 ]; then plan "ask xenithium-probe which Level Zero number each card has (matched by PCI address; until then: PCI order)"; return 0; fi
-  if [ -n "${BLINE_PROBE_CMD:-}" ]; then out=$(eval "$BLINE_PROBE_CMD" 2>&1 || true)
-  elif [ -x "$BD/xenithium-probe" ]; then
-    out=$( cd "$REPO" && unset ZE_AFFINITY_MASK && . scripts/oneapi-env.sh && . "$SCRIPTS/b70/env-neo.sh" 2>/dev/null &&
-           LD_LIBRARY_PATH=$BD:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT "$BD/xenithium-probe" devices 2>&1 || true )
-  else warn "no xenithium-probe: card numbers follow PCI order (unchecked)"; return 0; fi
+  local out line n i j a k missing= moved=0 mask= gl=()
+  if [ $DRY = 1 ]; then plan "ask xenithium-probe which Level Zero number each card has (matched by PCI address; until then: PCI order)$([ "${#PCI_LIST[@]}" = 0 ] || echo "; with --pci it looks at the chosen cards only (ZE_AFFINITY_MASK=$(printf '%s\n' "${POS[@]}" | sort -n | paste -sd, -)) when the PCI order guess holds")"; return 0; fi
+  if [ -z "${BLINE_PROBE_CMD:-}" ] && [ ! -x "$BD/xenithium-probe" ]; then warn "no xenithium-probe: card numbers follow PCI order (unchecked)"; return 0; fi
   declare -A at=()
-  while IFS= read -r line; do
-    if [[ $line =~ ^([0-9]+)[[:space:]].*[[:space:]]([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])[[:space:]] ]]; then at[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}; fi
-  done <<<"$out"
+  parse_at() { at=(); while IFS= read -r line; do
+      if [[ $line =~ ^([0-9]+)[[:space:]].*[[:space:]]([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])[[:space:]] ]]; then at[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}; fi
+    done <<<"$out"; }
+  # --pci on a machine with other cards in use: ask about the chosen cards only (their guessed numbers as the mask,
+  # ascending), so the probe does not open the other programs' cards. Taken when every card shows up at its guess.
+  if [ "${#PCI_LIST[@]}" -gt 0 ]; then
+    mapfile -t gl < <(printf '%s\n' "${POS[@]}" | sort -n); mask=$(IFS=,; echo "${gl[*]}")
+    out=$(probe_run "$mask"); parse_at
+    for ((i = 0; i < USE_CARDS; i++)); do
+      k=-1; for j in "${!gl[@]}"; do [ "${gl[$j]}" = "${POS[$i]}" ] && k=$j; done
+      [ "${at[${CARD_ADDR[$i]}]:-x}" = "$k" ] || { mask=; break; }
+    done
+    if [ -n "$mask" ]; then
+      for a in "${!at[@]}"; do at[$a]=${gl[${at[$a]}]}; done   # the masked numbers back to the machine's numbers
+      ok "Level Zero: the $USE_CARDS chosen card(s) have the numbers $mask (checked with ZE_AFFINITY_MASK=$mask; the other cards were not opened)"
+    else info "Level Zero numbers differ from the PCI order guess (another Intel GPU is seen too): asking about every card"; fi
+  fi
+  if [ -z "$mask" ]; then out=$(probe_run); parse_at; fi
   n=$(grep -cE '^card [0-9]+:' <<<"$out" || true)
   if [ "${#at[@]}" = 0 ]; then
     warn "xenithium-probe gave no PCI addresses (it shows $n device(s)); card numbers follow PCI order, unchecked. Check with: build/xenithium-probe devices (after sourcing scripts/oneapi-env.sh and scripts/b70/env-neo.sh)."
@@ -715,16 +846,21 @@ probe_map() {
   fi
   for ((i = 0; i < USE_CARDS; i++)); do
     a=${CARD_ADDR[$i]}
-    if [ -n "${at[$a]+x}" ]; then ZE_IDX[$i]=${at[$a]}; [ "${at[$a]}" = "$i" ] || moved=1; else missing="$missing $a"; fi
+    if [ -n "${at[$a]+x}" ]; then ZE_IDX[$i]=${at[$a]}; [ "${at[$a]}" = "${POS[$i]}" ] || moved=1; else missing="$missing $a"; fi
   done
   [ -z "$missing" ] || die "Level Zero does not see the card(s) at$missing (xenithium-probe devices lists ${#at[@]}). Check that the xe driver is bound to them and that you can open /dev/dri/renderD*."
-  ok "Level Zero sees the $USE_CARDS card(s) in use (matched by PCI address)"
+  [ -n "$mask" ] || ok "Level Zero sees the $USE_CARDS card(s) in use (matched by PCI address)"
   [ $moved = 0 ] || info "Level Zero numbers the cards differently from PCI order (another Intel GPU is seen too); the copies use the Level Zero numbers below."
   # a 2-card copy's cards write into each other's memory: the probe prints the driver's peer-access answer per pair
+  # (in the probe's own numbering: with a mask, 0.. are the masked cards in order)
   declare -A peer=()
-  local re='^peer ([0-9]+) -> ([0-9]+): (yes|no)'
+  local re='^peer ([0-9]+) -> ([0-9]+): (yes|no)' x y
   while IFS= read -r line; do
-    if [[ $line =~ $re ]]; then peer[${BASH_REMATCH[1]},${BASH_REMATCH[2]}]=${BASH_REMATCH[3]}; fi
+    if [[ $line =~ $re ]]; then
+      x=${BASH_REMATCH[1]} y=${BASH_REMATCH[2]}
+      if [ -n "$mask" ]; then x=${gl[$x]:-$x}; y=${gl[$y]:-$y}; fi
+      peer[$x,$y]=${BASH_REMATCH[3]}
+    fi
   done <<<"$out"
   local z x y
   for i in "${!LAY_CARDS[@]}"; do
@@ -735,11 +871,20 @@ probe_map() {
     fi
   done
 }
+nodes_of() {  # nodes_of LAYOUT_CARDS : the render nodes of those cards, comma separated, or - when unknown
+  local c x out=; IFS=, read -ra c <<<"$1"
+  for x in "${c[@]}"; do [ -z "${NODES[$x]:-}" ] || out="$out${out:+,}${NODES[$x]}"; done
+  printf '%s' "${out:--}"
+}
 write_layout() {
   { echo "repo=$REPO"; echo "scripts=$SCRIPTS"; echo "model=$BAKED_DIR"; echo "drafter=$DRAFTER_DIR"; echo "keyfile=$KEYFILE"
     echo "neo_dir=$NEO_DIR"; [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || echo "ze_loader=$ZE_LOADER_DIR"
-    echo "host=$HOST"; echo "copy_host=$COPYH"; echo "port=$PORT"; echo "spill_gib=$SPILL"
-    for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]}"; done
+    # a oneAPI / oneDNN given by environment: the copies get it too, also when bline-ctl.sh is started from another shell
+    [ ! -d "${XEN_ONEAPI:-/nonexistent}" ] || echo "xen_oneapi=$(realpath -m "$XEN_ONEAPI")"
+    [ ! -d "${XEN_DNNL_ROOT:-/nonexistent}" ] || echo "xen_dnnl_root=$(realpath -m "$XEN_DNNL_ROOT")"
+    echo "host=$HOST"; echo "copy_host=$COPYH"; echo "port=$PORT"; echo "spill_gib=$SPILL"; echo "share_host=$SHARE"
+    # copy NAME LEVEL_ZERO_NUMBERS PORT RENDER_NODES (bline-ctl does not start a copy while another program has its cards open)
+    for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]} $(nodes_of "${LAY_CARDS[$i]}")"; done
     [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; } > "$BLINE_HOME/layout.new"
 }
 CTL=$REPO/scripts/bline-ctl.sh
@@ -755,7 +900,8 @@ if [ $DRY = 1 ]; then
       *)   info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
     esac
   done
-  [ "$NCOP" = 1 ] || info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"
+  if [ $SHARE = 1 ]; then info "(--share-host: every copy gets XEN_OTHER_SERVER_OK=1 and is not started while another program has its cards open)"
+  elif [ "$NCOP" != 1 ]; then info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"; fi
   [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
 else
   # the serve scripts rewrite models/qwen4-35b-a3b.env at every start: keep your own copy of it once
