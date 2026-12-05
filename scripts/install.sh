@@ -22,6 +22,9 @@ DATA=${BLINE_DATA:-$REPO/scripts/data}               # the sha256 manifests
 SYSFS=${BLINE_SYSFS:-/sys}                           # PCI tree
 OS_RELEASE=${BLINE_OS_RELEASE:-/etc/os-release}
 MEMINFO=${BLINE_MEMINFO:-/proc/meminfo}
+# the build folder: always the repo's build/ (the serve scripts run build/xenithium-server); an inherited BUILD from
+# your shell is not used. BLINE_BUILD is for the tests only.
+BD=$(realpath -m "${BLINE_BUILD:-$REPO/build}")
 
 # ---- pinned sources ---------------------------------------------------------------------------------------------
 QWEN_REPO=Qwen/Qwen4-35B-A3B
@@ -45,18 +48,19 @@ Flags:
   --yes              answer yes to downloads and disk questions (it never covers sudo; see --sudo)
   --sudo             allow the steps that need root (apt for oneAPI, card clocks) without asking each time
   --cards N          use the first N cards found (default: all, at most 8)
-  --copies-of 1|2    with 3 or more cards: copies of 2 cards (default, fastest for one user) or of 1 card
-                     (more total throughput). Odd counts add one 1-card copy.
+  --copies-of 1|2    with 2 or more cards: copies of 2 cards (default, fastest for one user) or of 1 card
+                     (more users in total). Odd counts add one 1-card copy.
   --model-dir PATH   use model files already on disk: PATH and its sub-folders are searched by content
                      (the BF16 Qwen4-35B-A3B, the baked 4-bit model, the DFlash2 drafter)
   --models-dir PATH  where downloads and the baked model go: PATH/src and PATH/qwen4-35b-a3b-w4
                      (default ~/models-src and ~/models/qwen4-35b-a3b-w4)
   --port N           the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
-  --host ADDR        address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
-  --force            run every step again, also finished ones
+  --host ADDR        IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
+  --force            run the driver and build steps again (model files and the bake are found by content)
   --uninstall        stop the servers and remove only what this installer added; model files stay
   --purge-models     with --uninstall: also delete the model files this installer downloaded or baked
-Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI (as in the cookbook).
+Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GIB (KV spill cap per copy, or off),
+     NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI (as in the cookbook).
 EOF
 }
 
@@ -78,8 +82,16 @@ done
 [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
+[[ $HOST =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $HOST == localhost ]] || { echo "install.sh: --host takes an IPv4 address (127.0.0.1, 0.0.0.0, or one of this machine's)" >&2; exit 2; }
 [ -z "$MODEL_DIR" ] || MODEL_DIR=$(realpath -m "$MODEL_DIR")
 SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT")
+# not as root: the downloads, the build and the servers belong to your user; the few root steps ask for sudo themselves
+if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then
+  echo "install.sh: run it as your own user, not as root or with sudo. It asks for sudo itself for the few steps that need it." >&2; exit 2
+fi
+# BLINE_HOME gets state, the key, logs and KV spill files, and --uninstall deletes named entries in it: never / or $HOME
+BLINE_HOME=$(realpath -m "$BLINE_HOME")
+case $BLINE_HOME in /|"$(realpath -m "$HOME")"|"$REPO") echo "install.sh: BLINE_HOME=$BLINE_HOME: use a folder of its own (default ~/.local/share/bline)" >&2; exit 2 ;; esac
 
 export NEO_DIR=$(realpath -m "${NEO_DIR:-$HOME/neo-26.44.40734.8}")
 if [ -z "${ZE_LOADER_DIR:-}" ]; then ZE_LOADER_DIR=$HOME/ze-loader-1.34.0; fi
@@ -119,13 +131,23 @@ confirm_sudo() {  # confirm_sudo "why" ; 0 = allowed
 
 # ---- state ----------------------------------------------------------------------------------------------------------
 STATE=$BLINE_HOME/state ADDED=$BLINE_HOME/added.list CONF=$BLINE_HOME/paths.conf
+mkhome() { mkdir -p "$BLINE_HOME" && chmod 700 "$BLINE_HOME"; }   # yours only: the key, and KV spill files of your chats
 done_step() { [ $FORCE = 0 ] && [ -f "$STATE" ] && grep -qx "done:$1" "$STATE"; }
-mark_done() { [ $DRY = 1 ] && return 0; mkdir -p "$BLINE_HOME"; grep -qx "done:$1" "$STATE" 2>/dev/null || echo "done:$1" >> "$STATE"; }
-added() {  # added TYPE PATH   (only things this installer created)
-  [ $DRY = 1 ] && return 0; mkdir -p "$BLINE_HOME"
+mark_done() { [ $DRY = 1 ] && return 0; mkhome; grep -qx "done:$1" "$STATE" 2>/dev/null || echo "done:$1" >> "$STATE"; }
+added() {  # added TYPE PATH   (only things this installer created; recorded BEFORE the step runs, so a step that
+           # stops half way is still cleaned up by --uninstall)
+  [ $DRY = 1 ] && return 0; mkhome
   grep -qxF "$1	$2" "$ADDED" 2>/dev/null || printf '%s\t%s\n' "$1" "$2" >> "$ADDED"
 }
-conf_set() { [ $DRY = 1 ] && return 0; mkdir -p "$BLINE_HOME"; touch "$CONF"; { grep -v "^$1=" "$CONF" || true; printf '%s=%q\n' "$1" "$2"; } > "$CONF.new"; mv "$CONF.new" "$CONF"; }
+is_added() { [ -f "$ADDED" ] && grep -qxF "$1	$2" "$ADDED"; }
+conf_set() { [ $DRY = 1 ] && return 0; mkhome; touch "$CONF"; { grep -v "^$1=" "$CONF" || true; printf '%s=%q\n' "$1" "$2"; } > "$CONF.new"; mv "$CONF.new" "$CONF"; }
+# our own processes carry BLINE_TAG=<BLINE_HOME>:<name> (bline-ctl.sh); a pid file is only trusted when the process has it
+env_tag() {  # env_tag PID : prints the process's BLINE_TAG (empty when it has none or is gone)
+  local l; while IFS= read -r -d '' l; do case $l in BLINE_TAG=*) printf '%s' "${l#BLINE_TAG=}"; return 0 ;; esac; done 2>/dev/null < "/proc/$1/environ"
+  return 0
+}
+tagged() { local p; p=$(cat "$1" 2>/dev/null) || return 1; [[ $p =~ ^[0-9]+$ ]] || return 1; [ "$(env_tag "$p")" = "$BLINE_HOME:$2" ]; }
+sup_running() { tagged "$BLINE_HOME/run/supervisor.pid" supervisor; }
 BF16_DIR= BAKED_DIR= DRAFTER_DIR=
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
@@ -138,11 +160,20 @@ free_gib() {  # free GiB on the file system that holds (or would hold) $1
   local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done
   df -Pk "$p" | awk 'NR==2 {printf "%d", $4/1048576}'
 }
-port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+port_busy() {  # port_busy PORT : something listens on it (on 127.0.0.1, or on the --host address)
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+  case $HOST in 0.0.0.0|127.0.0.1|localhost) return 1 ;; esac
+  (exec 3<>"/dev/tcp/$HOST/$1") 2>/dev/null
+}
 sys_has_lib() {
   if [ -n "${BLINE_FAKE_LIBS+x}" ]; then case " $BLINE_FAKE_LIBS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; fi
-  ldconfig -p 2>/dev/null | grep -q "$1"
+  ldconfig -p 2>/dev/null | grep -qF "$1 "
 }
+sys_has_hdr() {  # a header under /usr/include (the build needs level_zero/ze_api.h: the libze-dev package)
+  if [ -n "${BLINE_FAKE_LIBS+x}" ]; then case " $BLINE_FAKE_LIBS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; fi
+  [ -e "/usr/include/$1" ]
+}
+du_gib() { [ -e "$1" ] || { echo 0; return; }; du -sk "$1" 2>/dev/null | awk '{printf "%d", $1/1048576}'; }
 hf_tool() { if command -v hf >/dev/null 2>&1; then echo hf; elif command -v huggingface-cli >/dev/null 2>&1; then echo huggingface-cli; fi; }
 
 # ---- what is a model folder? (by content, not by name) ----------------------------------------------------------
@@ -160,17 +191,23 @@ if "DFlash" in arch:
     print("drafter" if big(os.path.join(d, "model.safetensors"), 10_000_000) else "partial-drafter"); sys.exit()
 if "Qwen4Moe" not in arch: print("none"); sys.exit()
 q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
+if q:
+    # this port's bake (xenithium-bake assemble): no index file; experts-LNN, trunk-NN and ple-int8-* files instead
+    if q.get("quant_method") != "auto-round" or "xenithium_bake" not in q: print("other-quant"); sys.exit()
+    n = (c.get("text_config") or {}).get("num_hidden_layers") or c.get("num_hidden_layers") or 0
+    try: names = os.listdir(d)
+    except OSError: names = []
+    ok = n > 0 and all(big(os.path.join(d, "experts-L%02d.safetensors" % l)) for l in range(n))
+    ok = ok and any(f.startswith("trunk-") and f.endswith(".safetensors") and big(os.path.join(d, f)) for f in names)
+    ok = ok and any(f.startswith("ple-int8-") and f.endswith(".safetensors") and big(os.path.join(d, f)) for f in names)
+    print("baked" if ok else "partial-baked"); sys.exit()
 idx = os.path.join(d, "model.safetensors.index.json")
 try: files = sorted(set(json.load(open(idx))["weight_map"].values()))
 except Exception: files = None
 if files is None:
-    print("partial-baked" if q else "partial-bf16"); sys.exit()
+    print("partial-bf16"); sys.exit()
 bad = [f for f in files if not big(os.path.join(d, f))]
-if q:
-    if q.get("quant_method") != "auto-round": print("other-quant"); sys.exit()
-    print("partial-baked" if bad else "baked")
-else:
-    print("partial-bf16" if bad else "bf16")
+print("partial-bf16" if bad else "bf16")
 PY
 }
 scan_dir() {  # scan_dir PATH : fills BF16_DIR / BAKED_DIR / DRAFTER_DIR with the first folders of each kind
@@ -192,7 +229,7 @@ valid_kind() { [ -n "$2" ] && [ "$(classify "$2")" = "$1" ]; }
 # ---- layout ---------------------------------------------------------------------------------------------------------
 CARD_ADDR=() CARD_DEV=() CARD_NAME=() CARD_WIDTH=() CARD_DRV=() SMALL_CARDS=0 OTHER_INTEL=0
 detect_cards() {
-  local d v dev cls name
+  local d v dev cls name real rpd
   for d in "$SYSFS"/bus/pci/devices/*; do
     [ -e "$d/vendor" ] || continue
     v=$(rd "$d/vendor" ""); [ "$v" = 0x8086 ] || continue
@@ -235,7 +272,7 @@ layout_summary() {
   local i t2=0 t1=0
   for i in "${!LAY_NAME[@]}"; do
     case ${LAY_CARDS[$i]} in *,*) t2=$((t2+1)) ;; *) t1=$((t1+1)) ;; esac
-    info "${LAY_NAME[$i]}: card(s) ${LAY_CARDS[$i]}  port ${LAY_PORT[$i]}  log $BLINE_HOME/logs/${LAY_NAME[$i]}.log  KV spill $BLINE_HOME/spill/${LAY_NAME[$i]}"
+    info "${LAY_NAME[$i]}: card(s) $(ze_list "${LAY_CARDS[$i]}")  port ${LAY_PORT[$i]}  log $BLINE_HOME/logs/${LAY_NAME[$i]}.log  KV spill $BLINE_HOME/spill/${LAY_NAME[$i]}"
   done
   [ -z "$ROUTER_PORT" ] || info "router: port $ROUTER_PORT (the one you use) -> least-busy copy, same conversation to the same copy"
   if [ -z "$ROUTER_PORT" ]; then
@@ -249,36 +286,49 @@ layout_summary() {
 }
 
 # =====================================================================================================================
+sudo_write() { printf '%s\n' "$1" | sudo tee "$2" >/dev/null; }   # sudo_write VALUE SYSFS_FILE
 uninstall() {
   say "${B}B-Line uninstall$([ $DRY = 1 ] && echo ' (dry run)')${Z}"
-  if [ -x "$REPO/scripts/bline-ctl.sh" ] && [ -f "$BLINE_HOME/layout" ]; then
-    act "stop the servers" env BLINE_HOME="$BLINE_HOME" "$REPO/scripts/bline-ctl.sh" stop || true
+  if [ -d "$BLINE_HOME" ] && [ ! -f "$BLINE_HOME/state" ] && [ ! -f "$ADDED" ] && [ ! -f "$BLINE_HOME/layout" ]; then
+    info "$BLINE_HOME holds no B-Line state (no state, added.list or layout): nothing to do, nothing removed."; exit 0
+  fi
+  if [ -d "$BLINE_HOME/run" ]; then
+    act "stop the servers" env BLINE_HOME="$BLINE_HOME" "$REPO/scripts/bline-ctl.sh" stop </dev/null || true
   fi
   if [ ! -f "$ADDED" ]; then info "nothing recorded as added ($ADDED missing)"; fi
   local t p
   if [ -f "$ADDED" ]; then
-    while IFS=$'\t' read -r t p; do
+    while IFS=$'\t' read -r t p <&3; do
       [ -n "$p" ] || continue
-      case $p in /|"$HOME"|"$HOME"/|"") info "refusing to remove $p"; continue ;; /*) ;; *) continue ;; esac
+      # never a top-level or system folder, your home, the repo or BLINE_HOME itself, nor a path with ..
+      case ${p%/} in ""|/|/*/..|*/../*|"$HOME"|"$REPO"|"$BLINE_HOME"|/usr|/usr/*|/etc|/etc/*|/var|/bin|/sbin|/lib*|/opt|/boot|/boot/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/home|/root|/srv|/tmp|/mnt|/media) info "refusing to remove $p"; continue ;; /*) ;; *) continue ;; esac
       case $t in
         model)
           if [ $PURGE = 1 ]; then
-            if [ -e "$p" ]; then act "delete model files $p (--purge-models)" rm -rf -- "$p"; fi
+            if [ -e "$p" ]; then act "delete model files $p (--purge-models)" rm -rf -- "$p" </dev/null; fi
           else info "keep model files $p (add --purge-models to delete)"; fi ;;
         dir|file)
-          if [ -e "$p" ] || [ -L "$p" ]; then act "remove $p" rm -rf -- "$p"; fi ;;
-        pipx) if command -v pipx >/dev/null 2>&1; then act "remove the hf tool" pipx uninstall huggingface_hub || true; fi ;;
+          if [ -e "$p" ] || [ -L "$p" ]; then act "remove $p" rm -rf -- "$p" </dev/null; fi ;;
+        envbak)  # your own models/qwen4-35b-a3b.env from before the install (the serve scripts rewrite that file)
+          if [ -f "$p.before-bline" ]; then act "put back your $p" mv -f -- "$p.before-bline" "$p"; fi ;;
+        pipx) if command -v pipx >/dev/null 2>&1; then act "remove the hf tool" pipx uninstall huggingface_hub </dev/null || true; fi ;;
         clocks) ;;
       esac
-    done < "$ADDED"
+    done 3< "$ADDED"
   fi
-  if [ -f "$BLINE_HOME/clocks.saved" ]; then
-    if confirm_sudo "put the card minimum clocks back to the values saved before"; then
-      while read -r f v; do act "restore $f" sudo sh -c "echo $v > $f" || true; done < "$BLINE_HOME/clocks.saved"
+  if [ -f "$BLINE_HOME/clocks.saved" ] || [ -f "$BLINE_HOME/aspm.saved" ]; then
+    if confirm_sudo "put the card minimum clocks and the PCIe power policy back to the values saved before"; then
+      local f v
+      while read -r f v; do   # only sysfs min_freq files and plain numbers (the file is yours, but sudo writes it)
+        [[ $f == "$SYSFS"/* && ${f#"$SYSFS"} =~ ^/[A-Za-z0-9_./:-]+/min_freq$ && $f != *..* && $v =~ ^[0-9]+$ ]] || { info "skipped a bad line in clocks.saved"; continue; }
+        act "restore $f to $v" sudo_write "$v" "$f" </dev/null || true
+      done 3<&- < <(cat "$BLINE_HOME/clocks.saved" 2>/dev/null)
+      v=$(cat "$BLINE_HOME/aspm.saved" 2>/dev/null || true)
+      if [[ $v =~ ^[a-z]+$ ]]; then act "restore the PCIe power policy to $v" sudo_write "$v" "$SYSFS/module/pcie_aspm/parameters/policy" || true; fi
     fi
   fi
   local x
-  for x in state added.list paths.conf layout api-key run logs spill clocks.saved hdr; do
+  for x in state added.list paths.conf layout api-key run logs spill clocks.saved aspm.saved hdr copies.env experts; do
     [ -e "$BLINE_HOME/$x" ] && act "remove $BLINE_HOME/$x" rm -rf -- "${BLINE_HOME:?}/$x"
   done
   [ $DRY = 1 ] || rmdir "$BLINE_HOME" 2>/dev/null || true
@@ -311,6 +361,8 @@ if [ "$NC" = 0 ]; then
   die "no Arc Pro B70 / B65 (32 GB) card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -i e223)."
 fi
 ok "cards: $NC found"
+ZE_IDX=(); for ((i = 0; i < NC; i++)); do ZE_IDX[$i]=$i; done   # Level Zero number of each card: PCI order until step 6 checks
+ze_list() { local c out= x; IFS=, read -ra c <<<"$1"; for x in "${c[@]}"; do out="$out${out:+,}${ZE_IDX[$x]}"; done; echo "$out"; }
 for i in "${!CARD_ADDR[@]}"; do
   cw=${CARD_WIDTH[$i]%%/*}; rest=${CARD_WIDTH[$i]#*/}; mw=${rest%% *}; sp=${rest#* }
   info "card $i: ${CARD_NAME[$i]}  at ${CARD_ADDR[$i]}  slot link x$cw (up to x$mw, $sp)  driver ${CARD_DRV[$i]}"
@@ -340,7 +392,7 @@ fi
 # RAM
 RAM_TOT=$(meminfo_gib MemTotal); RAM_AV=$(meminfo_gib MemAvailable)
 [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { RAM_TOT=$BLINE_FAKE_RAM_GB; RAM_AV=$BLINE_FAKE_RAM_GB; }
-if [ -f "$BLINE_HOME/run/supervisor.pid" ] && kill -0 "$(cat "$BLINE_HOME/run/supervisor.pid" 2>/dev/null)" 2>/dev/null; then RAM_AV=$RAM_TOT; fi
+if sup_running; then RAM_AV=$RAM_TOT; fi   # our copies hold RAM now; they are restarted below
 MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_GIB ))
 if [ "$MAX_COPIES" -lt 1 ]; then
   die "RAM: $RAM_AV GiB available. One server copy copies a ${ENGRAM_GIB} GB table into RAM and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory."
@@ -355,22 +407,43 @@ if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
   ok "mode: host (Docker or Podman is here, but this installer builds and serves on the host; for Docker see the README)"
 else ok "mode: host (no Docker; the installer builds and serves on the host)"; fi
 render_ok() { local f; for f in /dev/dri/renderD*; do [ -r "$f" ] && [ -w "$f" ] && return 0; done; return 1; }
-if [ -z "${BLINE_SYSFS:-}" ]; then
-  if ! render_ok; then
-    warn "you cannot open /dev/dri/renderD*: add yourself to the render group (sudo usermod -aG render,video \$USER), log out and in, then run again."
-  fi
+if [ -z "${BLINE_SYSFS:-}" ] && ! render_ok; then
+  m="you cannot open /dev/dri/renderD* (the cards): add yourself to the render group (sudo usermod -aG render,video \$USER), log out and in, then run again."
+  if [ $DRY = 1 ]; then warn "$m"; else die "$m"; fi
 fi
+# a xenithium-server that B-Line did not start holds cards: our copies would refuse to start beside it
+foreign=
+while read -r fp; do
+  [ -n "$fp" ] || continue
+  [[ $(env_tag "$fp") == "$BLINE_HOME:"* ]] || foreign="$foreign $fp"
+done < <(pgrep -x xenithium-serve 2>/dev/null || true)
+if [ -n "$foreign" ]; then
+  m="a xenithium-server that B-Line did not start is running (pid$foreign). It holds cards; stop it first, then run again."
+  if [ $DRY = 1 ]; then warn "$m"; else die "$m"; fi
+fi
+[ ! -f "$REPO/server.env" ] || info "$REPO/server.env is not used by the B-Line copies (they run the cookbook's settings; see docs/install.md)."
 # models on disk? (read only), then disk space
 scan_dir "${MODEL_DIR:-/nonexistent}"
 valid_kind bf16 "$BF16_DIR" || BF16_DIR=; valid_kind baked "$BAKED_DIR" || BAKED_DIR=; valid_kind drafter "$DRAFTER_DIR" || DRAFTER_DIR=
 if [ -z "$MODEL_DIR" ]; then scan_dir "$SRC_DIR"; scan_dir "$MODEL_OUT"; fi
 [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/.bline-baked" ] && valid_kind baked "$MODEL_OUT" && BAKED_DIR=$MODEL_OUT
 fs_of() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done; stat -c %d "$p" 2>/dev/null || echo 0; }
-d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || d_src=108   # the BF16 download goes to SRC_DIR
-d_out=0; [ -n "$BAKED_DIR" ] || d_out=80                          # the bake (58 output + 21 work) goes to MODEL_OUT
+# what is still to come (a download or bake that stopped half way already holds part of it)
+d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || d_src=$(( 108 - $(du_gib "$SRC_DIR/Qwen4-35B-A3B") ))   # the BF16 download
+d_out=0; [ -n "$BAKED_DIR" ] || d_out=$(( 80 - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.work") ))     # bake: 58 output + 21 work
+[ "$d_src" -ge 0 ] || d_src=0; [ "$d_out" -ge 0 ] || d_out=0
 [ -n "$DRAFTER_DIR" ] || d_src=$((d_src+1))
+# the bake writes into MODEL_OUT: never into a folder that holds another model
+if [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/config.json" ]; then
+  case $(classify "$MODEL_OUT") in
+    partial-baked) ;;   # an earlier bake that stopped: it is redone in place
+    *) die "$MODEL_OUT holds another model (not this port's 4-bit bake), and the bake would write into it. Move it, or pick another place with --models-dir." ;;
+  esac
+fi
 disk_src=$(free_gib "$SRC_DIR"); disk_out=$(free_gib "$MODEL_OUT")
-if [ $((d_src+d_out)) -le 1 ]; then ok "disk: nothing big to download or bake ($disk_out GiB free)"
+if [ $((d_src+d_out)) -le 1 ]; then
+  [ "$disk_src" -ge $((d_src+1)) ] || die "disk: $disk_src GiB free at $SRC_DIR, the drafter needs about 1 GiB. Free space or use --models-dir."
+  ok "disk: nothing big to download or bake ($disk_src GiB free)"
 else
   if [ "$(fs_of "$SRC_DIR")" = "$(fs_of "$MODEL_OUT")" ]; then
     [ "$disk_src" -ge $((d_src+d_out+5)) ] || die "disk: about $((d_src+d_out)) GiB are needed (BF16 source $d_src GiB, baking $d_out GiB) and $disk_src GiB are free at $SRC_DIR. Free space, point --models-dir at a bigger disk, or use --model-dir for files you already have."
@@ -394,7 +467,7 @@ say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo 
 layout_summary
 [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
 if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
-if ! { [ -f "$BLINE_HOME/run/supervisor.pid" ] && kill -0 "$(cat "$BLINE_HOME/run/supervisor.pid" 2>/dev/null)" 2>/dev/null; }; then
+if ! sup_running; then
   p=$PORT; last=$((PORT+ (NCOP>1 ? NCOP : 0)))
   while [ "$p" -le "$last" ]; do port_busy "$p" && die "port $p is already in use. Pick another with --port."; p=$((p+1)); done
 fi
@@ -404,35 +477,33 @@ mark_done checks
 # ---- 2 runtime --------------------------------------------------------------------------------------------------
 step 2 "runtime (Intel GPU driver 26.44, Level Zero loader, oneAPI 2026.2)"
 neo_ok() { [ -e "$NEO_DIR/root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1" ] && [ -x "$NEO_DIR/root/usr/bin/ocloc-26.44.1" ]; }
-if neo_ok && ! { [ $FORCE = 1 ] && [ $DRY = 0 ]; }; then skip "driver already unpacked in $NEO_DIR"
+if neo_ok && [ $FORCE = 0 ]; then skip "driver already unpacked in $NEO_DIR"
 else
   info "The cards need Intel's compute-runtime 26.44.40734.8 with IGC 2.43.9 and gmmlib 22.10.2. Ubuntu's own driver gives wrong"
   info "answers on this model. The installer downloads 6 .deb files from Intel's GitHub releases (about 100 MB), checks their sha256"
   info "and unpacks them into $NEO_DIR. Nothing is installed system-wide, no sudo."
   command -v dpkg-deb >/dev/null 2>&1 || { [ $DRY = 1 ] && warn "dpkg-deb is missing (needed to unpack the .deb files; Debian or Ubuntu has it)." || die "dpkg-deb is missing. The driver step unpacks Intel's .deb files with it (Debian or Ubuntu)."; }
   confirm "Download and unpack the Intel driver files?" || die "download not confirmed."
-  existed=0; [ -e "$NEO_DIR" ] && existed=1
+  [ -e "$NEO_DIR" ] || added dir "$NEO_DIR"
   act "get the driver" env NEO_DIR="$NEO_DIR" "$SCRIPTS/b70/get-neo-26.44.sh"
-  [ $existed = 1 ] || added dir "$NEO_DIR"
+fi
+# compile tools: the engine build needs cmake and ninja; the loader build (below) also git and a C++ compiler
+missing=; for t in git cmake ninja g++; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+if [ -n "$missing" ]; then
+  info "compile tools missing:$missing"
+  if confirm_sudo "sudo apt-get update && sudo apt-get install -y git cmake ninja-build build-essential (compile tools for the loader and the engine)"; then
+    act "install build tools" sudo sh -c 'apt-get update -q && apt-get install -y git cmake ninja-build build-essential'
+  else die "install git cmake ninja-build build-essential, then run again."; fi
 fi
 if [ -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ]; then skip "Level Zero loader in $ZE_LOADER_DIR"
-elif sys_has_lib libze_loader.so.1; then skip "Level Zero loader: the system one (libze1) is installed. We measured with 1.34.0; a different version is untested."
+elif sys_has_lib libze_loader.so.1 && sys_has_hdr level_zero/ze_api.h; then
+  skip "Level Zero loader: the system one (libze1 + libze-dev) is installed. We measured with 1.34.0; a different version is untested."
 else
-  info "The Level Zero loader (the layer the program talks to the card through) is not installed. The installer builds Intel's v1.34.0"
-  info "from source into $ZE_LOADER_DIR (about 2 minutes, no sudo; needs git, cmake, ninja and a C++ compiler)."
-  for t in git cmake ninja g++; do
-    command -v "$t" >/dev/null 2>&1 || {
-      info "$t is missing."
-      if confirm_sudo "sudo apt install -y git cmake ninja-build build-essential (compile tools for the loader and the engine)"; then
-        act "install build tools" sudo apt-get install -y git cmake ninja-build build-essential
-      else die "install git cmake ninja-build build-essential, then run again."; fi
-      break
-    }
-  done
+  info "The Level Zero loader (the layer the program talks to the card through) with its headers is not installed. The installer"
+  info "builds Intel's v1.34.0 from source (github.com/oneapi-src/level-zero) into $ZE_LOADER_DIR (about 2 minutes, no sudo)."
   confirm "Download and build the Level Zero loader?" || die "not confirmed."
-  existed=0; [ -e "$ZE_LOADER_DIR" ] && existed=1
+  [ -e "$ZE_LOADER_DIR" ] || added dir "$ZE_LOADER_DIR"; [ -e "$ZE_LOADER_DIR.src" ] || added dir "$ZE_LOADER_DIR.src"
   act "build the loader" env ZE_LOADER_DIR="$ZE_LOADER_DIR" "$SCRIPTS/b70/build-ze-loader.sh"
-  if [ $existed = 0 ]; then added dir "$ZE_LOADER_DIR"; added dir "$ZE_LOADER_DIR.src"; fi
 fi
 oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
 ICPX=$(oneapi_find)
@@ -443,9 +514,11 @@ else
   info "  1. add Intel's key and source (the key is in docker/keys/oneapi.pub; scripts/install-deps.sh checks its sha256)"
   info "     deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main"
   info "  2. sudo apt install intel-oneapi-compiler-dpcpp-cpp-2026.2 intel-oneapi-dnnl-devel-2026.1"
-  info "scripts/install-deps.sh does both (and also installs Intel's 26.35 GPU packages system-wide; we use the unpacked 26.44 ones)."
+  info "scripts/install-deps.sh (Xenithium's) does both, and more: it also adds the kobuk-team intel-graphics PPA (Launchpad), installs"
+  info "its GPU packages (runtime 26.35) system-wide, and pins every package it installs in /etc/apt/preferences.d/xenithium-deps.pref."
+  info "B-Line itself runs on the unpacked 26.44 runtime. If you want less on your system, do steps 1 and 2 by hand instead."
   info "Already installed elsewhere? export XEN_ONEAPI=<its 2026.2 folder> (or ONEAPI_ROOT) and run again."
-  if confirm_sudo "run scripts/install-deps.sh: it adds Intel's apt sources and installs oneAPI 2026.2, build tools and GPU packages"; then
+  if confirm_sudo "run scripts/install-deps.sh: Intel's oneAPI apt source + the kobuk-team intel-graphics PPA, apt pins, oneAPI 2026.2, build tools, GPU packages"; then
     act "install oneAPI and build tools" sudo "$REPO/scripts/install-deps.sh"
     ICPX=$(oneapi_find)
     [ $DRY = 1 ] || { [[ $ICPX == *2026.2* ]] || die "oneAPI 2026.2 still not found after install-deps.sh."; }
@@ -455,22 +528,20 @@ mark_done runtime
 
 # ---- 3 build ----------------------------------------------------------------------------------------------------
 step 3 "build (compile the server, run the host tests)"
-export BUILD=${BUILD:-build}
-case $BUILD in /*) BD=$BUILD ;; *) BD=$REPO/$BUILD ;; esac
+export BUILD=$BD   # build.sh and bake.sh read BUILD
 LOADER_ENV=(env); [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || LOADER_ENV=(env "ZE_LOADER_DIR=$ZE_LOADER_DIR")
 if done_step build && [ -x "$BD/xenithium-server" ]; then skip "already built: $BD/xenithium-server"
 else
   info "Compiles the server with oneAPI (about 10-20 minutes the first time) and runs the CPU-only tests."
   info "Known: the test thinking-budget-host fails 4 checks (also on the base), launch-host can fail on a fresh tree."
-  existed=0; [ -e "$BD" ] && existed=1
   if [ $DRY = 1 ]; then plan "build"; info "(cd $REPO && NEO_DIR=$NEO_DIR ${LOADER_ENV[*]:1} $SCRIPTS/b70/build.sh --test) > $BLINE_HOME/logs/build.log"
   else
-    mkdir -p "$BLINE_HOME/logs"; plan "build (log: $BLINE_HOME/logs/build.log)"
+    [ -e "$BD" ] || added dir "$BD"
+    mkhome; mkdir -p "$BLINE_HOME/logs"; plan "build (log: $BLINE_HOME/logs/build.log)"
     ( cd "$REPO" && "${LOADER_ENV[@]}" "$SCRIPTS/b70/build.sh" --test ) > "$BLINE_HOME/logs/build.log" 2>&1 \
       || { tail -n 25 "$BLINE_HOME/logs/build.log" >&2; die "the build failed (last lines above; full log $BLINE_HOME/logs/build.log)."; }
     [ -x "$BD/xenithium-server" ] || die "the build finished but $BD/xenithium-server is missing."
     grep -E "tests passed|tests failed" "$BLINE_HOME/logs/build.log" | tail -n 1 | sed 's/^/        tests: /' || true
-    [ $existed = 1 ] || added dir "$BD"
   fi
 fi
 mark_done build
@@ -483,44 +554,57 @@ verify_sums() {  # verify_sums DIR MANIFEST NAME
   info "checking sha256 of $3 (reads every file once; a few minutes for the 106 GB)"
   ( cd "$1" && sha256sum --quiet -c "$2" ) || return 1
 }
+# a check that passed is remembered (state "verified:DIR"); one that failed is run again next time
+verified() { [ -f "$STATE" ] && grep -qxF "verified:$1" "$STATE"; }
+mark_verified() { [ $DRY = 1 ] && return 0; mkhome; grep -qxF "verified:$1" "$STATE" 2>/dev/null || echo "verified:$1" >> "$STATE"; }
+check_found() {  # check_found DIR MANIFEST NAME REV : files found on disk
+  verified "$1" && return 0
+  if verify_sums "$1" "$2" "$3"; then mark_verified "$1"; return 0; fi
+  # our own download: a bad file must be fetched again, never used
+  is_added model "$1" && die "a file in $1 does not match its sha256 (named above). Delete that file and run again: the download resumes and fetches it anew."
+  warn "these files differ from revision ${4:0:12}, the one we measured. They may be another revision or damaged. Continuing."
+}
 if [ -n "$BAKED_DIR" ]; then skip "baked model on disk: $BAKED_DIR (no BF16 source needed)"
 elif [ -n "$BF16_DIR" ]; then
   skip "BF16 source on disk: $BF16_DIR"
-  if [ -n "$MODEL_DIR" ] && ! verify_sums "$BF16_DIR" "$DATA/qwen4-35b-a3b.sha256" "your Qwen4-35B-A3B files"; then
-    warn "these files differ from revision ${QWEN_REV:0:12}, the one we measured. They may be another revision or damaged. Continuing."
-  fi
+  check_found "$BF16_DIR" "$DATA/qwen4-35b-a3b.sha256" "the Qwen4-35B-A3B files" "$QWEN_REV"
 else
   info "Downloads $QWEN_REPO at revision ${QWEN_REV:0:12} (about 106 GB, resumable) to $SRC_DIR/Qwen4-35B-A3B."
   HF=$(hf_tool)
   if [ -z "$HF" ]; then
     info "The Hugging Face command (hf) is not installed. It comes with: pipx install huggingface_hub (no sudo; needs pipx)."
-    if command -v pipx >/dev/null 2>&1; then
+    if [ -x "$HOME/.local/bin/hf" ]; then   # installed before (pipx), only not on PATH: use it, do not install or own it
+      export PATH="$HOME/.local/bin:$PATH"; info "found $HOME/.local/bin/hf (not on your PATH; 'pipx ensurepath' adds it)"
+    elif command -v pipx >/dev/null 2>&1; then
       confirm "Install the hf tool with pipx?" || die "install hf (pipx install huggingface_hub; pipx ensurepath) and run again."
+      pipx list --short 2>/dev/null | grep -qiE '^huggingface[-_]hub ' || added pipx huggingface_hub   # only if it is ours
       act "install hf" pipx install huggingface_hub
-      [ $DRY = 1 ] || { added pipx huggingface_hub; export PATH="$HOME/.local/bin:$PATH"; HF=$(hf_tool); [ -n "$HF" ] || die "hf not on PATH after install: run 'pipx ensurepath', open a new shell and run again."; }
+      [ $DRY = 1 ] || { export PATH="$HOME/.local/bin:$PATH"; HF=$(hf_tool); [ -n "$HF" ] || die "hf not on PATH after install: run 'pipx ensurepath', open a new shell and run again."; }
       HF=hf
     elif [ $DRY = 1 ]; then info "(would stop here: pipx is missing; sudo apt install pipx, then pipx install huggingface_hub)"
     else die "pipx is missing: sudo apt install pipx, then pipx install huggingface_hub, then run again (or use --model-dir for files you already have)."; fi
   fi
   confirm "Download $QWEN_REPO (about 106 GB)?" || die "download not confirmed."
-  existed=0; [ -e "$SRC_DIR/Qwen4-35B-A3B" ] && existed=1
+  [ -e "$SRC_DIR/Qwen4-35B-A3B" ] || added model "$SRC_DIR/Qwen4-35B-A3B"
   act "download Qwen4-35B-A3B (resumes where it stopped)" "${HF:-hf}" download "$QWEN_REPO" --revision "$QWEN_REV" --local-dir "$SRC_DIR/Qwen4-35B-A3B"
-  [ $existed = 1 ] || added model "$SRC_DIR/Qwen4-35B-A3B"
   verify_sums "$SRC_DIR/Qwen4-35B-A3B" "$DATA/qwen4-35b-a3b.sha256" "Qwen4-35B-A3B" || die "a file does not match its sha256. Delete the named file in $SRC_DIR/Qwen4-35B-A3B and run again: the download resumes and fetches it anew."
+  mark_verified "$SRC_DIR/Qwen4-35B-A3B"
   BF16_DIR=$SRC_DIR/Qwen4-35B-A3B
   [ $DRY = 1 ] || { valid_kind bf16 "$BF16_DIR" || die "the download is not a complete Qwen4 folder (config.json and every shard of the index)."; }
 fi
 if [ -n "$DRAFTER_DIR" ]; then skip "drafter on disk: $DRAFTER_DIR"
+  check_found "$DRAFTER_DIR" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" "$DRAFT_REV"
 else
   info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page publishes no licence;"
   info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md before sharing it."
+  [ -n "$(hf_tool)" ] || [ ! -x "$HOME/.local/bin/hf" ] || export PATH="$HOME/.local/bin:$PATH"
   HF=$(hf_tool)
-  [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing (pipx install huggingface_hub)."
+  [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."
   confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
-  existed=0; [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] && existed=1
+  [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
   act "download the drafter" "${HF:-hf}" download "$DRAFT_REPO" --revision "$DRAFT_REV" --local-dir "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
-  [ $existed = 1 ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
   verify_sums "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" || die "the drafter does not match its sha256: delete $SRC_DIR/Qwen4-35B-A3B-Dflash2/model.safetensors and run again."
+  mark_verified "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
   DRAFTER_DIR=$SRC_DIR/Qwen4-35B-A3B-Dflash2
   [ $DRY = 1 ] || { valid_kind drafter "$DRAFTER_DIR" || die "the drafter download is not complete."; }
 fi
@@ -532,13 +616,12 @@ step 5 "bake (make the 4-bit model, CPU only)"
 if [ -n "$BAKED_DIR" ]; then skip "baked model ready: $BAKED_DIR"
 else
   info "Turns the BF16 weights into the 4-bit model the server loads (about 4 minutes, CPU only, about 80 GB of disk)."
-  existed=0; [ -e "$MODEL_OUT" ] && existed=1; existed_w=0; [ -e "$MODEL_OUT.work" ] && existed_w=1
   if [ $DRY = 1 ]; then plan "bake"; info "(cd $REPO && SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"
   else
-    mkdir -p "$BLINE_HOME/logs"; plan "bake (log: $BLINE_HOME/logs/bake.log)"
+    [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.work" ] || added model "$MODEL_OUT.work"
+    mkhome; mkdir -p "$BLINE_HOME/logs"; plan "bake (log: $BLINE_HOME/logs/bake.log)"
     ( cd "$REPO" && NEO_DIR="$NEO_DIR" SRC="$BF16_DIR" OUT="$MODEL_OUT" "$SCRIPTS/b70/bake.sh" ) > "$BLINE_HOME/logs/bake.log" 2>&1 \
       || { tail -n 20 "$BLINE_HOME/logs/bake.log" >&2; die "baking failed (last lines above; log $BLINE_HOME/logs/bake.log)."; }
-    [ $existed = 1 ] || added model "$MODEL_OUT"; [ $existed_w = 1 ] || added model "$MODEL_OUT.work"
     valid_kind baked "$MODEL_OUT" || die "baking ended but $MODEL_OUT is not a complete baked model."
     : > "$MODEL_OUT/.bline-baked"
     info "the work folder $MODEL_OUT.work is not needed by the server; delete it to free about 21 GB."
@@ -550,74 +633,147 @@ mark_done bake
 # card clocks (cookbook 6b): shown; applied only with consent
 info "Optional speed settings (cookbook 6b; every number in our docs used them; not permanent, a reboot resets them):"
 info "  card minimum clock = maximum clock, and PCIe power policy 'performance'. They need root."
-CLK=$(ls -d "$SYSFS"/class/drm/card*/device/tile*/gt*/freq0 2>/dev/null || true)
-if [ -z "$CLK" ]; then info "  no card clock files found under $SYSFS/class/drm (the layout differs between kernels): skipped."
-elif [ -f "$BLINE_HOME/clocks.saved" ]; then skip "clocks already set by an earlier run"
-elif confirm_sudo "raise each card's minimum clock to its maximum (and set PCIe policy performance)"; then
-  if [ $DRY = 1 ]; then plan "set min_freq = rp0_freq on $(echo "$CLK" | wc -l) card(s)"
+# only the cards this install uses (the drm card numbers do not follow PCI order, so match by PCI address)
+used=" "; for ((i = 0; i < USE_CARDS; i++)); do used="$used${CARD_ADDR[$i]} "; done
+CLK=()
+for d in "$SYSFS"/class/drm/card*/device/tile*/gt*/freq0; do
+  [ -d "$d" ] || continue
+  a=$(basename "$(readlink -f "${d%/tile*}")")
+  [[ $used == *" $a "* ]] && CLK+=("$d")
+done
+ASPM=$SYSFS/module/pcie_aspm/parameters/policy
+LOW=(); for d in "${CLK[@]}"; do   # the clock folders whose minimum is below the maximum (all of them again after a reboot)
+  v=$(cat "$d/min_freq" 2>/dev/null || true); r=$(cat "$d/rp0_freq" 2>/dev/null || true)
+  [[ $v =~ ^[0-9]+$ && $r =~ ^[0-9]+$ ]] && [ "$v" -lt "$r" ] && LOW+=("$d")
+done
+pol=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$ASPM" 2>/dev/null || true)
+if [ "${#CLK[@]}" = 0 ]; then info "  no clock files for these cards under $SYSFS/class/drm (the layout differs between kernels): skipped."
+elif [ "${#LOW[@]}" = 0 ] && [ "${pol:-performance}" = performance ]; then skip "card clocks already at their maximum, PCIe policy performance"
+elif confirm_sudo "raise the minimum clock of the $USE_CARDS card(s) in use to their maximum, and set PCIe power policy performance"; then
+  if [ $DRY = 1 ]; then plan "set min_freq = rp0_freq in ${#LOW[@]} clock folder(s) of the $USE_CARDS card(s); PCIe policy performance"
   else
-    mkdir -p "$BLINE_HOME"
-    for d in $CLK; do
-      [ -r "$d/min_freq" ] && [ -r "$d/rp0_freq" ] || continue
-      echo "$d/min_freq $(cat "$d/min_freq")" >> "$BLINE_HOME/clocks.saved"
-      plan "$d: min_freq -> $(cat "$d/rp0_freq")"
-      sudo sh -c "cat '$d/rp0_freq' > '$d/min_freq'" || warn "could not write $d/min_freq"
+    mkhome
+    for d in "${LOW[@]}"; do
+      v=$(cat "$d/min_freq"); r=$(cat "$d/rp0_freq")
+      # the value from before B-Line, kept once (a rerun after a reboot does not overwrite it)
+      grep -qF "$d/min_freq " "$BLINE_HOME/clocks.saved" 2>/dev/null || echo "$d/min_freq $v" >> "$BLINE_HOME/clocks.saved"
+      plan "$d: min_freq $v -> $r"
+      sudo_write "$r" "$d/min_freq" || warn "could not write $d/min_freq"
     done
-    sudo sh -c 'echo performance > /sys/module/pcie_aspm/parameters/policy' 2>/dev/null || warn "could not set the PCIe policy"
+    if [ -n "$pol" ] && [ "$pol" != performance ]; then
+      [ -f "$BLINE_HOME/aspm.saved" ] || echo "$pol" > "$BLINE_HOME/aspm.saved"
+      sudo_write performance "$ASPM" || warn "could not set the PCIe policy"
+    fi
   fi
 else info "  not applied (you can do it later by hand: docs/b70-cookbook.md step 6b)."; fi
 
 # ---- 6 serve ----------------------------------------------------------------------------------------------------
 step 6 "serve ($NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies))"
 KEYFILE=$BLINE_HOME/api-key
-if [ -f "$KEYFILE" ]; then skip "API key file exists: $KEYFILE"
+if [ -f "$KEYFILE" ]; then
+  skip "API key file exists: $KEYFILE"
+  [ $DRY = 1 ] || [ "$(stat -c %a "$KEYFILE")" = 600 ] || { chmod 600 "$KEYFILE"; info "set $KEYFILE back to mode 600 (only you can read it)"; }
 else
   if [ $DRY = 1 ]; then plan "create the API key file $KEYFILE (mode 600, random, never printed)"
   else
-    mkdir -p "$BLINE_HOME"; ( umask 077; { printf 'bline-'; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > "$KEYFILE" ); chmod 600 "$KEYFILE"
+    mkhome; ( umask 077; { printf 'bline-'; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > "$KEYFILE" ); chmod 600 "$KEYFILE"
     plan "created the API key file $KEYFILE (mode 600)"
   fi
 fi
-layout_summary
+# KV spill (Tier-2 prefix cache on disk, --kv-spill-dir): capped, so it never fills the disk. BLINE_SPILL_GIB=N sets the cap
+# per copy, BLINE_SPILL_GIB=off turns it off. Default: half the free space at BLINE_HOME shared by the copies, at most 64 GiB
+# each; off when that is under 4 GiB.
+SPILL=${BLINE_SPILL_GIB:-}
+if [ -z "$SPILL" ]; then
+  fg=$(free_gib "$BLINE_HOME"); SPILL=$(( fg / 2 / NCOP )); [ "$SPILL" -le 64 ] || SPILL=64; [ "$SPILL" -ge 4 ] || SPILL=off
+fi
+[[ $SPILL == off || $SPILL =~ ^[0-9]+$ ]] || die "BLINE_SPILL_GIB=$SPILL: a number of GiB per copy, or off"
+[ "$SPILL" = 0 ] && SPILL=off
+if [ "$SPILL" = off ]; then info "KV spill: off (BLINE_SPILL_GIB=off, or less than 4 GiB per copy free at $BLINE_HOME)"
+else info "KV spill: at most $SPILL GiB per copy under $BLINE_HOME/spill (BLINE_SPILL_GIB=N or off changes it)"; fi
+# health checks: the copies listen on 127.0.0.1 behind a router; a single copy on your --host
+reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
+FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$FRONT; fi
+# Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
+# PCI positions when another Intel GPU (the CPU's, a B60) is seen by Level Zero too.
+probe_map() {
+  local out line n i a missing= moved=0
+  if [ $DRY = 1 ]; then plan "ask xenithium-probe which Level Zero number each card has (matched by PCI address; until then: PCI order)"; return 0; fi
+  if [ -n "${BLINE_PROBE_CMD:-}" ]; then out=$(eval "$BLINE_PROBE_CMD" 2>&1 || true)
+  elif [ -x "$BD/xenithium-probe" ]; then
+    out=$( cd "$REPO" && unset ZE_AFFINITY_MASK && . scripts/oneapi-env.sh && . "$SCRIPTS/b70/env-neo.sh" 2>/dev/null &&
+           LD_LIBRARY_PATH=$BD:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT "$BD/xenithium-probe" devices 2>&1 || true )
+  else warn "no xenithium-probe: card numbers follow PCI order (unchecked)"; return 0; fi
+  declare -A at=()
+  while IFS= read -r line; do
+    if [[ $line =~ ^([0-9]+)[[:space:]].*[[:space:]]([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])[[:space:]] ]]; then at[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}; fi
+  done <<<"$out"
+  n=$(grep -cE '^card [0-9]+:' <<<"$out" || true)
+  if [ "${#at[@]}" = 0 ]; then
+    warn "xenithium-probe gave no PCI addresses (it shows $n device(s)); card numbers follow PCI order, unchecked. Check with: build/xenithium-probe devices (after sourcing scripts/oneapi-env.sh and scripts/b70/env-neo.sh)."
+    return 0
+  fi
+  for ((i = 0; i < USE_CARDS; i++)); do
+    a=${CARD_ADDR[$i]}
+    if [ -n "${at[$a]+x}" ]; then ZE_IDX[$i]=${at[$a]}; [ "${at[$a]}" = "$i" ] || moved=1; else missing="$missing $a"; fi
+  done
+  [ -z "$missing" ] || die "Level Zero does not see the card(s) at$missing (xenithium-probe devices lists ${#at[@]}). Check that the xe driver is bound to them and that you can open /dev/dri/renderD*."
+  ok "Level Zero sees the $USE_CARDS card(s) in use (matched by PCI address)"
+  [ $moved = 0 ] || info "Level Zero numbers the cards differently from PCI order (another Intel GPU is seen too); the copies use the Level Zero numbers below."
+  # a 2-card copy's cards write into each other's memory: the probe prints the driver's peer-access answer per pair
+  declare -A peer=()
+  local re='^peer ([0-9]+) -> ([0-9]+): (yes|no)'
+  while IFS= read -r line; do
+    if [[ $line =~ $re ]]; then peer[${BASH_REMATCH[1]},${BASH_REMATCH[2]}]=${BASH_REMATCH[3]}; fi
+  done <<<"$out"
+  local z x y
+  for i in "${!LAY_CARDS[@]}"; do
+    case ${LAY_CARDS[$i]} in *,*) ;; *) continue ;; esac
+    z=$(ze_list "${LAY_CARDS[$i]}"); x=${z%,*}; y=${z#*,}
+    if [ "${peer[$x,$y]:-}" = no ] || [ "${peer[$y,$x]:-}" = no ]; then
+      warn "${LAY_NAME[$i]}: cards $z cannot reach each other's memory (the driver says no peer access). A 2-card copy needs that; it may fail to load. --copies-of 1 avoids it."
+    fi
+  done
+}
 write_layout() {
   { echo "repo=$REPO"; echo "scripts=$SCRIPTS"; echo "model=$BAKED_DIR"; echo "drafter=$DRAFTER_DIR"; echo "keyfile=$KEYFILE"
     echo "neo_dir=$NEO_DIR"; [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || echo "ze_loader=$ZE_LOADER_DIR"
-    echo "host=$HOST"; echo "port=$PORT"; [ -z "${BLINE_SPILL_GIB:-}" ] || echo "spill_gib=$BLINE_SPILL_GIB"
-    for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} ${LAY_CARDS[$i]} ${LAY_PORT[$i]}"; done
+    echo "host=$HOST"; echo "copy_host=$COPYH"; echo "port=$PORT"; echo "spill_gib=$SPILL"
+    for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]}"; done
     [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; } > "$BLINE_HOME/layout.new"
-  mv "$BLINE_HOME/layout.new" "$BLINE_HOME/layout"
-}
-probe_check() {  # do the Level Zero indices 0..N-1 (what CARD / CARDS mean) match the PCI cards we counted?
-  local out n
-  if [ $DRY = 1 ]; then plan "ask xenithium-probe how many cards Level Zero sees (it must be $USE_CARDS or more; card numbers follow PCI order)"; return 0; fi
-  if [ -n "${BLINE_PROBE_CMD:-}" ]; then out=$(eval "$BLINE_PROBE_CMD" 2>&1 || true)
-  elif [ -x "$BD/xenithium-probe" ]; then
-    out=$( cd "$REPO" && . scripts/oneapi-env.sh && . "$SCRIPTS/b70/env-neo.sh" 2>/dev/null && LD_LIBRARY_PATH=$BD:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT "$BD/xenithium-probe" devices 2>&1 || true )
-  else return 0; fi
-  n=$(grep -cE '^card [0-9]+:' <<<"$out" || true)
-  if [ "$n" -ge "$USE_CARDS" ]; then ok "Level Zero sees $n card(s)"
-  else warn "Level Zero shows $n card(s), PCI shows $USE_CARDS. Card numbers in the layout may not match; check with: build/xenithium-probe devices (after sourcing scripts/oneapi-env.sh and scripts/b70/env-neo.sh)."; fi
 }
 CTL=$REPO/scripts/bline-ctl.sh
-envfile=$REPO/models/qwen4-35b-a3b.env; env_existed=0; [ -e "$envfile" ] && env_existed=1
-probe_check
+envfile=$REPO/models/qwen4-35b-a3b.env
+probe_map
+layout_summary
+spill_arg() { [ "$SPILL" = off ] || echo " --kv-spill-dir $BLINE_HOME/spill/$1 --kv-spill-gib $SPILL"; }
 if [ $DRY = 1 ]; then
   plan "write $BLINE_HOME/layout and start: $CTL start  (a small supervisor in the background; restarts a copy that dies)"
   for i in "${!LAY_NAME[@]}"; do
     case ${LAY_CARDS[$i]} in
-      *,*) info "${LAY_NAME[$i]}: CARDS=${LAY_CARDS[$i]} PORT=${LAY_PORT[$i]} $SCRIPTS/b70/serve-2card.sh --api-key-file KEY --kv-spill-dir $BLINE_HOME/spill/${LAY_NAME[$i]}" ;;
-      *)   info "${LAY_NAME[$i]}: CARD=${LAY_CARDS[$i]} PORT=${LAY_PORT[$i]} $SCRIPTS/b70/serve-1card.sh --api-key-file KEY --kv-spill-dir $BLINE_HOME/spill/${LAY_NAME[$i]}" ;;
+      *,*) info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
+      *)   info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
     esac
   done
+  [ "$NCOP" = 1 ] || info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"
   [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
 else
-  [ $env_existed = 1 ] || added file "$envfile"
-  mkdir -p "$BLINE_HOME/logs" "$BLINE_HOME/run"
+  # the serve scripts rewrite models/qwen4-35b-a3b.env at every start: keep your own copy of it once
+  if [ -e "$envfile" ] && ! is_added file "$envfile" && ! is_added envbak "$envfile"; then
+    cp -p -- "$envfile" "$envfile.before-bline"; added envbak "$envfile"
+    info "kept your $envfile as $envfile.before-bline (the serve scripts rewrite it; --uninstall puts it back)"
+  elif [ ! -e "$envfile" ]; then added file "$envfile"; fi
+  mkhome; mkdir -p "$BLINE_HOME/logs" "$BLINE_HOME/run"
   write_layout
-  if [ -f "$BLINE_HOME/run/supervisor.pid" ] && kill -0 "$(cat "$BLINE_HOME/run/supervisor.pid")" 2>/dev/null; then
-    plan "restart so the layout takes effect"; BLINE_HOME=$BLINE_HOME "$CTL" stop
+  if sup_running && cmp -s "$BLINE_HOME/layout.new" "$BLINE_HOME/layout" && BLINE_HOME=$BLINE_HOME "$CTL" status >/dev/null 2>&1; then
+    rm -f "$BLINE_HOME/layout.new"
+    skip "already serving with this layout, every copy healthy: not restarted ($CTL restart restarts them)"
+  else
+    # stop what runs (the old layout's copies and router) before the new layout replaces it
+    if [ -d "$BLINE_HOME/run" ]; then plan "stop what an earlier run started (it restarts with the layout below)"; BLINE_HOME=$BLINE_HOME "$CTL" stop; fi
+    mv "$BLINE_HOME/layout.new" "$BLINE_HOME/layout"
+    plan "start the servers"; BLINE_HOME=$BLINE_HOME "$CTL" start
   fi
-  plan "start the servers"; BLINE_HOME=$BLINE_HOME "$CTL" start
 fi
 # wait for health
 if [ $DRY = 1 ]; then
@@ -625,10 +781,10 @@ if [ $DRY = 1 ]; then
 else
   deadline=$(( $(date +%s) + WAIT_S + 60*NCOP ))
   for i in "${!LAY_NAME[@]}"; do
-    until curl -fsS -m 3 -o /dev/null "http://127.0.0.1:${LAY_PORT[$i]}/health" 2>/dev/null; do
+    until curl -fsS -m 3 -o /dev/null "http://$COPYH:${LAY_PORT[$i]}/health" 2>/dev/null; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
         tail -n 15 "$BLINE_HOME/logs/${LAY_NAME[$i]}.log" 2>/dev/null >&2 || true
-        die "${LAY_NAME[$i]} (cards ${LAY_CARDS[$i]}) did not answer in time. Last log lines above; full log: $BLINE_HOME/logs/${LAY_NAME[$i]}.log. After fixing: run again."
+        die "${LAY_NAME[$i]} (cards $(ze_list "${LAY_CARDS[$i]}")) did not answer in time. Last log lines above; full log: $BLINE_HOME/logs/${LAY_NAME[$i]}.log. After fixing: run again."
       fi
       sleep 2
     done
@@ -639,7 +795,7 @@ mark_done serve
 
 # ---- 7 router + smoke test ----------------------------------------------------------------------------------------
 step 7 "router and smoke test"
-BASE=http://127.0.0.1:${ROUTER_PORT:-${LAY_PORT[0]}}
+BASE=http://$FRONT:${ROUTER_PORT:-${LAY_PORT[0]}}
 if [ -z "$ROUTER_PORT" ]; then skip "one copy: no router needed"
 elif [ $DRY = 1 ]; then plan "router on port $ROUTER_PORT: one key, least-busy copy, same conversation to the same copy, dead copy skipped"
 else
@@ -649,14 +805,15 @@ else
 fi
 if [ $DRY = 1 ]; then plan "ask one question: POST $BASE/v1/chat/completions with the key from $KEYFILE (read from a file, not printed)"
 else
-  mkdir -p "$BLINE_HOME/hdr"; chmod 700 "$BLINE_HOME/hdr"
+  ( umask 077; mkdir -p "$BLINE_HOME/hdr" ); chmod 700 "$BLINE_HOME/hdr"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$KEYFILE")" > "$BLINE_HOME/hdr/auth" )
   code=$(curl -s -m 180 -o "$BLINE_HOME/hdr/answer.json" -w '%{http_code}' -H @"$BLINE_HOME/hdr/auth" -H 'Content-Type: application/json' \
     -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}' \
     "$BASE/v1/chat/completions" || true)
   ans=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["choices"][0]["message"]["content"].strip()[:120])' "$BLINE_HOME/hdr/answer.json" 2>/dev/null || true)
-  rm -f "$BLINE_HOME/hdr/answer.json"
-  [ "$code" = 200 ] && [ -n "$ans" ] || die "the test question failed (HTTP $code). Check: $CTL logs"
+  rm -rf "$BLINE_HOME/hdr"   # the header file holds the key: not kept
+  [ "$code" = 200 ] || die "the test question failed (HTTP $code). Check: $CTL logs"
+  [ -n "$ans" ] || die "the test question got HTTP 200 but no answer text (empty or missing message content). Check: $CTL logs"
   ok "smoke test: the model answered: \"$ans\""
   code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$BASE/v1/models" || true)
   [ "$code" = 401 ] && ok "no key -> refused (401), as it should" || warn "a request without the key got HTTP $code (expected 401)"

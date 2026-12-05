@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, required=True)
+ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--name", default="b")
 ap.add_argument("--key-file")
 ap.add_argument("--slow", type=float, default=1.5)
@@ -31,6 +32,14 @@ class H(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json"); self.send_header("X-Backend", a.name)
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_OPTIONS(self):   # as the real server: a CORS preflight is answered before the key check
+        self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+
+    def do_HEAD(self):
+        b = json.dumps({"object": "list", "data": [{"id": "qwen4-35b-a3b"}]}).encode()
+        if not self._ok(): return
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers()
 
     def do_GET(self):
         if self.path == "/health":
@@ -63,4 +72,4 @@ class H(BaseHTTPRequestHandler):
 
 
 ThreadingHTTPServer.daemon_threads = True
-ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()
+ThreadingHTTPServer((a.host or "127.0.0.1", a.port), H).serve_forever()

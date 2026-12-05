@@ -17,7 +17,9 @@
 #   - Health checks (GET /health on every copy). A copy that is down is skipped; the supervisor (bline-ctl.sh)
 #     restarts it, and the router takes it back when it answers.
 #   - Backpressure: a copy takes at most --max-inflight requests (the server's slots). When all are full, requests wait
-#     up to --queue-timeout seconds (at most --max-queue waiting), then get 429 with Retry-After.
+#     up to --queue-timeout seconds (at most --max-queue waiting), then get 429 with Retry-After. GET requests
+#     (/v1/models) are cheap and do not count against that limit.
+#   - The key is checked before the request body is read; request bodies need a Content-Length (no chunked uploads).
 #   - Logs one line per request (method, path, status, copy, seconds). Never bodies, headers or keys.
 #
 # GET /health on the router: 200 when at least one copy is healthy, else 503 (no key needed).
@@ -36,6 +38,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade"}
+DROP_REQ = HOP | {"host", "content-length", "expect"}   # Expect: 100-continue was already answered here
+DROP_RESP = HOP | {"content-length", "date", "server"}  # send_response() writes its own Date and Server
 MAX_BODY = 256 * 1024 * 1024
 
 
@@ -69,9 +73,9 @@ class Pool:
         self.sticky_max = sticky_max
         self.rr = 0
 
-    def _pick(self, skey, exclude):
+    def _pick(self, skey, exclude, capped=True):
         # caller holds the lock. Returns a backend with room, or None.
-        ok = [b for b in self.backends if b.up and b not in exclude and b.inflight < self.max_inflight]
+        ok = [b for b in self.backends if b.up and b not in exclude and (not capped or b.inflight < self.max_inflight)]
         if not ok:
             return None
         if skey is not None:
@@ -85,7 +89,7 @@ class Pool:
         self.rr += 1
         return ties[self.rr % len(ties)]
 
-    def acquire(self, skey, timeout, exclude=()):
+    def acquire(self, skey, timeout, exclude=(), capped=True):
         """Returns (backend, None) with inflight already counted, or (None, reason): 'down' or 'busy'."""
         end = time.monotonic() + timeout
         with self.cv:
@@ -94,7 +98,7 @@ class Pool:
                 while True:
                     if not any(b.up and b not in exclude for b in self.backends):
                         return None, "down"
-                    b = self._pick(skey, exclude)
+                    b = self._pick(skey, exclude, capped)
                     if b is not None:
                         b.inflight += 1
                         pinned = self.sticky.get(skey) if skey is not None else None
@@ -178,6 +182,7 @@ def make_handler(pool, key, args):
         protocol_version = "HTTP/1.1"
         server_version = "bline-router"
         sys_version = ""
+        timeout = args.client_timeout   # a client that stops sending or reading for this long is dropped
 
         def log_message(self, *a):   # the default line carries the client address; we log our own
             pass
@@ -215,6 +220,10 @@ def make_handler(pool, key, args):
         def _handle(self):
             t0 = time.monotonic()
             path = self.path.split("?")[0]
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                return self._err(411, "send a Content-Length (chunked request bodies are not supported)",
+                                 "invalid_request_error")
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -222,31 +231,38 @@ def make_handler(pool, key, args):
             if n < 0 or n > MAX_BODY:
                 self.close_connection = True
                 return self._err(413, "request body too large or length invalid", "invalid_request_error")
-            if self.headers.get("Transfer-Encoding"):
+            # Answers that do not need the body: the body is not read (never before the key is checked), so the
+            # connection is closed after them when one was announced.
+            keep_close = self.close_connection
+            if n:
                 self.close_connection = True
-                return self._err(411, "send a Content-Length (chunked request bodies are not supported)",
-                                 "invalid_request_error")
-            body = self.rfile.read(n) if n else b""
-            if self.command == "OPTIONS" and not path.startswith("/v1/"):
-                return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
             if path in ("/health", "/ping"):
                 up = any(b.up for b in pool.backends)
                 self._send(200 if up else 503, {"status": "ok" if up else "no healthy copy"})
                 return self._log(200 if up else 503, None, t0)
+            if self.command == "OPTIONS" and not path.startswith("/v1/"):
+                return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
-            if not self._authorized():
+            # OPTIONS (a CORS preflight) carries no key; the copy answers it before its own key check
+            if self.command != "OPTIONS" and not self._authorized():
                 self._err(401, "invalid or missing API key", "authentication_error",
                           {"WWW-Authenticate": "Bearer"})
                 return self._log(401, None, t0)
             if path == "/router/status":
                 self._send(200, {"copies": [b.public() for b in pool.backends], "waiting": pool.waiting})
                 return self._log(200, None, t0)
+            body = self.rfile.read(n) if n else b""
+            if len(body) != n:   # the client went away while sending
+                self.close_connection = True
+                return self._log("client-gone", None, t0)
+            self.close_connection = keep_close
             skey = sticky_key(path, body) if self.command == "POST" and body else None
+            capped = self.command == "POST"
             tried = set()
             while True:
-                b, why = pool.acquire(skey, args.queue_timeout, tried)
+                b, why = pool.acquire(skey, args.queue_timeout, tried, capped)
                 if b is None:
                     if why == "down" and not tried:
                         self._err(503, "no healthy copy; the supervisor is restarting them", "server_error",
@@ -266,26 +282,28 @@ def make_handler(pool, key, args):
         def _forward(self, b, body, t0):
             """Proxies to b. Returns True when the request is finished (answered or client gone), False to retry."""
             conn = None
-            started = False
-            writing = False   # True while we write to the client (a broken pipe then is the client's, not the copy's)
+            sent = False      # the whole request went to the copy: from here on it may have run, so it is not retried
+            started = False   # the status line went to the client
+            writing = False   # True while we write to the client (an error then is the client's, not the copy's)
             ok = True
+            port = b.url.rsplit(":", 1)[1]
             try:
                 conn = http.client.HTTPConnection(b.host, b.port, timeout=args.connect_timeout)
                 conn.connect()
                 conn.sock.settimeout(args.read_timeout)
-                hdrs = {k: v for k, v in self.headers.items()
-                        if k.lower() not in HOP and k.lower() not in ("host", "content-length")}
+                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in DROP_REQ}
                 if body or self.command == "POST":
                     hdrs["Content-Length"] = str(len(body))
                 conn.request(self.command, self.path, body=body or None, headers=hdrs)
+                sent = True
                 resp = conn.getresponse()
                 self.send_response(resp.status, resp.reason)
                 clen = resp.getheader("Content-Length")
                 for k, v in resp.getheaders():
-                    if k.lower() in HOP or k.lower() == "content-length":
+                    if k.lower() in DROP_RESP:
                         continue
                     self.send_header(k, v)
-                if clen is not None and self.command != "HEAD":
+                if clen is not None:
                     self.send_header("Content-Length", clen)
                     stream_close = False
                 else:
@@ -305,32 +323,31 @@ def make_handler(pool, key, args):
                         self.wfile.write(chunk)
                         self.wfile.flush()
                         writing = False
+                    if not stream_close and resp.length:   # the copy closed before the length it announced
+                        raise http.client.IncompleteRead(b"", resp.length)
                 if stream_close:
                     self.close_connection = True
-                self._log(resp.status, b.url.rsplit(":", 1)[1], t0)
+                self._log(resp.status, port, t0)
                 return True
-            except (BrokenPipeError, ConnectionResetError) as e:
-                if writing:   # the client went away: closing the backend connection cancels the request there
-                    self.close_connection = True
-                    self._log("client-gone", b.url.rsplit(":", 1)[1], t0)
-                    return True
-                ok = False
-                if started:
-                    pool.mark_down(b, "cut: %s" % type(e).__name__)
-                    self.close_connection = True
-                    self._log("cut", b.url.rsplit(":", 1)[1], t0)
-                    return True
-                pool.mark_down(b, "%s" % type(e).__name__)
-                return False
             except (OSError, http.client.HTTPException) as e:
-                ok = False
-                if started:   # cut mid-stream: nothing more to send; the client sees the stream end
-                    pool.mark_down(b, "cut: %s" % type(e).__name__)
+                if writing:   # any write error towards the client (a reset, a timeout) is the client's, not the copy's
                     self.close_connection = True
-                    self._log("cut", b.url.rsplit(":", 1)[1], t0)
+                    self._log("client-gone", port, t0)
                     return True
-                pool.mark_down(b, "%s" % type(e).__name__)
-                return False
+                ok = False
+                pool.mark_down(b, ("cut: " if started else "") + type(e).__name__)
+                if started:   # cut mid-answer: nothing more to send; the client sees the answer end
+                    self.close_connection = True
+                    self._log("cut", port, t0)
+                    return True
+                if sent:      # the copy had the whole request and failed: not sent again (it may have run, or caused it)
+                    try:
+                        self._err(502, "the copy failed while answering; not retried", "server_error")
+                    except OSError:
+                        self.close_connection = True
+                    self._log(502, port, t0)
+                    return True
+                return False  # it never got the request (refused, reset while sending): another copy may take it
             finally:
                 if conn is not None:
                     conn.close()
@@ -367,7 +384,9 @@ def main():
     ap.add_argument("--health-fails", type=int, default=2, help="failed checks in a row before a copy is skipped")
     ap.add_argument("--sticky-max", type=int, default=20000, help="conversations remembered")
     ap.add_argument("--connect-timeout", type=float, default=5.0)
-    ap.add_argument("--read-timeout", type=float, default=3600.0)
+    ap.add_argument("--read-timeout", type=float, default=3600.0, help="seconds a copy may stay silent mid-answer")
+    ap.add_argument("--client-timeout", type=float, default=120.0,
+                    help="seconds a client may stay silent while sending, or not read while we write")
     args = ap.parse_args()
     if not args.backend:
         ap.error("at least one --backend")
@@ -382,13 +401,17 @@ def main():
         if not key:
             raise SystemExit("bline-router: the key file is empty; refusing to start without the key")
     host, _, port = args.listen.rpartition(":")
+    if not port.isdigit() or not host or ":" in host:
+        ap.error("--listen HOST:PORT with an IPv4 address or name, e.g. 127.0.0.1:8000")
+    if key is None and host not in ("127.0.0.1", "localhost"):
+        ap.error("--no-auth only on 127.0.0.1 (anything else would be open to the network without a key)")
     pool = Pool([Backend(u) for u in args.backend], args.max_inflight, args.max_queue, args.sticky_max,
                 args.health_fails)
     stop = threading.Event()
     threading.Thread(target=health_loop, args=(pool, args.health_interval, stop), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
-    srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), make_handler(pool, key, args))
+    srv = ThreadingHTTPServer((host, int(port)), make_handler(pool, key, args))
     sys.stderr.write("bline-router: listening on %s, %d copies, key %s\n"
                      % (args.listen, len(pool.backends), "on" if key else "OFF"))
     sys.stderr.flush()
