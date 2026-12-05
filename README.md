@@ -1,12 +1,13 @@
-# Xenithium
+# B-Line: Qwen4 on Intel Arc Pro, built on Xenithium
 
-> **Unofficial modified copy.** This branch is Xenithium by Niluthon (upstream commit `8cabdb1e`) with changes for
+> **Unofficial modified copy.** B-Line is Xenithium by Niluthon (upstream commit `8cabdb1e`) with changes for
 > Qwen4-35B-A3B and Intel Arc Pro B70 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
 > the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md); the Qwen4 port:
-> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The section
-> below ("Qwen4-35B-A3B on Intel Arc Pro B70") is ours; the rest of this README is upstream's, unchanged.
+> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The title
+> and the section below ("Qwen4-35B-A3B on Intel Arc Pro B70") are ours; the rest of this README is upstream's
+> (its heading was "Xenithium"), unchanged.
 
-## Qwen4-35B-A3B on Intel Arc Pro B70 (this fork)
+## Qwen4-35B-A3B on Intel Arc Pro B70 (B-Line)
 
 ![Qwen4-35B-A3B on Intel Arc Pro B70: 439 tok/s for 1 user on 2 cards (439-443 over runs), 322 tok/s median for 1 user on 1 card (141 with the drafter off), 1,122 tok/s total for 16 users on 2 cards, and a 1M-token prompt tested on 2 cards](docs/images/hero.png)
 
@@ -34,9 +35,23 @@ included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). 
 
 The full proof image, with the greedy rows, min-max ranges and the one-card evidence: [proof/proof.png](proof/proof.png).
 
+### Replications
+
+Two people have re-run this port on their own machines. The numbers are theirs, from their own runs, as posted in
+the issues.
+
+| Setup | Cards | Kernel | 1 user, tok/s | 16 users, total tok/s | Prompt read, tok/s | Issue |
+|---|---|---|---|---|---|---|
+| WRX80 / EPYC workstation, runtime 26.44, oneAPI 2026.2 in Docker, an earlier build (`6e43f18`) | 2 x Arc Pro B70 | 7.0.0-44 (Ubuntu stock) | 407 (433 on the bench mix) | 1,223 | 9,123 / 9,240 / 8,792 at 8K / 32K / 128K | [#1](https://github.com/nxtlvlyt/b-line/issues/1) |
+| EPYC 7302, runtime 26.44.40734.8, oneAPI component layout, icpx 2026.2.1 | 2 x Arc Pro B65 (32 GB) | 7.0.0-44 (Ubuntu 26.04.1 stock) | 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 | 7,700-8,100 flat from 2K to 128K | [#2](https://github.com/nxtlvlyt/b-line/issues/2) |
+
+Quality checks passed 34/34 on both. Their setup snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
+Tried it on another card or board? Please open an issue with your hardware, kernel, runtime and `xenithium-bench` output.
+
 ---
 
 <div align="center">
+
 
 <h1>
     <img src="media/logo.svg" alt="Xenithium" width="420" />
@@ -241,20 +256,6 @@ Dense attention scales quadratically with context length by reading the entire K
 > Full benchmark details and parameter sets are documented in [docs/trained-k8v4-qsa.md](docs/trained-k8v4-qsa.md), [docs/qwen38-27b/recommended-settings.md](docs/qwen38-27b/recommended-settings.md), and [docs/qwen38-flash-next/recommended-settings.md](docs/qwen38-flash-next/recommended-settings.md).
 
 ---
-
-## Replications
-
-Two people have re-run this port on their own machines. The numbers are theirs, measured on their bench, not ours;
-the issues have the details.
-
-| Setup | Cards | Slots | Kernel | 1 user, tok/s | 16 users, total tok/s | Prompt read, tok/s | Issue |
-|---|---|---|---|---|---|---|---|
-| Runtime 26.44, `serve-2card.sh` | 2 x Arc Pro B70 | x16 | 7.0.0-44 (Ubuntu stock) | 503 (407 before the drafter feature tap + `XEN_PF_DFLASH_CTX=3` defaults) | 1,105 | 11,300 / 11,300 / 11,060 at 8K / 32K / 128K (9,240 / 9,250 / 8,760 with the prompt-read switches off) | [#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1) |
-| Runtime 26.44.40734.8, oneAPI component layout, icpx 2026.2.1, EPYC 7302 | 2 x Arc Pro B65 (32 GB) | not stated | 7.0.0-44 (Ubuntu 26.04.1 stock) | 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 | 7,700-8,100 flat from 2K to 128K | [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2) |
-
-Quality checks passed 34/34 on both. Our own numbers on x8 slots are within 0.3-1.9 % of #1's. On kernel 7.0.0-44
-(no driver memory compression) `XEN_UNCOMPRESSED=none` changed nothing in #1's control run, so that switch does nothing
-there. Their snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
 
 ## 📦 Supported Models
 
