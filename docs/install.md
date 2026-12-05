@@ -19,6 +19,9 @@ scripts/install.sh --dry-run     # shows every step and changes nothing
 scripts/install.sh               # asks before each download and each sudo step
 ```
 
+Run it as your own user, not with sudo: it asks for sudo itself for the few steps that need root, and refuses to run as
+root.
+
 ## The steps
 
 Each step prints one status line, is safe to run again, and is remembered in `~/.local/share/bline/state`. If a step
@@ -26,12 +29,12 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 
 | # | Step | What it does | Needs |
 |---|---|---|---|
-| 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used), slot link at the root port, RAM, disk, Docker or host mode, free ports. Every miss gets a plain explanation. | nothing changed |
-| 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Level Zero loader: the system one, or built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout); if missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh`. | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
+| 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, disk (a download that stopped half way counts what it has), Docker or host mode, a `xenithium-server` B-Line did not start, free ports. Every miss gets a plain explanation. | nothing changed |
+| 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout); if missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
-| 4 | model | Finds model files by content (see `--model-dir`), else downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and the drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
-| 5 | bake | `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk. Then the card clock settings of cookbook 6b are shown and applied only if you agree (root, not permanent). | sudo only for 6b (asked) |
-| 6 | serve | Makes the API key file, writes the layout, starts the copies through `scripts/bline-ctl.sh`, waits for each `/health`. | |
+| 4 | model | Finds model files by content (see `--model-dir`), else downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and the drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) with the `hf` command. Downloads resume; every weight file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
+| 5 | bake | `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk. It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
+| 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh`, waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
 | 7 | router + smoke test | With more than one copy, starts the router. Asks one question through it, checks that a request without the key is refused, prints the URL, the key file path and how to stop and start. | |
 
 Disk: about 190 GB when starting from nothing (106 GB source, 58 GB baked model, 21 GB work folder; the work folder can be
@@ -46,25 +49,33 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
-| `--copies-of 1\|2` | with 3 or more cards: copies of 2 cards (default) or of 1 card |
-| `--model-dir PATH` | use files already on disk. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), the same with a 4-bit `auto-round` quantization (baked), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are never deleted. |
+| `--copies-of 1\|2` | with 2 or more cards: copies of 2 cards (default) or of 1 card |
+| `--model-dir PATH` | use files already on disk. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake (`quantization_config` with `xenithium_bake`, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are never deleted. |
 | `--models-dir PATH` | where downloads and the baked model go: `PATH/src`, `PATH/qwen4-35b-a3b-w4` (default `~/models-src`, `~/models/qwen4-35b-a3b-w4`) |
 | `--port N` | the port you use (default 8000) |
-| `--host ADDR` | listen address (default `127.0.0.1`; `0.0.0.0` opens it to the network, the key is then your only guard) |
-| `--force` | run every step again |
+| `--host ADDR` | IPv4 listen address (default `127.0.0.1`; `0.0.0.0` opens it to the network, the key is then your only guard) |
+| `--force` | run the driver and build steps again (the model files and the bake are found by content) |
 | `--uninstall` | stop the servers and remove only what the installer added (see below) |
 | `--purge-models` | with `--uninstall`: also delete model files the installer downloaded or baked |
 
-Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/bline`), `NEO_DIR`, `ZE_LOADER_DIR`,
-`XEN_ONEAPI` / `ONEAPI_ROOT` as in the cookbook, `BLINE_SPILL_GIB` (cap each copy's KV spill folder).
+Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/bline`; not your home folder itself),
+`NEO_DIR`, `ZE_LOADER_DIR`, `XEN_ONEAPI` / `ONEAPI_ROOT` as in the cookbook, `BLINE_SPILL_GIB` (the KV spill cap per copy
+in GiB, or `off`).
 
 ## How the cards are used
 
-Cards are numbered in PCI order (what Level Zero shows with the flat hierarchy; the installer checks the count with
-`xenithium-probe` before it starts). Copies never share memory and there is no card-to-card traffic between copies;
-inside a 2-card copy the engine runs its usual 2-card tensor parallel. Each copy has its own card mask
-(`ZE_AFFINITY_MASK`, set by `serve-1card.sh` / `serve-2card.sh` from `CARD` / `CARDS`), port, log and KV spill folder
-(`--kv-spill-dir`).
+The layout pairs cards in PCI order. Before it starts anything, the installer asks `xenithium-probe` for the Level Zero
+number of each card (flat hierarchy), matched by PCI address: another Intel GPU (the CPU's, a B60) can come first in
+Level Zero, and then the numbers differ from the PCI positions. A card Level Zero does not see stops the install.
+Copies never share memory and there is no card-to-card traffic between copies; inside a 2-card copy the engine runs its
+usual 2-card tensor parallel. Each copy has its own card mask (`ZE_AFFINITY_MASK`, set by `serve-1card.sh` /
+`serve-2card.sh` from `CARD` / `CARDS`), port, log, KV spill folder (`--kv-spill-dir`) and expert-ranking file. They start
+with `XEN_OTHER_SERVER_OK=1` (the copies run side by side on different cards), and only while every `xenithium-server`
+on the machine is one of them. Behind the router they listen on `127.0.0.1` only.
+
+**KV spill** (`--kv-spill-dir`, the prefix cache's disk tier) is not part of the measured runs. It is capped per copy:
+by default half the free disk at `BLINE_HOME`, shared by the copies, at most 64 GiB each, and off when that is under
+4 GiB. `BLINE_SPILL_GIB=N` sets the cap, `BLINE_SPILL_GIB=off` turns it off.
 
 | Cards | Default: copies of 2 | Total at 16 users, estimate | With `--copies-of 1` | Total at 16 users, estimate |
 |---:|---|---:|---|---:|
@@ -77,12 +88,13 @@ inside a 2-card copy the engine runs its usual 2-card tensor parallel. Each copy
 | 7 | 3 x 2 + 1 | about 4,140 | 7 x 1 | about 5,410 |
 | 8 | 4 x 2 | about 4,490 | 8 x 1 | about 6,180 |
 
-**The 3-8 card rows are estimates, not measurements.** They are the number of copies times the 16-user total we measured
-for one copy (1,122 for 2 cards, 773 for 1 card), ignoring the router, the host CPU and RAM bandwidth that the copies
+**Every "about" number is an estimate, not a measurement** (2 cards as 2 x 1, and every row from 3 cards on). They are
+the number of copies times the 16-user total we measured for one copy (1,122 for 2 cards, 773 for 1 card), ignoring the router, the host CPU and RAM bandwidth that the copies
 share, and the PCIe topology. We have not run any multi-copy layout yet. One user keeps 443 tok/s on a 2-card copy and
 334 on a 1-card copy (measured on single copies); more copies add users, not speed for one user. 2-card copies fit best
 on cards that sit on the same PCIe switch or CPU; the installer pairs cards in PCI order and does not know your wiring.
-We also want to measure 4 cards as 2 x 2 against one 4-card server (the engine may not allow Qwen4 on 4 cards).
+We also want to measure 4 cards as 2 x 2 against one 4-card server (today the engine refuses Qwen4 on 4 cards; see the
+cookbook's Known limits).
 
 ## The router (more than one copy)
 
@@ -90,13 +102,16 @@ We also want to measure 4 cards as 2 x 2 against one 4-card server (the engine m
 port and sends requests to the copies:
 
 - OpenAI API passthrough for everything under `/v1/`, streaming (SSE) included, and `/v1/models`.
-- The API key is checked once, at the router; the file is read at start and the key never appears on a command line or in a log.
+- The API key is checked once, at the router, before the request body is read; the file is read at start and the key
+  never appears on a command line or in a log. Request bodies need a `Content-Length` (chunked uploads get `411`).
 - Least-busy copy (fewest requests in flight), with stickiness: the same system prompt + first user message goes to the
   same copy again, so that copy's prefix cache is reused. A full or dead copy is skipped for that request.
 - Health checks (`/health` on each copy, every 5 s). A dead copy is skipped; the supervisor restarts it; the router takes
-  it back when it answers.
+  it back when it answers. A request is sent to another copy only when the first one never got it; when a copy fails
+  after it had the whole request, the client gets `502` (so one bad request cannot take every copy down in turn).
 - Backpressure: a copy takes at most 16 requests at once (its slots). When all are full, requests wait up to 30 s
-  (at most 64 waiting), then get `429` with `Retry-After`. If no copy is up: `503`.
+  (at most 64 waiting), then get `429` with `Retry-After`. If no copy is up: `503`. `GET /v1/models` is not held
+  behind full slots. A client that stops sending or reading for 120 s is dropped.
 - It logs one line per request (method, path, status, copy port, seconds) and never a body, header or key.
 - `GET /health` on the router needs no key (200 when a copy is up). `GET /router/status` (key needed) shows each copy.
 
@@ -113,33 +128,50 @@ scripts/bline-ctl.sh unit          # prints an optional systemd --user unit
 ```
 
 `start` runs a small supervisor (a shell loop, your user, no system service). It starts the copies one after the other
-(they all write `models/qwen4-35b-a3b.env` at start) and restarts any copy or the router that dies. It does not survive a
-reboot; for that, use the unit `unit` prints.
+(they all write `models/qwen4-35b-a3b.env` at start) and restarts any copy or the router that dies. A copy that dies
+within 2 minutes of its start is tried again after a pause that grows from 15 s to 5 minutes (its log says why). It does
+not survive a reboot; for that, use the unit `unit` prints. Every process it starts carries a tag in its environment, and
+`stop` only signals tagged processes, so a pid file left from before a reboot never hits another program.
 
-Use it:
+The copies do not read the repo's `server.env` (an upstream launcher file for other models). They run the cookbook's
+settings; `XEN_*` lines in `~/.local/share/bline/copies.env` override them for every copy.
+
+Use it (the header comes from the key file, so the key stays off the command line):
 
 ```bash
-curl -s http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $(cat ~/.local/share/bline/api-key)" \
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat ~/.local/share/bline/api-key)") \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
 ## What it writes, what needs root
 
-Under `~/.local/share/bline` (`BLINE_HOME`): `state`, `added.list`, `paths.conf`, `layout`, `api-key` (mode 600, random,
-never printed), `run/` (pid files), `logs/`, `spill/copyN/`. Outside it: `~/neo-26.44.40734.8`, `~/ze-loader-1.34.0` (if
-built), the build folder, the model folders, `models/qwen4-35b-a3b.env` in the repo. Root is used only for: Intel's apt
-sources and oneAPI (via `scripts/install-deps.sh`, which also installs Intel's 26.35 packages system-wide; we do not use
-those), build tools through apt, and the card clocks. Each is asked with its reason; without a terminal, pass `--sudo` or
-do the step yourself and run again. The installer never pipes a download into a shell; every download is from Intel's
-GitHub releases, Intel's apt repository or Hugging Face, and the driver files and model files are checked by sha256.
+Under `~/.local/share/bline` (`BLINE_HOME`, mode 700): `state`, `added.list`, `paths.conf`, `layout`, `api-key` (mode
+600, random, never printed), `copies.env`, `run/` (pid files), `logs/`, `spill/copyN/`, `experts/` (with several copies),
+`clocks.saved` and `aspm.saved` (if you let it set the clocks). Outside it: `~/neo-26.44.40734.8`, `~/ze-loader-1.34.0`
+and its `.src` folder (if built), the repo's `build/`, the model folders, `models/qwen4-35b-a3b.env` in the repo (an own
+copy of yours is kept as `models/qwen4-35b-a3b.env.before-bline` first).
+
+**What needs root.** Only: build tools through apt, the card clocks and PCIe power policy, and oneAPI when it is missing,
+through Xenithium's `scripts/install-deps.sh`. That script does more than oneAPI: it adds Intel's oneAPI apt source and the
+kobuk-team intel-graphics PPA (Launchpad), installs that PPA's GPU packages (runtime 26.35, which B-Line does not use)
+system-wide, and pins every package it installs in `/etc/apt/preferences.d/xenithium-deps.pref`. If you want less on your
+system, install the two oneAPI packages by hand as the installer shows. Each root step is asked with its reason; without
+a terminal, pass `--sudo` or do the step yourself and run again.
+
+**Downloads.** The installer never pipes a download into a shell. It downloads from Intel's GitHub releases (driver
+files, sha256 checked), GitHub (the Level Zero loader source, tag v1.34.0), Hugging Face (the models, pinned revisions,
+sha256 checked) and PyPI through pipx (the `hf` command); `install-deps.sh`, if you let it run, from Intel's apt
+repository and the PPA.
 
 ## Uninstall
 
 `scripts/install.sh --uninstall` stops the servers and removes only what `added.list` says the installer created (driver
-and loader folders, the build folder, models it downloaded or baked only with `--purge-models`, the repo's `models/*.env`
-it wrote, state, key, logs), and puts the card clocks back. It does not remove apt packages and never touches model files
-you supplied with `--model-dir`. Try it with `--uninstall --dry-run` first.
+and loader folders, the build folder, models it downloaded or baked, also half-done ones, only with `--purge-models`, the
+repo's `models/*.env` it wrote, state, key, logs), puts back your own `models/qwen4-35b-a3b.env`, and puts the card clocks
+and the PCIe power policy back. It does not remove apt packages and never touches model files you supplied with
+`--model-dir`. A `BLINE_HOME` without B-Line state is left alone. Try it with `--uninstall --dry-run` first.
 
 ## Not covered
 
@@ -149,5 +181,6 @@ Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more tha
 ## Tests
 
 `tests/install/test-install.sh WORKDIR` (fake machines for 1, 2, 3, 5, 8 and 12 cards, resume after a failed step,
-restart of a killed copy, uninstall) and `python3 -I tests/install/test-router.py` (the router against fake backends).
+restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall) and
+`python3 -I tests/install/test-router.py` (the router against fake backends).
 They run on any Linux host: no GPU, no downloads, no sudo.

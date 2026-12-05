@@ -26,9 +26,10 @@ Template for a new entry:
   2 cards each (an odd card makes one 1-card copy); `--copies-of 1` makes 1-card copies. README Quick start is now one
   command; the cookbook stays as the manual path. See [docs/install.md](docs/install.md).
 - Measured on: nothing on cards. Host tests only: fake machines for 1, 2, 3, 5, 8 and 12 cards (plan printed, resume after a
-  failed step, a killed copy restarted, uninstall), the router against fake backends (passthrough, SSE, key check,
-  stickiness, least-busy, dead copy skipped, all-busy 429, no bodies in the log), and the card detection run read-only on a
-  12-card Ubuntu 26.04 box.
+  failed step, a killed copy restarted, a new layout on a rerun, card numbers matched by PCI address, uninstall), the
+  router against fake backends (passthrough, SSE, key check before the body, stickiness, least-busy, dead copy skipped,
+  all-busy 429, client gone mid-stream, no bodies in the log), and the card detection run read-only on a 12-card Ubuntu
+  26.04 box.
 - Result: no speed numbers. The totals for 3-8 cards in docs/install.md (for example 4 cards as 2 x 2 about 2,240; 8 cards
   as 4 x 2 about 4,490, as 8 x 1 about 6,180 tok/s at 16 users per copy) are copies times the measured one-copy total, an
   estimate that has not been measured. One user stays 443 tok/s on a 2-card copy and 334 on a 1-card copy.

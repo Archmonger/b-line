@@ -152,22 +152,90 @@ try:
     rp4, _ = router([b2[0][0]], ["--max-inflight", "1", "--queue-timeout", "5", "--max-queue", "4"])
     t = threading.Thread(target=lambda: post(rp4, "SLOW hold")); t.start(); time.sleep(0.3)
     t0 = time.time(); st = post(rp4, "queued")[0]; dt = time.time() - t0
-    t.join()
+    t.join(timeout=20)
     check("queue: a waiting request is served when a slot frees", st == 200 and dt > 0.8, (st, dt))
 
     # 9 no body / key in the router log
     errf = os.path.join(work, "router.err")
     rp5, p5 = router([b2[1][0]], errfile=errf)
     post(rp5, "SECRET-MARKER-9f3a prompt text", system="SYSTEM-MARKER-77")
-    post(rp5, "x", key="WRONGKEY-MARKER")
+    check("wrong key -> 401", post(rp5, "x", key="WRONGKEY-MARKER")[0] == 401)
     time.sleep(0.3); p5.terminate(); p5.wait()
     log = open(errf).read()
     check("log: no request body, no key", all(m not in log for m in ("SECRET-MARKER", "SYSTEM-MARKER", KEY, "WRONGKEY-MARKER")) and "POST /v1/chat/completions 200" in log, log[:300])
 
+    # the key is checked before the body is read: a client without the key that announces a big body gets 401 at once
+    b3 = [backend("d%d" % i) for i in range(3)]
+    rp6, p6 = router([p for p, _ in b3], ["--client-timeout", "1"])
+    s_ = socket.create_connection(("127.0.0.1", rp6), timeout=5)
+    s_.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100000000\r\n\r\n")
+    t0 = time.time(); got = s_.recv(200); dt = time.time() - t0; s_.close()
+    check("no key + a 100 MB body announced: 401 before any body is read", got.startswith(b"HTTP/1.1 401") and dt < 0.8, (got[:40], dt))
+    # a client that announces a body and then sends nothing is dropped after --client-timeout
+    s_ = socket.create_connection(("127.0.0.1", rp6), timeout=10)
+    s_.sendall(("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: 50\r\n\r\n" % KEY).encode())
+    t0 = time.time(); got = s_.recv(200); dt = time.time() - t0; s_.close()
+    check("a client that stalls mid-body is dropped after --client-timeout (1 s)", got == b"" and 0.8 < dt < 3, (got[:40], dt))
+    # Expect: 100-continue works end to end (the header is not passed on)
+    c = http.client.HTTPConnection("127.0.0.1", rp6, timeout=10)
+    body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "expect"}]}).encode()
+    c.request("POST", "/v1/chat/completions", body=body, headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json", "Expect": "100-continue"})
+    r = c.getresponse(); d = r.read(); c.close()
+    check("Expect: 100-continue request is answered", r.status == 200 and b"hello from" in d, r.status)
+    # keep-alive: two requests on one connection
+    c = http.client.HTTPConnection("127.0.0.1", rp6, timeout=10)
+    sts = []
+    for i in range(2):
+        c.request("POST", "/v1/chat/completions", body=json.dumps({"messages": [{"role": "user", "content": "ka %d" % i}]}).encode(),
+                  headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+        r = c.getresponse(); r.read(); sts.append(r.status)
+    c.close()
+    check("keep-alive: two requests on one connection", sts == [200, 200], sts)
+    # CORS preflight: no key needed, answered by a copy
+    c = http.client.HTTPConnection("127.0.0.1", rp6, timeout=10); c.request("OPTIONS", "/v1/chat/completions"); r = c.getresponse(); r.read(); c.close()
+    check("OPTIONS /v1/... without a key is passed to a copy (CORS preflight)", r.status == 204, r.status)
+    # a client that goes away mid-stream: the copy's slot is given back, the copy stays up
+    s_ = socket.create_connection(("127.0.0.1", rp6), timeout=10)
+    sb = json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": "SLOW stream then leave"}]}).encode()
+    s_.sendall(("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (KEY, len(sb))).encode() + sb)
+    time.sleep(1.8); s_.recv(100); s_.close(); time.sleep(1.0)
+    c = http.client.HTTPConnection("127.0.0.1", rp6); c.request("GET", "/router/status", headers={"Authorization": "Bearer " + KEY}); st6 = json.loads(c.getresponse().read())
+    check("client gone mid-stream: no slot left in use, every copy still up", all(x["inflight"] == 0 and x["up"] for x in st6["copies"]), st6)
+    # many at once: all answered, every slot given back
+    res = {}
+    def many(i): res[i] = post(rp6, "many %d" % i)[0]
+    th = [threading.Thread(target=many, args=(i,)) for i in range(40)]
+    [t.start() for t in th]; [t.join() for t in th]
+    c = http.client.HTTPConnection("127.0.0.1", rp6); c.request("GET", "/router/status", headers={"Authorization": "Bearer " + KEY}); st6 = json.loads(c.getresponse().read())
+    check("40 requests at once: all 200, all slots given back", all(v == 200 for v in res.values()) and all(x["inflight"] == 0 for x in st6["copies"]), (sorted(set(res.values())), st6))
+    # HEAD keeps the copy's Content-Length
+    c = http.client.HTTPConnection("127.0.0.1", rp6, timeout=10); c.request("HEAD", "/v1/models", headers={"Authorization": "Bearer " + KEY}); r = c.getresponse(); r.read(); c.close()
+    check("HEAD /v1/models: Content-Length passed on", r.status == 200 and (r.getheader("Content-Length") or "0") != "0", r.getheaders())
+    # GET /v1/models is not held behind full slots
+    rp7, _ = router([b3[0][0]], ["--max-inflight", "1", "--queue-timeout", "3"])
+    t = threading.Thread(target=lambda: post(rp7, "SLOW hold the only slot")); t.start(); time.sleep(0.3)
+    t0 = time.time(); c = http.client.HTTPConnection("127.0.0.1", rp7, timeout=10)
+    c.request("GET", "/v1/models", headers={"Authorization": "Bearer " + KEY}); r = c.getresponse(); r.read(); dt = time.time() - t0; c.close(); t.join()
+    check("GET /v1/models while every slot is busy: answered at once", r.status == 200 and dt < 0.8, (r.status, dt))
+    # a request that kills the copy that has it is answered 502 and not sent to the next copy (a poison request would
+    # otherwise take every copy down in turn)
+    st, _, _, _ = post(rp6, "DIE now")
+    time.sleep(0.3)
+    alive = sum(1 for _, pr in b3 if pr.poll() is None)
+    check("a copy dies with the whole request: 502, not resent (the other copies live)", st == 502 and alive == 2, (st, alive))
+
     # key file empty -> refuses to start
     open(os.path.join(work, "empty"), "w").write("\n")
-    r = subprocess.run([sys.executable, "-I", ROUTER, "--key-file", os.path.join(work, "empty"), "--backend", "http://127.0.0.1:1"], capture_output=True, text=True)
-    check("empty key file -> refuses to start", r.returncode != 0 and "empty" in r.stderr)
+    try:
+        r = subprocess.run([sys.executable, "-I", ROUTER, "--key-file", os.path.join(work, "empty"), "--backend", "http://127.0.0.1:1"], capture_output=True, text=True, timeout=10)
+        check("empty key file -> refuses to start", r.returncode != 0 and "empty" in r.stderr)
+    except subprocess.TimeoutExpired:
+        check("empty key file -> refuses to start", False, "it started")
+    try:
+        r = subprocess.run([sys.executable, "-I", ROUTER, "--no-auth", "--listen", "0.0.0.0:1", "--backend", "http://127.0.0.1:1"], capture_output=True, text=True, timeout=10)
+        check("--no-auth on a network address -> refuses to start", r.returncode != 0 and "only on 127.0.0.1" in r.stderr)
+    except subprocess.TimeoutExpired:
+        check("--no-auth on a network address -> refuses to start", False, "it started")
 finally:
     cleanup()
 

@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 # make-fake-machine.sh DIR N [RAM_GB]: a fake machine for scripts/install.sh tests: a PCI tree with N Arc Pro B70 cards
-# (and one integrated GPU), os-release, meminfo, fake oneAPI, fake docker and hf on bin/, and fake b70 scripts that
-# only log their calls (DIR/calls.log) and start fake-backend.py as the "server". Nothing real runs; no GPU.
+# (and one integrated GPU), os-release, meminfo, fake oneAPI, fake docker, hf and compile tools on bin/, and fake b70
+# scripts that only log their calls (DIR/calls.log) and start fake-backend.py as the "server". Nothing real runs; no GPU.
+# Options (env): CUR_W=N (link width), SWITCHED=1 (cards behind their own switch), EXTRA_B60=1, CLOCKS=1 (drm clock files;
+# drm card numbers in reverse PCI order, as real machines do).
 set -euo pipefail
-D=$(realpath -m "$1"); N=$2; RAM=${3:-256}
+D=$(realpath -m "${1:?DIR}"); N=$2; RAM=${3:-256}
 HERE=$(cd "$(dirname "$0")" && pwd)
+# only ever replace an earlier fake machine (or an empty folder), never anything else
+if [ -e "$D" ] && [ -n "$(ls -A "$D" 2>/dev/null)" ] && [ ! -f "$D/os-release" ]; then echo "make-fake-machine: $D exists and is not a fake machine" >&2; exit 1; fi
 rm -rf "$D"; mkdir -p "$D"/{sys/bus/pci/devices,sys/bus/pci/drivers/xe,bin,scripts/b70,oneapi/compiler/2026.2.0/bin,home,data}
 dev() {  # addr vendor device class driver cur max
   local p=$D/sys/bus/pci/devices/$1; mkdir -p "$p"
@@ -18,9 +22,9 @@ dev 0000:00:02.0 0x8086 0x7d55 0x030000 "" 0 0
 for i in $(seq 0 $((N-1))); do dev "0000:$(printf '%02x' $((3+i))):00.0" 0x8086 0xe223 0x030000 xe "${CUR_W:-16}" 16; done
 if [ -n "${SWITCHED:-}" ]; then   # cards behind their own PCIe switch: the card reports x1 2.5 GT/s, the root port the slot link
   for i in $(seq 0 $((N-1))); do
-    ad="0000:$(printf '%02x' $((3+i))):00.0"; root=$D/sys/devices/pci0000:00/0000:00:01.$i
+    ad="0000:$(printf '%02x' $((3+i))):00.0"; root=$D/sys/devices/pci0000:00/0000:00:$(printf '%02x' $((1+i))).0
     mkdir -p "$root/0000:01:00.0/0000:02:01.0"; mv "$D/sys/bus/pci/devices/$ad" "$root/0000:01:00.0/0000:02:01.0/$ad"
-    ln -s ../../../devices/pci0000:00/0000:00:01.$i/0000:01:00.0/0000:02:01.0/$ad "$D/sys/bus/pci/devices/$ad"
+    ln -s "../../../devices/pci0000:00/$(basename "$root")/0000:01:00.0/0000:02:01.0/$ad" "$D/sys/bus/pci/devices/$ad"
     echo 1 > "$root/0000:01:00.0/0000:02:01.0/$ad/current_link_width"; echo 1 > "$root/0000:01:00.0/0000:02:01.0/$ad/max_link_width"; echo "2.5 GT/s PCIe" > "$root/0000:01:00.0/0000:02:01.0/$ad/current_link_speed"
     echo 8 > "$root/current_link_width"; echo 8 > "$root/max_link_width"; echo "16.0 GT/s PCIe" > "$root/current_link_speed"
   done
@@ -33,6 +37,24 @@ cat > "$D/oneapi/compiler/2026.2.0/bin/icpx" <<'X'
 echo "Intel(R) oneAPI DPC++/C++ Compiler 2026.2.0 (2026.2.0.20261001)"
 X
 printf '#!/bin/sh\nexit 0\n' > "$D/bin/dpkg-deb"
+for t in cmake ninja git g++; do printf '#!/bin/sh\nexit 0\n' > "$D/bin/$t"; done
+# sudo: logged; only "tee FILE" into this fake machine is carried out (the clock files), anything else is refused
+cat > "$D/bin/sudo" <<X
+#!/bin/sh
+echo "sudo \$*" >> "\$FAKE_CALLS"
+case "\$1:\$2" in "tee:$D/"*) shift; exec tee "\$@" ;; esac
+echo "fake sudo: refused" >&2; exit 1
+X
+if [ -n "${CLOCKS:-}" ]; then   # /sys/class/drm/cardK/device -> the PCI device, with tile0/gt0 and gt1 clock files
+  mkdir -p "$D/sys/class/drm"; k=$N
+  for i in $(seq 0 $((N-1))); do
+    ad="0000:$(printf '%02x' $((3+i))):00.0"; mkdir -p "$D/sys/class/drm/card$k"
+    ln -s "../../../bus/pci/devices/$ad" "$D/sys/class/drm/card$k/device"
+    for g in gt0 gt1; do mkdir -p "$D/sys/bus/pci/devices/$ad/tile0/$g/freq0"; echo 1200 > "$D/sys/bus/pci/devices/$ad/tile0/$g/freq0/min_freq"; echo 2800 > "$D/sys/bus/pci/devices/$ad/tile0/$g/freq0/rp0_freq"; done
+    k=$((k-1))
+  done
+  mkdir -p "$D/sys/module/pcie_aspm/parameters"; echo "[default] performance powersave powersupersave" > "$D/sys/module/pcie_aspm/parameters/policy"
+fi
 cat > "$D/bin/docker" <<'X'
 #!/bin/sh
 exit 0
@@ -43,9 +65,11 @@ cat > "$D/bin/hf" <<'X'
 echo "hf $*" >> "$FAKE_CALLS"
 repo=$2; while [ $# -gt 0 ]; do case $1 in --local-dir) dir=$2; shift ;; esac; shift; done
 mkdir -p "$dir"
+# FAKE_HF_FAIL=FILE: when FILE exists, stop half way once (a part file written, exit 1), as a cut connection does
+if [ -n "${FAKE_HF_FAIL:-}" ] && [ -e "$FAKE_HF_FAIL" ]; then rm -f "$FAKE_HF_FAIL"; head -c 4096 /dev/zero > "$dir/part.incomplete"; exit 1; fi
 case $repo in
   */Qwen4-35B-A3B)
-    printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}' > "$dir/config.json"
+    printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"num_hidden_layers":2}}' > "$dir/config.json"
     echo '{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}' > "$dir/model.safetensors.index.json"
     for i in 1 2; do head -c 4096 /dev/zero | tr '\0' "$i" > "$dir/model-0000$i-of-00002.safetensors"; done ;;
   *Dflash2)
@@ -73,18 +97,21 @@ mkdir -p "$BUILD"; : > "$BUILD/xenithium-server"; chmod +x "$BUILD/xenithium-ser
 X
 cat > "$S/bake.sh" <<'X'
 #!/usr/bin/env bash
-echo "bake SRC=$SRC OUT=$OUT" >> "$FAKE_CALLS"
-mkdir -p "$OUT" "$OUT.work"
-printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"quantization_config":{"quant_method":"auto-round","bits":4}}' > "$OUT/config.json"
-echo '{"weight_map":{"a":"model-w4-1.safetensors"}}' > "$OUT/model.safetensors.index.json"; head -c 4096 /dev/zero > "$OUT/model-w4-1.safetensors"
+# the layout xenithium-bake assemble writes: no index file; experts-LNN, trunk-NN, ple-int8-* and a config with
+# quantization_config (auto-round, xenithium_bake)
+echo "bake SRC=$SRC OUT=$OUT BUILD=${BUILD:-unset}" >> "$FAKE_CALLS"
+mkdir -p "$OUT" "$OUT.work/ple"
+printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2},"quantization_config":{"quant_method":"auto-round","bits":4,"xenithium_bake":"rtn"}}' > "$OUT/config.json"
+for f in experts-L00 experts-L01 trunk-00 ple-int8-00; do head -c 4096 /dev/zero > "$OUT/$f.safetensors"; done
 X
 for c in 1 2; do
   n=$([ $c = 1 ] && echo CARD || echo CARDS)
   cat > "$S/serve-${c}card.sh" <<X
 #!/usr/bin/env bash
-echo "serve-${c}card $n=\$$n PORT=\$PORT HOST=\$HOST MODEL=\$MODEL DRAFTER=\$DRAFTER args=\$*" >> "\$FAKE_CALLS"
+echo "serve-${c}card $n=\$$n PORT=\$PORT HOST=\$HOST MODEL=\$MODEL DRAFTER=\$DRAFTER OK=\${XEN_OTHER_SERVER_OK:-} HOT=\${XEN_HOT_RANK:-} SERVE_ENV=\${SERVE_ENV:-} NEO_DIR=\${NEO_DIR:-} args=\$*" >> "\$FAKE_CALLS"
+[ ! -e "\${FAKE_CRASH:-/nonexistent}" ] || { echo "fake crash at start" >&2; exit 3; }
 while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-dir) mkdir -p "\$2" ;; esac; shift; done
-exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --name "${c}c-\$$n-\$PORT" --key-file "\$K"
+exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "${c}c-\$$n-\$PORT" --key-file "\$K"
 X
 done
 chmod +x "$S"/*.sh "$D"/bin/* "$D"/oneapi/compiler/2026.2.0/bin/icpx
