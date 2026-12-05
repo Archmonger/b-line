@@ -1287,7 +1287,7 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
       if constexpr (G == 8 && !SPLIT)  // the prefill on integer XMX (qsa_pf.cpp / qsa_pf2.cpp), int8-v4 KV only; off unless XEN_QSA_PF_XMX
         if (s.kv == QsaKv::i8v4) {
           const int xm = qsa_pf_xmx_mode();
-          if (xm == 2) return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
+          if (xm >= 2) return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part, xm == 3);
           if (xm != 0) return qsa_attn_pf_xmx(q, s.kv, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
         }
       switch (s.kv) {
