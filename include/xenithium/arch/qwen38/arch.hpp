@@ -22,6 +22,15 @@ const char *family_name(Family f);
 // model_type / architectures -> family; false when neither names one this module serves.
 bool family_of(const model::ModelConfig &mc, Family *out);
 
+// The routed experts' format on disk, from quantization_config (the format version: xenithium_expert_format):
+//   w4g128  int4, group 128, symmetric, fp16 group scales: E.{gate,up,down}_proj.{qweight I32, qzeros I32, scales F16}
+//           (packing auto_round:auto_gptq; no xenithium_expert_format key, or "w4g128")
+//   w8r1    int8 per output row, symmetric, fp32 row scale: E.{gate,up,down}_proj.{weight I8 [n][k], weight_scale F32 [n]}
+//           (bits 8, group_size -1, packing xenithium:w8-row, xenithium_expert_format "w8r1"; xenithium-bake rtn --bits 8)
+// A format this build does not know (a newer bake's) is refused by Config::parse. Older builds refuse w8r1 (bits 8).
+enum class ExpertFormat : uint8_t { w4g128, w8r1 };
+const char *expert_format_name(ExpertFormat f);  // "w4g128" | "w8r1"
+
 struct Config {
   Family family = Family::qwen4_exp;
   // trunk
@@ -64,7 +73,8 @@ struct Config {
   // speculative drafter
   int mtp_layers = 0;
 
-  // quantisation of the routed experts
+  // quantisation of the routed experts (w_group -1 = per output row)
+  ExpertFormat wfmt = ExpertFormat::w4g128;
   int w_bits = 0, w_group = 0;
   bool w_sym = false;
   std::string w_packing;

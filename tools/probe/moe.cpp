@@ -109,6 +109,11 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
   const auto mc = m::ModelConfig::load(model);
   const auto arch = m::open_arch(mc);
   const q38::Config cfg = q38::Config::parse(mc);
+  if (cfg.wfmt != q38::ExpertFormat::w4g128) {  // (its EP blobs and dequantised reference are the int4 ones)
+    std::fprintf(stderr, "probe moe: int4 experts only for now; this checkpoint's experts are %s (the int8 experts' gates: test-moe's W8 sections)\n",
+                 q38::expert_format_name(cfg.wfmt));
+    return 2;
+  }
   const m::Checkpoint ck = m::Checkpoint::open(model);
   std::vector<int> layers;
   {

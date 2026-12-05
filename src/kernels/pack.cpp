@@ -1,3 +1,5 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md):
+// the int8-row expert blobs (moe_w8_layout / moe_w8_pack / moe_w8_split_tp) and unpack_dense_i8.
 #include "xenithium/kernels/pack.hpp"
 
 #include <algorithm>
@@ -238,6 +240,74 @@ void pack_dense_bf16(const uint16_t *w, int n, int k, uint16_t *out) { pack_dens
 void pack_dense_i8(const int8_t *codes, int n, int k, int8_t *out) { pack_dense(codes, n, k, 0, n, out); }
 void pack_dense_bf16_rows(const uint16_t *w, int n, int k, int r0, int r1, uint16_t *out) { pack_dense(w, n, k, r0, r1, out); }
 void pack_dense_i8_rows(const int8_t *codes, int n, int k, int r0, int r1, int8_t *out) { pack_dense(codes, n, k, r0, r1, out); }
+
+void unpack_dense_i8(const int8_t *packed, int n, int k, int8_t *codes) {
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < k; ++c) codes[static_cast<size_t>(r) * k + c] = packed[dense_offset(n, k, r, c)];
+}
+
+// ---- routed experts as int8 rows (w8r1) ----------------------------------------------------------------------------
+namespace {
+// Rows [0, n) of an [n][k] int8 matrix (k % 128 == 0) into pack_dense_i8's tiles of a section of `ntiles` tiles per
+// 128-k group, the rows' tiles from tile t0 on: element (kin, lane) of call j at j 256 + (kin / 2) 32 + lane 2 + (kin & 1),
+// so each pair of consecutive k is one 2-byte copy (dense_offset's positions, without its per-element arithmetic).
+void w8_tiles(const int8_t *w, int n, int k, int ntiles, int t0, uint8_t *out) {
+  for (int r = 0; r < n; ++r) {
+    const int t = t0 + r / 16, lane = r % 16;
+    const int8_t *row = w + static_cast<size_t>(r) * k;
+    for (int g = 0; g < k / 128; ++g) {
+      uint8_t *blk = out + (static_cast<size_t>(g) * ntiles + t) * kW8BlockBytes;
+      for (int j = 0; j < kDenseCalls; ++j)
+        for (int p = 0; p < 8; ++p) std::memcpy(blk + j * kDenseCallElems + p * 32 + lane * 2, row + g * 128 + j * 16 + p * 2, 2);
+    }
+  }
+}
+}  // namespace
+
+MoeW8Layout moe_w8_layout(int hidden, int inter_c) {
+  if (hidden <= 0 || inter_c <= 0 || hidden % 128 || inter_c % 128)
+    throw std::invalid_argument("moe_w8_layout: hidden and the blob's intermediate columns must be multiples of 128 (hidden " + std::to_string(hidden) +
+                                ", columns " + std::to_string(inter_c) + ")");
+  const size_t H = static_cast<size_t>(hidden), I = static_cast<size_t>(inter_c);
+  MoeW8Layout l;
+  l.gu_codes = 0;
+  l.dn_codes = H * 2 * I;
+  l.gu_scales = l.dn_codes + I * H;
+  l.dn_scales = l.gu_scales + 2 * I * 4;
+  l.bytes = l.dn_scales + H * 4;
+  return l;
+}
+
+void moe_w8_pack(const int8_t *gate, const int8_t *up, const float *gate_s, const float *up_s, const int8_t *down, const float *down_s, int hidden,
+                 int inter, uint8_t *out) {
+  const MoeW8Layout l = moe_w8_layout(hidden, inter);
+  const int ti = inter / 16;
+  w8_tiles(gate, inter, hidden, 2 * ti, 0, out + l.gu_codes);
+  w8_tiles(up, inter, hidden, 2 * ti, ti, out + l.gu_codes);
+  w8_tiles(down, hidden, inter, hidden / 16, 0, out + l.dn_codes);
+  std::memcpy(out + l.gu_scales, gate_s, static_cast<size_t>(inter) * 4);
+  std::memcpy(out + l.gu_scales + static_cast<size_t>(inter) * 4, up_s, static_cast<size_t>(inter) * 4);
+  std::memcpy(out + l.dn_scales, down_s, static_cast<size_t>(hidden) * 4);
+}
+
+void moe_w8_split_tp(const uint8_t *full, int hidden, int inter, int cards, int card, uint8_t *out) {
+  if (cards < 1 || card < 0 || card >= cards || inter % cards) throw std::invalid_argument("moe_w8_split_tp: cards");
+  const int ic = inter / cards;
+  const MoeW8Layout fl = moe_w8_layout(hidden, inter), tl = moe_w8_layout(hidden, ic);
+  const int G = hidden / 128, ti = inter / 16, tic = ic / 16, tiles = hidden / 16, ngc = ic / 128;
+  // gate|up: per 128-k group, this card's gate tiles, then its up tiles
+  for (int g = 0; g < G; ++g)
+    for (int proj = 0; proj < 2; ++proj)
+      std::memcpy(out + tl.gu_codes + (static_cast<size_t>(g) * 2 * tic + static_cast<size_t>(proj) * tic) * kW8BlockBytes,
+                  full + fl.gu_codes + (static_cast<size_t>(g) * 2 * ti + static_cast<size_t>(proj) * ti + static_cast<size_t>(card) * tic) * kW8BlockBytes,
+                  static_cast<size_t>(tic) * kW8BlockBytes);
+  // down: this card's 128-k groups (each one [tiles][2048] run)
+  std::memcpy(out + tl.dn_codes, full + fl.dn_codes + static_cast<size_t>(card) * ngc * tiles * kW8BlockBytes, static_cast<size_t>(ngc) * tiles * kW8BlockBytes);
+  for (int proj = 0; proj < 2; ++proj)
+    std::memcpy(out + tl.gu_scales + static_cast<size_t>(proj) * ic * 4, full + fl.gu_scales + (static_cast<size_t>(proj) * inter + static_cast<size_t>(card) * ic) * 4,
+                static_cast<size_t>(ic) * 4);
+  std::memcpy(out + tl.dn_scales, full + fl.dn_scales, static_cast<size_t>(hidden) * 4);
+}
 
 float bf16_value(uint16_t bits) {
   const uint32_t u = static_cast<uint32_t>(bits) << 16;

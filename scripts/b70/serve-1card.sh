@@ -22,6 +22,13 @@ DRAFTER=$(realpath -m "${DRAFTER:?DRAFTER = the downloaded RadixArk/Qwen4-35B-A3
 [ -x build/xenithium-server ] || { echo "run from the port's repo root after build.sh" >&2; exit 1; }
 [ -f "$MODEL/config.json" ] || { echo "no baked model at $MODEL (bake.sh, or set MODEL)" >&2; exit 1; }
 [ -f "$DRAFTER/config.json" ] || { echo "no drafter at $DRAFTER" >&2; exit 1; }
+# The 8-bit-experts bake (bake.sh BITS=8) does not fit one card: its experts alone take 30.1 GiB of a 31.3 GiB card
+# (docs/qwen4-quant.md "Q8 experts option"). Serve it on two cards (serve-2card.sh), or the int4 bake here.
+# XEN_W8_ONE_CARD=1 tries anyway (most experts then stay in host RAM and are read over PCIe every step: slow).
+if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json" && [ "${XEN_W8_ONE_CARD:-0}" != 1 ]; then
+  echo "serve-1card: $MODEL has 8-bit experts, which need two 32 GB cards: use scripts/b70/serve-2card.sh (or the int4 bake on one card)" >&2
+  exit 1
+fi
 
 # shellcheck disable=SC1091
 source scripts/oneapi-env.sh

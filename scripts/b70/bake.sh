@@ -11,9 +11,19 @@
 # Usage (from the port's repo root, after build.sh):
 #   SRC=$HOME/models-src/Qwen4-35B-A3B OUT=$HOME/models/qwen4-35b-a3b-w4 scripts/b70/bake.sh
 # Disk: the BF16 source is ~106 GB, the work folder ~21 GB, the output ~58 GB.
+#
+# BITS=8: the 8-bit experts option (docs/qwen4-quant.md "Q8 experts option"): experts int8, one scale per output row
+# (W8A16), everything else as above. Default OUT=$HOME/models/qwen4-35b-a3b-w8, output ~92 GB (~86 GiB). Needs two 32 GB
+# cards to serve (serve-2card.sh MODEL=<it>). PLE=DIR reuses an earlier bake's engram work folder (DIR/ple-int8-*).
+# THREADS=N caps the CPU threads of each step (default: every core).
 set -euo pipefail
 SRC=$(realpath -m "${SRC:?SRC = the downloaded Qwen/Qwen4-35B-A3B folder}")
-OUT=$(realpath -m "${OUT:-$HOME/models/qwen4-35b-a3b-w4}")
+BITS=${BITS:-4}
+[ "$BITS" = 4 ] || [ "$BITS" = 8 ] || { echo "BITS=4 (int4 experts) or BITS=8 (int8 experts)" >&2; exit 1; }
+if [ "$BITS" = 8 ]; then OUT=$(realpath -m "${OUT:-$HOME/models/qwen4-35b-a3b-w8}"); else OUT=$(realpath -m "${OUT:-$HOME/models/qwen4-35b-a3b-w4}"); fi
+PLE=$(realpath -m "${PLE:-$OUT.work/ple}")
+T=()
+if [ -n "${THREADS:-}" ]; then T=(--threads "$THREADS"); fi
 B=${BUILD:-build}/xenithium-bake
 I=${BUILD:-build}/xenithium-inspect
 [ -x "$B" ] || { echo "no $B: run build.sh first" >&2; exit 1; }
@@ -21,10 +31,12 @@ I=${BUILD:-build}/xenithium-inspect
 # shellcheck disable=SC1091
 source scripts/oneapi-env.sh   # the bake tools need oneAPI's libdnnl.so.3
 
-nice -n 19 "$B" ple --src "$SRC" --out "$OUT.work/ple"            # engram table: 128 BF16 shards -> int8 rows (~19.7 GiB)
-nice -n 19 "$B" rtn --src "$SRC" --out "$OUT"                     # 40 layers x 256 experts, int4 g128 RTN
-nice -n 19 "$B" assemble --src "$SRC" --out "$OUT" --ple "$OUT.work/ple" --act-bits 16 --natives optional
-nice -n 19 "$B" pack-native --model "$OUT" --out "$OUT/native"    # two-card expert packs (else the server packs at load)
+if ! ls "$PLE"/ple-int8-*.safetensors > /dev/null 2>&1; then
+  nice -n 19 "$B" ple --src "$SRC" --out "$PLE" "${T[@]}"        # engram table: 128 BF16 shards -> int8 rows (~19.7 GiB)
+fi
+nice -n 19 "$B" rtn --src "$SRC" --out "$OUT" --bits "$BITS" "${T[@]}"  # 40 layers x 256 experts: int4 g128 RTN, or int8 rows
+nice -n 19 "$B" assemble --src "$SRC" --out "$OUT" --ple "$PLE" --act-bits 16 --natives optional --expert-bits "$BITS"
+nice -n 19 "$B" pack-native --model "$OUT" --out "$OUT/native" "${T[@]}"  # two-card expert packs (else the server packs at load)
 # validate the layout and print the memory budget for 2 cards at 1M context (no card needed)
-"$I" "$OUT" --cards 2 --context 1048576 --kv-bytes 1
+"$I" "$OUT" --cards 2 --context 1048576 --kv-bytes 1 --kv-v4 1
 echo "baked: $OUT  (the work folder $OUT.work is not needed by the server)"

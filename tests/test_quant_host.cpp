@@ -1,7 +1,7 @@
 // Gates for the bake tool's host pieces (src/quant): snappy, the Python-literal converter, fp16
 // rounding, the quantiser, RTN == a zero-step tune, the CPU AutoRound reference beating RTN on
 // held-out rows, the calibration file round trip, and the parquet reader on a real dataset file
-// when ~/ai/datasets is present.
+// when ~/ai/datasets is present; the int8-row expert bake (rtn --bits 8) and its export.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cmath>
@@ -11,11 +11,14 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "xenithium/kernels/pack.hpp"  // hadamard128_bf16_row
+#include "xenithium/model/checkpoint.hpp"
 #include "xenithium/quant/autoround.hpp"
 #include "xenithium/quant/calib.hpp"
+#include "xenithium/quant/export.hpp"
 #include "xenithium/quant/parquet.hpp"
 #include "xenithium/util/json.hpp"
 #include "quant_synth.hpp"
@@ -214,9 +217,92 @@ void test_hadamard_rot() {
   expect(std::memcmp(y2.data(), y.data() + N, N * 2) == 0, "hadamard128: 128-blocks rotate independently");
 }
 
+// The int8-row expert bake (rtn --bits 8, the format w8r1): rtn8_expert == quantize_i8_rows (clips 1) on every row; the
+// rule's corners (an all-zero row, the amax element on +-127, ties at half steps to the even code); dequantised error at
+// most half a step; the export's tensors (names, dtypes, shapes, data) written and read back through the checkpoint reader.
+void test_rtn8() {
+  namespace kk = xenithium::kernels;
+  auto bits = [](float v) { return kk::bf16_bits(v); };
+  {  // the rule's corners on one row of 8 (s = 127 / 127 = 1: the codes are the values rounded half to even)
+    const std::vector<uint16_t> row = {bits(127.f), bits(0.5f), bits(1.5f), bits(2.5f), bits(-0.5f), bits(-1.5f), bits(-127.f), bits(3.f)};
+    std::vector<int8_t> q(8);
+    float sc = 0;
+    kk::quantize_i8_rows(row.data(), 1, 8, q.data(), &sc, 1);
+    expect(sc == 1.f && q == std::vector<int8_t>({127, 0, 2, 2, 0, -2, -127, 3}), "rtn8: s = amax / 127; ties at half steps to the even code; +-amax on +-127");
+    const std::vector<uint16_t> zero(8, 0);
+    kk::quantize_i8_rows(zero.data(), 1, 8, q.data(), &sc, 1);
+    expect(sc == 1.f && q == std::vector<int8_t>(8, 0), "rtn8: an all-zero row gets s = 1, q = 0");
+  }
+  // a small layer's fused experts: gate_up [E][2I][H], down [E][H][I]
+  q::ArShape s;
+  s.hidden = 256, s.inter = 128, s.experts = 3, s.topk = 2;
+  const size_t H = s.hidden, I = s.inter, E = s.experts;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.f, 0.02f);
+  std::vector<uint16_t> gu(E * 2 * I * H), dn(E * H * I);
+  for (auto &v : gu) v = bits(nd(rng));
+  for (auto &v : dn) v = bits(nd(rng));
+  for (size_t i = 0; i < H; ++i) gu[3 * H + i] = 0;  // expert 0, gate row 3: all zero
+  const q::ExpertSource src{gu.data(), dn.data()};
+  std::vector<q::ExpertW8> res(E);
+  for (size_t e = 0; e < E; ++e) q::rtn8_expert(s, src, static_cast<int>(e), res[e]);
+  bool same = true;
+  double worst_step = 0;  // the largest |q s - w| / s
+  for (size_t e = 0; e < E; ++e) {
+    std::vector<int8_t> qg(2 * I * H), qd(H * I);
+    std::vector<float> sg(2 * I), sd(H);
+    kk::quantize_i8_rows(gu.data() + e * 2 * I * H, static_cast<int>(2 * I), static_cast<int>(H), qg.data(), sg.data(), 1);
+    kk::quantize_i8_rows(dn.data() + e * H * I, static_cast<int>(H), static_cast<int>(I), qd.data(), sd.data(), 1);
+    same = same && qg == res[e].gu_q && sg == res[e].gu_s && qd == res[e].dn_q && sd == res[e].dn_s;
+    for (size_t r = 0; r < 2 * I; ++r)
+      for (size_t c = 0; c < H; ++c) {
+        const double w = kk::bf16_value(gu[(e * 2 * I + r) * H + c]), d = std::fabs(static_cast<double>(res[e].gu_q[r * H + c]) * res[e].gu_s[r] - w);
+        worst_step = std::max(worst_step, d / res[e].gu_s[r]);
+      }
+  }
+  expect(same, "rtn8: rtn8_expert == quantize_i8_rows (clips 1) on every gate | up and down row");
+  // half a step, plus the fp32 rounding of w / s and of s = amax / 127 (a few 1e-6 of a step)
+  expect(worst_step <= 0.5 + 1e-4, "rtn8: every dequantised weight within half a step of its BF16 value (worst " + std::to_string(worst_step) + " step)");
+  expect(res[0].gu_s[3] == 1.f && std::all_of(res[0].gu_q.begin() + 3 * H, res[0].gu_q.begin() + 4 * H, [](int8_t v) { return v == 0; }),
+         "rtn8: the all-zero gate row: s = 1, codes 0");
+  // the export, written and read back
+  const auto ts = q::expert_export_tensors_w8(s, "model.language_model.", 5, res);
+  bool names = ts.size() == 6 * E;
+  for (size_t i = 0; names && i < ts.size(); ++i) {
+    const auto &t = ts[i];
+    const int p = static_cast<int>(i % 6);
+    const std::string want = "model.language_model.layers.5.mlp.experts." + std::to_string(i / 6) + "." + (p < 2 ? "gate_proj." : p < 4 ? "up_proj." : "down_proj.") +
+                             (p % 2 ? "weight_scale" : "weight");
+    const std::vector<int64_t> shape = p % 2 ? std::vector<int64_t>{p < 4 ? static_cast<int64_t>(I) : static_cast<int64_t>(H)}
+                                             : p < 4 ? std::vector<int64_t>{static_cast<int64_t>(I), static_cast<int64_t>(H)}
+                                                     : std::vector<int64_t>{static_cast<int64_t>(H), static_cast<int64_t>(I)};
+    names = t.name == want && t.dtype == (p % 2 ? "F32" : "I8") && t.shape == shape;
+  }
+  expect(names, "rtn8 export: per expert gate / up / down weight I8 [n][k] + weight_scale F32 [n], in that order");
+  const std::filesystem::path d = std::filesystem::temp_directory_path() / ("xen-rtn8-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(d);
+  q::write_safetensors((d / "experts-L05.safetensors").string(), ts, q::expert_w8_metadata());
+  const auto ck = xenithium::model::Checkpoint::open(d.string());
+  const auto &t = ck.at("model.language_model.layers.5.mlp.experts.2.up_proj.weight");
+  const auto &tsd = ck.at("model.language_model.layers.5.mlp.experts.2.down_proj.weight_scale");
+  std::vector<int8_t> back(t.bytes);
+  std::vector<float> back_s(H);
+  {
+    std::FILE *f = std::fopen((d / "experts-L05.safetensors").c_str(), "rb");
+    bool ok = f && std::fseek(f, static_cast<long>(t.offset), SEEK_SET) == 0 && std::fread(back.data(), 1, back.size(), f) == back.size() &&
+              std::fseek(f, static_cast<long>(tsd.offset), SEEK_SET) == 0 && std::fread(back_s.data(), 4, H, f) == H;
+    if (f) std::fclose(f);
+    expect(ok && t.dtype == xenithium::model::DType::i8 && tsd.dtype == xenithium::model::DType::f32 &&
+               std::memcmp(back.data(), res[2].gu_q.data() + I * H, back.size()) == 0 && back_s == res[2].dn_s,
+           "rtn8 export: read back through the checkpoint reader, bit for bit (expert 2's up codes, down scales)");
+  }
+  std::filesystem::remove_all(d);
+}
+
 }  // namespace
 
 int main() {
+  test_rtn8();
   test_hadamard_rot();
   test_snappy();
   test_pylit();

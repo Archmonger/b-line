@@ -137,7 +137,8 @@ size_t moe_rows_wire_words(const MoeShape &s, int rows_max);
 sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max, uint32_t *inbox);
 
 // x bf16 [m][hidden]; out bf16 [m][hidden]. parity alternates per call on both cards. w.blobs: the
-// card's TP blob table of this layer ([experts]). a8: gate_up / down on W4A8 (x and h
+// card's TP blob table of this layer ([experts]). MoeShape:wfmt w8r1: the W8A16 blocks (needs sc.blk; no a8, rot or
+// w4_bias). a8: gate_up / down on W4A8 (x and h
 // quantised to int8 per row and group, s8 x s4 DPAS on the same weight bytes); false = W4A16 (bf16
 // activations, the numerics). fuse: when the shared gate|up rides the router's
 // launch, the W4A8 x quantiser rides it too and the shared swiglu runs in the topk launch; false =
@@ -172,5 +173,11 @@ bool moe_rows_blk8_shape(const MoeShape &s);
 int moe_rows_blk8_hsegs(const MoeShape &s);
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
+// The work-group-per-block W8A16 gate_up and down (MoeShape:wfmt w8r1, moe_rows_gu.cpp, 256 GRF): int8 rows widened to
+// bf16 exactly, one fp32 DPAS chain per (row, column) over the card's k, the row scale once. moe_rows_w8_blk_shape: 256
+// (TP2) or 512 (TP1) columns per card, hidden % 128. moe_rows runs W8 experts on these only (no segment kernels).
+bool moe_rows_w8_blk_shape(const MoeShape &s);
+sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
+sycl::event moe_rows_down_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 
 }  // namespace xenithium:kernels

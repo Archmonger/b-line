@@ -6,6 +6,12 @@
 // PLE int8 rows: <prefix>layers.P.ple.ple_embedding.ngram_embedding.shard_S.weight U8 [rows][dim + 4]:
 // per row dim int8 codes (q = rne(x / s) clamped to +-127) then the fp32 scale s = amax / 127
 // (little endian), one read per gathered row.
+// experts as int8 rows (the format w8r1, xenithium-bake rtn --bits 8):
+// <prefix>layers.L.mlp.experts.E.{gate,up,down}_proj.{weight I8 [n][k], weight_scale F32 [n]}, the file metadata
+// xenithium_scheme w8row-sym-rtn + xenithium_expert_format w8r1. Codes and scales = kernels::quantize_i8_rows (clips 1)
+// of the BF16 rows: s = amax / 127, q = rne(w / s) clamped to +-127, an all-zero row s = 1, q = 0.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md):
+// the int8-row expert export (rtn8_expert, expert_export_tensors_w8).
 #pragma once
 
 #include <cstdint>
@@ -34,6 +40,24 @@ void write_safetensors(const std::string &path, const std::vector<StTensor> &ten
 // Buffers live in `store` (kept alive by the caller until written).
 std::vector<StTensor> expert_export_tensors(const ArShape &s, const std::string &prefix, int layer,
                                             const std::vector<ExpertQuant> &q, std::vector<std::vector<uint8_t>> &store);
+
+// One expert as int8 rows: gate|up codes [2 inter][hidden] (gate rows, then up rows) and their row scales [2 inter],
+// down codes [hidden][inter] and row scales [hidden].
+struct ExpertW8 {
+  std::vector<int8_t> gu_q;
+  std::vector<float> gu_s;
+  std::vector<int8_t> dn_q;
+  std::vector<float> dn_s;
+};
+// The int8-row bake of one expert of a layer's fused BF16 experts (src: gate_up [E][2I][H], down [E][H][I]):
+// kernels::quantize_i8_rows (clips 1) on every row.
+void rtn8_expert(const ArShape &s, const ExpertSource &src, int expert, ExpertW8 &out);
+// Its 6 export tensors per expert of one layer (the tensors point into q, which the caller keeps alive until written).
+std::vector<StTensor> expert_export_tensors_w8(const ArShape &s, const std::string &prefix, int layer, const std::vector<ExpertW8> &q);
+// The metadata of an int8-row expert file (the expert store and validate() check xenithium_expert_format).
+inline std::map<std::string, std::string> expert_w8_metadata() {
+  return {{"format", "pt"}, {"xenithium_scheme", "w8row-sym-rtn"}, {"xenithium_expert_format", "w8r1"}};
+}
 
 // codes [n][k] (in [-8, 7]) -> GPTQ qweight [k/8][n] (nibble = code + 8).
 void gptq_pack(const int8_t *codes, int n, int k, uint32_t *qweight);

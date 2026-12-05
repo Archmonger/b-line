@@ -133,6 +133,31 @@ numbers.
 - `scripts/oneapi-env.sh`: a component-layout oneAPI with neither the umbrella folder nor `setvars.sh` is found through
   `compiler/2026.2*` / `compiler/latest` (and `dnnl/...`).
 
+## 8-bit experts option (int8 rows, W8A16; built, not yet measured on cards)
+
+A second routed-expert format for Qwen4-35B-A3B: int8 with one symmetric fp32 scale per output row (the trunk's own
+load-time rule, `quantize_i8_rows`), bf16 activations. Off unless you bake it; the live int4 build is unchanged.
+Details, CPU quality numbers and estimates: `docs/qwen4-quant.md` ("Q8 experts option").
+
+- Bake: `xenithium-bake rtn --bits 8` (per expert `weight` I8 + `weight_scale` F32, file metadata
+  `xenithium_expert_format w8r1`), `assemble --expert-bits 8` (the `quantization_config`: `bits 8`, `group_size -1`,
+  `packing_format xenithium:w8-row`, `xenithium_expert_format w8r1`), `pack-native` (`native/experts-LNN.w8r1.tp2`),
+  `check-layout --bits 8`; `scripts/b70/bake.sh` `BITS=8` (and `PLE=`, `THREADS=`).
+- Loader: `Config::wfmt` (`ExpertFormat`) from the config with a format version check; `validate()`, the expert
+  store and `pack-native` refuse a config that does not match the expert files (tensor names, file metadata), mixed
+  bakes, a newer format, and `native/` packs of the other format. Blob layout `kernels/pack.hpp` `moe_w8_layout`
+  (`pack_dense_i8` tiles + fp32 row scales; 1,583,104 bytes per expert per card at TP2), `moe_tp_layout` / `moe_split_tp`
+  / `moe_tp_content` take the format.
+- Kernels: `MoeShape::wfmt`; decode W8 bodies for gate_up / down (every row shape 1-32, row tiers, two- / four-block
+  bodies, the verify and multi-stream steps; one fp32 chain per k part, the row scale once: `dense_gemm`'s int8 sums);
+  prefill W8 blocks (`moe_rows_gate_up_w8_blk` / `moe_rows_down_w8_blk`, 256 GRF); the test helper `moe_swiglu_rows`.
+  Refused with int8 experts: W4A8, rotation, the CPU expert path, 64-row steps, segment kernels.
+- Server: `--decode-moe` / `--prefill-moe` take `w8a16` (on an int8 bake `auto` and `w4a16` mean it); one card refused
+  unless `XEN_W8_ONE_CARD=1`; four cards, `--moe-cpu`, the MTP drafter refused. Presets `qwen4-35b-a3b-w8.env` /
+  `.tp2.env`; `serve-2card.sh` takes an int8 bake, `serve-1card.sh` refuses it.
+- Tests: host `moe-w8-host` (new), `qwen4-host` and `quant-host` extended; GPU `moe` W8 sections written (bit-exact
+  against `dense_gemm` int8 and exact sums, prefill against decode), not yet run.
+
 ## Tools
 
 - `xenithium-probe` / `xenithium-inspect`: TP2 half-expert budgets, int8-v4 KV (`--kv-v4`), `--dec-wire`, `--w4-rot`.
@@ -142,7 +167,7 @@ numbers.
 ## Tests
 
 New host gates: `qwen4-host`, `qwen4-segments-host`, `thinking-effort-host`, `thinking-budget-host`, `kv-spill-host`,
-`kv-spill-async-host`, `pf-merge-host`, `qwen38-mrope-host`, `pf-exact-host`, `pf-dfctx-host`; extended: `chat`,
+`kv-spill-async-host`, `pf-merge-host`, `qwen38-mrope-host`, `pf-exact-host`, `pf-dfctx-host`, `moe-w8-host`; extended: `chat`,
 `tokenizer`, `server`, `quant-host`, `moe-cpu-host` and the GPU gates (`qsa`, `gdn`, `moe`, `ple`, `head`, `w4kn`,
 `dflash`, `wire`). Known: `thinking-budget-host` has four failing checks (forced-close cases of the thinking budget),
 the same before and after this branch's clean-up; not investigated, so treat the forced close as less tested than the

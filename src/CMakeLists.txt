@@ -70,7 +70,7 @@ target_link_libraries(xenithium_gpu_engine PUBLIC xenithium_arch xenithium_serve
 add_library(xenithium_quant STATIC quant/parquet.cpp quant/calib.cpp quant/autoround.cpp quant/export.cpp)
 xenithium_host(xenithium_quant)
 target_compile_options(xenithium_quant PRIVATE -O3)
-target_link_libraries(xenithium_quant PUBLIC xenithium_text Threads::Threads)
+target_link_libraries(xenithium_quant PUBLIC xenithium_text xenithium_pack Threads::Threads)  # pack: the int8-row expert bake (quantize_i8_rows)
 
 # The AutoRound GPU worker (SYCL kernels). Precise fp and IEEE fp32 division on the device (by default device division
 # is approximate even under -fp-model=precise): the quantiser's w / s must round

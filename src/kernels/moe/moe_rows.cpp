@@ -656,6 +656,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (((a8 && !blocks8) || s.rot) && s.inter_local() % kHalf)  // the h quant groups / H_64 blocks are 64 wide
     throw std::invalid_argument("moe_rows: W4A8 needs 64-column cards or the TP4 block list; rot needs 64-column cards");
   if (a8 && (!sc.xq || !sc.xs || !sc.hq || !sc.hs)) throw std::invalid_argument("moe_rows: W4A8 without its scratch");
+  const bool w8 = s.wfmt == MoeWFmt::w8r1;  // the W8A16 blocks only
+  if (w8 && (a8 || s.rot || s.w4_bias)) throw std::invalid_argument("moe_rows: int8 experts (w8r1) take bf16 activations only (no a8, rot or w4_bias)");
+  if (w8 && (!sc.blk || !sc.blk_n || !moe_rows_w8_blk_shape(s)))
+    throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: give MoeRowsScratch::blk (256 or 512 columns per card)");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
   if (wire && m > wire->rows_max) throw std::invalid_argument("moe_rows: more rows than the wire holds");
   if (wire && wire->split && !sc.part) throw std::invalid_argument("moe_rows: split mode without its partial buffer");
@@ -739,6 +743,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     // the work-group-per-block kernels when the caller gave the block list
     const bool blocks = sc.blk && sc.blk_n && moe_rows_blk_shape(s);
     const int max_blks = moe_rows_max_blks(s, m);
+    if (w8) {  // W8A16 (checked above: the block list, no rot)
+      ev.gate_up = moe_rows_gate_up_w8_blk(q, s, max_blks, x, ws, sc);
+      ev.down = moe_rows_down_w8_blk(q, s, max_blks, ws, sc);
+    } else {
     ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
     if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
     const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
@@ -746,6 +754,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
               : s.hidden % 32 == 0 ? moe_rows_down2(q, s, max_segs, ws, sc)
               : quarters           ? down<kQuarter>(q, s, max_segs, ws, sc)
                                    : down<kHalf>(q, s, max_segs, ws, sc);
+    }  // (int4)
   }
   // A part's own rows on this card, as rows of the call.
   auto own_rows = [&](const MoeSplitPart &p, int *lo, int *hi) {

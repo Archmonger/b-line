@@ -129,6 +129,30 @@ void pack_dense_i8(const int8_t *codes, int n, int k, int8_t *out);
 void pack_dense_bf16_rows(const uint16_t *w, int n, int k, int r0, int r1, uint16_t *out);
 void pack_dense_i8_rows(const int8_t *codes, int n, int k, int r0, int r1, int8_t *out);
 
+// ---- routed experts as int8 rows (the MoE weight format w8r1: moe.hpp MoeWFmt::w8r1) ----------------------------------
+// One expert's blob holding inter_c of its intermediate columns (TP1: the whole expert, inter_c = inter; TP over C cards:
+// card c's columns [c inter_c, (c + 1) inter_c), the down projection's k range of the same columns). Byte offsets:
+//   gate|up codes  [hidden / 128][2 inter_c / 16][2048]  pack_dense_i8 of the [2 inter_c][hidden] matrix (gate rows, then up)
+//   down codes     [inter_c / 128][hidden / 16][2048]    pack_dense_i8 of the [hidden][inter_c] matrix
+//   gate|up scales fp32 [2 inter_c]                     one per output row (gate rows, then up rows)
+//   down scales    fp32 [hidden]                        every output row (each card scales its own partial sum)
+// Codes and scales are quantize_i8_rows(clips 1) of the BF16 rows; a kernel widens a code to bf16 exactly. hidden and
+// inter_c must be multiples of 128 (whole 128-k groups on both sides: a split never cuts a block).
+inline constexpr int kW8BlockBytes = kDenseCalls * kDenseCallElems;  // 2048: one (128-k group, 16-column tile)
+struct MoeW8Layout {
+  size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0, bytes = 0;
+};
+MoeW8Layout moe_w8_layout(int hidden, int inter_c);  // throws std::invalid_argument on other shapes
+// The whole (TP1) blob of one expert: gate / up codes [inter][hidden] and their row scales [inter], down codes
+// [hidden][inter] and its row scales [hidden]. Writes moe_w8_layout(hidden, inter).bytes bytes (no padding).
+void moe_w8_pack(const int8_t *gate, const int8_t *up, const float *gate_s, const float *up_s, const int8_t *down, const float *down_s, int hidden,
+                 int inter, uint8_t *out);
+// Card `card` of `cards`'s blob from a whole blob (moe_w8_pack's bytes): whole tiles and 128-k groups copied, its gate|up
+// row scales and every down scale. Writes moe_w8_layout(hidden, inter / cards).bytes bytes.
+void moe_w8_split_tp(const uint8_t *full, int hidden, int inter, int cards, int card, uint8_t *out);
+// The inverse of pack_dense_i8 for checks (k % 128 == 0): packed [k/128][n/16][2048] -> codes [n][k].
+void unpack_dense_i8(const int8_t *packed, int n, int k, int8_t *codes);
+
 // Symmetric per-output-row int8: scale = amax / 127 (or the clip that minimises the row's
 // squared error over `clips` candidate ratios in [0.75, 1]; 1 = plain amax), q = rne(w / scale)
 // clamped to [-127, 127]. w is bf16 bits; scale[n] fp32.

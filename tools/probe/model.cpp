@@ -442,7 +442,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       return 2;
     }
     size_t stride = 0;
-    xenithium::kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, 2, &stride);
+    xenithium::arch::qwen38::expert_tp_layout(cfg, 2, &stride);
     std::FILE *f = std::fopen(g_pf_route_trace.c_str(), "wb");
     if (!f) throw std::runtime_error("model: cannot write " + g_pf_route_trace);
     const uint32_t magic = 0x31414C58u;  // 'XLA1'

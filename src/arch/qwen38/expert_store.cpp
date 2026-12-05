@@ -1,3 +1,5 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md):
+// the int8-row experts (w8r1): their tensors, blob layout, TP split, native packs and the expert files' format check.
 #include "xenithium/arch/qwen38/expert_store.hpp"
 
 #include "xenithium/arch/qwen38/moe.hpp"
@@ -65,13 +67,14 @@ void ExpertStore::start_reads(const model::Checkpoint &ck, const model::BulkOpti
   reader_ = std::make_unique<Reader>();
   const model::BulkOptions ropt = reader_->pool.options(read);
   const int E = experts_;
+  const ExpertFormat fmt = cfg_.wfmt;
   reader_->seq = std::make_unique<model::SeqReader>(
       layers_, ahead,
-      [&ck, ropt, E](int l) {
+      [&ck, ropt, E, fmt](int l) {
         std::vector<const model::TensorInfo *> ts;
         ts.reserve(static_cast<size_t>(E) * 9);
         for (int e = 0; e < E; ++e)
-          for (const auto *t : expert_tensors(ck, l, e)) ts.push_back(t);
+          for (const auto *t : expert_tensors(ck, l, e, fmt)) ts.push_back(t);
         return model::bulk_read(ck, ts, ropt);
       },
       std::function<void()>{}, std::move(gate));
@@ -99,7 +102,7 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabr
   if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
   per_card_ = tp_ ? experts_ : experts_ / cards_;
   stride_ = lay_.stride;
-  if (tp_) tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);
+  if (tp_) tp_lay_ = expert_tp_layout(cfg, cards_, &stride_);
   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);
   dev_.assign(hot_.size(), nullptr);
   cold_.assign(hot_.size(), nullptr);
@@ -173,6 +176,8 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   const auto t_all = clock_t_::now();
   stats_ = {};
   const size_t S = stride_;
+  // the expert files' format (their metadata) against the config's, before any read or pack
+  if (const std::string why = check_expert_files(ck, cfg_.wfmt); !why.empty()) throw std::runtime_error("expert store: " + why);
 
   // ---- placement (policy: see header) ----
   const int64_t want = opt.hot_per_card < 0 ? static_cast<int64_t>(per_card_) * layers_
@@ -256,11 +261,11 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         if (full.size() != lay_.stride) full.assign(lay_.stride, 0);
         pack_expert(lay_, ck, buf, l, e, full.data());
         const auto fl = moe_blob_layout(lay_);
-        const size_t content = tp_lay_.dn_scales + static_cast<size_t>(kernels::moe_tp_scale_rows(cfg_.moe_inter, cards_)) * cfg_.hidden * 2;
+        const size_t content = kernels::moe_tp_content(cfg_.hidden, cfg_.moe_inter, cards_, moe_wfmt(cfg_));
         for (int c = 0; c < cards_; ++c) {
           uint8_t *dst = dst_of(c);
           if (content < S) std::memset(dst + content, 0, S - content);
-          kernels::moe_split_tp(fl, cfg_.hidden, cfg_.moe_inter, cards_, c, full.data(), tp_lay_, dst);
+          kernels::moe_split_tp(fl, cfg_.hidden, cfg_.moe_inter, cards_, c, full.data(), tp_lay_, dst, moe_wfmt(cfg_));
           if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
         }
       });
@@ -307,7 +312,7 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
   const size_t S = stride_, region = S * static_cast<size_t>(experts_), file_bytes = region * 2;
   const int rthreads = std::max(1, opt.read.threads * 2);
   const uint64_t piece = 16ull << 20;  // larger pieces would leave the readers idle at each layer's tail
-  auto path_of = [&](int l) { return opt.native_dir + native_expert_file(l); };
+  auto path_of = [&](int l) { return opt.native_dir + native_expert_file(l, cfg_.wfmt); };
   std::vector<int> fd_d(static_cast<size_t>(layers_), -1), fd_b(static_cast<size_t>(layers_), -1);
   auto close_all = [&] {
     for (int &f : fd_d)
