@@ -27,7 +27,8 @@ bool family_of(const model::ModelConfig &mc, Family *out);
 //           (packing auto_round:auto_gptq; no xenithium_expert_format key, or "w4g128")
 //   w8r1    int8 per output row, symmetric, fp32 row scale: E.{gate,up,down}_proj.{weight I8 [n][k], weight_scale F32 [n]}
 //           (bits 8, group_size -1, packing xenithium:w8-row, xenithium_expert_format "w8r1"; xenithium-bake rtn --bits 8)
-// A format this build does not know (a newer bake's) is refused by Config::parse. Older builds refuse w8r1 (bits 8).
+// A format this build does not know (a newer bake's) is refused by Config::parse. Older builds refuse w8r1 (they stop at
+// its group_size -1).
 enum class ExpertFormat : uint8_t { w4g128, w8r1 };
 const char *expert_format_name(ExpertFormat f);  // "w4g128" | "w8r1"
 

@@ -261,6 +261,38 @@ void test_rtn8() {
       }
   }
   expect(same, "rtn8: rtn8_expert == quantize_i8_rows (clips 1) on every gate | up and down row");
+  {  // an independent scalar statement of the rule (no pack.hpp code): bf16 bits -> float, s = amax / 127 (fp32; 1 for an
+     // all-zero row), q = round-half-even(w / s) clamped to +-127
+    auto val = [](uint16_t b) {
+      const uint32_t u = static_cast<uint32_t>(b) << 16;
+      float f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    auto rule = [&](const uint16_t *row, size_t k, int8_t *q, float *sc) {
+      float amax = 0.f;
+      for (size_t i = 0; i < k; ++i) amax = std::max(amax, std::fabs(val(row[i])));
+      *sc = amax > 0.f ? amax / 127.f : 1.f;
+      for (size_t i = 0; i < k; ++i) {
+        const float r = std::nearbyint(val(row[i]) / *sc);  // the default rounding mode: half to even
+        q[i] = static_cast<int8_t>(r > 127.f ? 127.f : r < -127.f ? -127.f : r);
+      }
+    };
+    bool indep = true;
+    std::vector<int8_t> qr(H);
+    float sr = 0.f;
+    for (size_t e = 0; e < E && indep; ++e) {
+      for (size_t r = 0; r < 2 * I && indep; ++r) {
+        rule(gu.data() + (e * 2 * I + r) * H, H, qr.data(), &sr);
+        indep = std::memcmp(&sr, &res[e].gu_s[r], 4) == 0 && std::memcmp(qr.data(), res[e].gu_q.data() + r * H, H) == 0;
+      }
+      for (size_t r = 0; r < H && indep; ++r) {
+        rule(dn.data() + (e * H + r) * I, I, qr.data(), &sr);
+        indep = std::memcmp(&sr, &res[e].dn_s[r], 4) == 0 && std::memcmp(qr.data(), res[e].dn_q.data() + r * I, I) == 0;
+      }
+    }
+    expect(indep, "rtn8: rtn8_expert == an independent scalar statement of the rule (amax / 127, half-to-even, +-127), bit for bit");
+  }
   // half a step, plus the fp32 rounding of w / s and of s = amax / 127 (a few 1e-6 of a step)
   expect(worst_step <= 0.5 + 1e-4, "rtn8: every dequantised weight within half a step of its BF16 value (worst " + std::to_string(worst_step) + " step)");
   expect(res[0].gu_s[3] == 1.f && std::all_of(res[0].gu_q.begin() + 3 * H, res[0].gu_q.begin() + 4 * H, [](int8_t v) { return v == 0; }),
