@@ -23,6 +23,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 #include "xenithium/arch/qwen38/pf_merge.hpp"
+#include "xenithium/arch/qwen38/pf_exact.hpp"
 
 #include <array>
 #include <cstdint>
@@ -284,9 +285,14 @@ struct ModelOptions {
   bool prefill_wire_bf16 = false;
   // the decode step's attention-side two-card sums (the GDN / QSA output projections' pair_reduce) on the bf16
   // wire (kernels::PairWire::bf16: each card sends bf16(own), both sum bf16(own) + bf16(peer) in fp32; half the link bytes
-  // of an 8-row verify's 64 KiB). The MoE combine's wire has no bf16 form and stays fp32; the four-card owner sums stay
+  // of an 8-row verify's 64 KiB). The MoE combine's wire stays fp32 (decode_moe_wire_bf16 below); the four-card owner sums stay
   // fp32. A numerics change (KL-gated); false = fp32 (today). Server `--decode-wire` (qwen38's auto = fp32).
   bool decode_wire_bf16 = false;
+  // the decode MoE combine's two-card sum on the bf16 wire too (kernels::MoeWire::bf16: each card sends
+  // bf16(own), both write bf16(bf16(own) + bf16(peer)); half the combine's link words). TP2 only (the four-card owner /
+  // quad sums stay fp32). A numerics change (KL-gated); false = fp32 (today). Server `--decode-moe-wire`, probe
+  // `--dec-moe-wire`; env XEN_MOE_WIRE_BF16=1 sets it too (server and probes alike).
+  bool decode_moe_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget
@@ -392,6 +398,7 @@ struct ModelLoadStats {
 
 // Wall-clock pieces of the last step (host side), ms.
 struct StepTimes {
+  double prep = 0;      // host work before the submission (checks, KV pages, PLE ids, records, set_ids)
   double ple_read = 0;  // ids + NVMe rows + dequant
   double submit = 0;    // host submission of every launch
   double wait = 0;      // waiting for both cards after the submission
@@ -685,6 +692,7 @@ class Model {
   // A depth per segment (0 = context only), after a verify of equal or unequal segments.
   std::vector<std::vector<int32_t>> dflash_after_commit(const std::vector<int> &keep, const int32_t *anchor, const std::vector<int> &depth);
   double draft_ms() const { return draft_ms_; }
+  double draft_wait_ms() const { return draft_wait_ms_; }  // of draft_ms(), waiting for the cards
   // Rows one sequence's segment of a verify may carry (kGdnRows; 8 with a DFlash drafter).
   int seg_rows_max() const { return seg_rows_max_; }
   int step_rows_cap() const { return step_cap_; }  // rows a step may carry (ModelOptions::step_rows_cap)
@@ -721,6 +729,25 @@ class Model {
   double pf_graph_record_ms() const { return pf_graphs_ms_; }
   int64_t pf_graphs_replayed() const { return pf_graphs_replayed_; }
   void set_prefill_graphs(bool on) { opt_.prefill_graphs = on; }
+  // the exact prompt-read switches on two cards (pf_exact.hpp; XEN_PF_SHARED_OWN, XEN_PF_OWNER_TP2,
+  // XEN_PF_SEL_OWNER_TP2, ..._LANES, ..._MOE read at load). set_prefill_exact switches them from the next prompt call on
+  // and returns what applies on this load (pf_exact_effective: OWNER_TP2 1 and the select by owner need buffers set up at
+  // load, i.e. their env switch set then; XEN_PF_ROUTE_OWNER_TP2 needs no buffer, only W4A16 prompt experts).
+  // Not while a split prompt call is pending.
+  PfExact set_prefill_exact(const PfExact &want);
+  const PfExact &prefill_exact() const { return pfx_; }
+  const PfExactStats &prefill_exact_stats() const { return pfx_stats_; }
+  // the DFlash context pass switches (pf_exact.hpp PfDfCtx; XEN_PF_DFLASH_CTX read at load).
+  // set_prefill_dfctx switches them from the next prompt call on (a kept pass is queued first) and returns what applies
+  // on this load (pf_dfctx_effective: a DFlash drafter, not a calibration load). Not while a split prompt call is pending.
+  // drafter_ctx_flush() queues a kept pass now (no-op when none is kept): the model calls it at the start of everything
+  // that queues device work except the head reads (tokens, logits, logits_cands, logprob_stats); a caller reading the
+  // ring through dflash() (probes) calls it first.
+  PfDfCtx set_prefill_dfctx(const PfDfCtx &want);
+  const PfDfCtx &prefill_dfctx() const { return dfx_; }
+  const PfDfCtxStats &prefill_dfctx_stats() const { return dfx_stats_; }
+  void drafter_ctx_flush();
+  bool drafter_ctx_kept() const { return df_kept_.armed; }
   // Records, without running them, the step and drafter pass graphs of every QSA bound bucket up to max_bound (default:
   // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
   // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
@@ -776,6 +803,15 @@ class Model {
 
   // The greedy tokens of the last step (both cards agree by construction; card 0's copy).
   std::vector<int32_t> tokens(int rows);
+  // XEN_VERIFY_FETCH: one host wait per verify. arm_fetch(T) before verify_batch: that verify queues the picks
+  // copy (card 0, pinned) and, T > 0, the sampling candidates of T tiles (HeadCands::submit) behind its step graph, after
+  // the PLE rows are published, and its own wait covers them. take_fetched_tokens / take_fetched_cands then hand them out
+  // (false / -1: nothing fetched for that shape: the caller reads as before). The same kernels and copies on the same
+  // buffers as tokens() / logits_cands(): the same bits; only the host round trips go (2 per verify).
+  void arm_fetch(int T) { fetch_arm_ = T; }
+  bool take_fetched_tokens(int rows, int32_t *out);
+  int take_fetched_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  void drop_fetched() { fetched_ = Fetched{}; }
   // The last step's logits rounded to bf16 (the model's logits dtype), [rows][vocab] as float, both cards' vocabulary
   // halves joined.
   void logits(int rows, std::vector<float> &out);
@@ -969,9 +1005,11 @@ class Model {
   // (pair_split_finish); else into[c] = card c's sum for the next mixer's first launch to wait for and make itself.
   bool pf_lane_sum(int lane, kernels::QuadOwnerSum *into = nullptr);
   // The MoE input by owner (PfRun::moe_routed): card c's routing and int8 rows [lo, hi) of the MLP mixer's output, and the
-  // buffers its share copies instead of the bf16 rows.
-  sycl::event pf_moe_route_own(int c, int lo, int hi, int layer);
+  // buffers its share copies instead of the bf16 rows. a8 false (PfRun::moe_route_bf16): the routing alone;
+  // pf_moe_route_bf16_sets = the bf16 rows and the routing's ids and weights.
+  sycl::event pf_moe_route_own(int c, int lo, int hi, int layer, bool a8 = true);
   std::array<PfShared, 4> pf_moe_route_sets();
+  std::array<PfShared, 3> pf_moe_route_bf16_sets();
   // The GDN layers' attention input by owner (PfRun::gdn_owner): card c's rows [lo, hi) of the attention mixer's output
   // quantised per row and dotted with every card's a | b; the buffers its share copies instead of the bf16 rows; the
   // setup (every card's a | b weights on each card, the buffers).
@@ -1209,6 +1247,11 @@ class Model {
   int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
   bool pf_merge_ = false;                    // XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
   int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for
+  PfExact pfx_;                              // the exact switches in effect (pf_exact.hpp)
+  bool pfx_gdn_bufs_ = false;                // two cards' GDN owner buffers (XEN_PF_OWNER_TP2=1 at load)
+  bool pfx_sel_bufs_ = false;                // two cards' selection flag lines (XEN_PF_SEL_OWNER_TP2 at load)
+  PfExactStats pfx_stats_;
+  PfLaneRule pf_lane_rule() const;
   std::vector<int> pf_members_;              // the last call's slots in head-row order
   bool pf_skip_ple_ = false;                 // pf_start: skip the host PLE rows (a calib layer that is not the PLE layer)
   // image input (set_vision). The mapped ids' host buffers: a chunk's (pf_start), the drafter's next tokens
@@ -1233,7 +1276,23 @@ class Model {
   std::vector<int> df_feat_at_;
   bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
+  // XEN_PF_DFLASH_CTX in effect (pf_exact.hpp PfDfCtx), and the pass kept past its call's pick
+  // (`after`): its rows from prefill_features row row0, positions pos0.., the slot, the prefill wire's parity it took,
+  // the call's first position (call_pos0: the slot's deferred decode rows below it are settled first)
+  PfDfCtx dfx_;
+  PfDfCtxStats dfx_stats_;
+  struct DfKept {
+    bool armed = false;
+    int m = 0, row0 = 0, slot = 0, parity = 0;
+    int64_t pos0 = 0, call_pos0 = 0;
+  };
+  DfKept df_kept_;
+  // The DFlash context pass of a call's rows [row0, row0 + m) at pos0.. on the slot, on the borrowed chunk buffers and the
+  // prefill wire at `parity`, after the slot's deferred decode rows below call_pos0 (prefill.cpp; pf_finish's pass,
+  // queued at once or by drafter_ctx_flush)
+  void df_ctx_pass(int m, int64_t pos0, int slot, int parity, int row0, int64_t call_pos0);
   double draft_ms_ = 0;
+  double draft_wait_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;
   int step_cap_ = kernels::kStepRows32;  // ModelOptions::step_rows_cap
   // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one 64-row pass for a 64-row
@@ -1265,6 +1324,7 @@ class Model {
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
   bool dsprof_ = false;
+  bool pair_norm_ = false;  // XEN_HC_PAIR_NORM (TP2 decode: the GDN / QSA sum in the MLP mixer's norm launch)
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)
@@ -1310,6 +1370,14 @@ class Model {
   double graphs_ms_ = 0;
   int32_t seg_words_[kernels::kMaxSegs * kernels::kSegRec] = {};  // this step's segment records (host build)
   float *lg_host_ = nullptr;    // pinned [cards][Head:kRows][vocab / cards], the host copy of a step's logits
+  // XEN_VERIFY_FETCH (arm_fetch): the armed T (-1: off for the next verify), what the last verify queued
+  int fetch_arm_ = -1;
+  struct Fetched {
+    int rows = 0;      // 0: nothing fetched
+    int T = 0;         // the candidates' tiles (0: picks only)
+    sycl::event tok;   // the picks copy
+  } fetched_;
+  int32_t *fetch_tok_ = nullptr;  // pinned [kPickMaxRows], the picks copy
   int32_t *seg_pin_ = nullptr;  // their pinned copy, the source of the step's first command
   std::vector<kernels::MoeEvents> moe_ev_[kMaxCards];  // [card][layer], last step (when profiling)
   struct Mark {

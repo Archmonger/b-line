@@ -4,6 +4,7 @@
 // pair_reduce (1-8 rows) and pair_reduce_rows (9-63 rows) on the fp32 and bf16 wires, n 2,560 / 5,120 / 1,152 (the
 // widths pair_cols picks, including a halved one), several calls back to back alternating the parity with new data each
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -639,6 +640,109 @@ static void test_owner(const xenithium::l0::Loader &loader) {
   }
 }
 
+// XEN_HC_PAIR_NORM: hc_pair_combine_norm on two cards == pair_reduce + hc_combine_norm_fast, bit for bit: the
+// sum's rows (the mixer's block), res (combined in place) and xn on both cards, the fp32 and bf16 wires, 1-32 rows,
+// calls back to back with the parity alternating and new data each call; no timeout. Then the unsupported forms are
+// refused (int8 wire, hidden 2560).
+static void test_pair_sum_norm(xenithium::Fabric &f) {
+  constexpr int kC = 2, kRowsMax = k::kPairRows, kH = 2048, kS = 4, kW = kS * kH, kLora = 272, kInjCol = 256;
+  const k::HcShape hs{kS, kH, kInjCol, 1e-6f};
+  float *part[kC], *inj[kC];
+  bf16 *out[kC], *res[kC], *xn[kC], *normw[kC];
+  uint32_t *inbox[kC], *err[kC];
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    part[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * kH * 4));
+    inj[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * kLora * 4));
+    out[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kH * 2));
+    res[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kW * 2));
+    xn[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kW * 2));
+    normw[c] = static_cast<bf16 *>(f.alloc(c, size_t(kW) * 2));
+    err[c] = static_cast<uint32_t *>(f.alloc(c, 64));
+    q.memset(err[c], 0, 64).wait();
+    inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::pair_wire_words(kH) * 4));
+    k::pair_wire_init(q, kH, inbox[c]).wait();
+  }
+  std::mt19937 rng(41);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  auto bf16_vec = [&](size_t n, float scale) {
+    std::vector<bf16> v(n);
+    for (auto &x : v) x = bf16(nd(rng) * scale);
+    return v;
+  };
+  {
+    const std::vector<bf16> w = bf16_vec(kW, 0.3f);
+    for (int c = 0; c < kC; ++c) f.compute(c).memcpy(normw[c], w.data(), w.size() * 2).wait();
+  }
+  int parity = 0;
+  for (const bool b16 : {false, true})
+    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 12, 16, 31, 32}) {
+      size_t differ = 0;
+      for (int call = 0; call < 2; ++call) {
+        std::vector<float> h[kC], lg[kC];
+        for (int c = 0; c < kC; ++c) {
+          h[c].resize(size_t(rows) * kH);
+          for (auto &v : h[c]) v = nd(rng) * (call + 1);
+          lg[c].resize(size_t(rows) * kLora);
+          for (auto &v : lg[c]) v = nd(rng) * 2.f;
+        }
+        // both cards hold the same streams and injection logits (as in a step); each its own partial
+        for (int c = 1; c < kC; ++c) lg[c] = lg[0];
+        const std::vector<bf16> r0 = bf16_vec(size_t(rows) * kW, 1.f);
+        std::vector<uint16_t> got[2][kC][3];
+        for (int form = 0; form < 2; ++form) {
+          for (int c = 0; c < kC; ++c) {
+            auto &q = f.compute(c);
+            q.memcpy(part[c], h[c].data(), h[c].size() * 4).wait();
+            q.memcpy(inj[c], lg[c].data(), lg[c].size() * 4).wait();
+            q.memcpy(res[c], r0.data(), r0.size() * 2).wait();
+          }
+          for (int c = 0; c < kC; ++c) {
+            k::PairWire w{inbox[c], inbox[1 - c], err[c], 2800000000ull, b16};
+            if (form == 0) {
+              k::pair_reduce(f.compute(c), rows, kH, part[c], &w, parity, out[c]);
+              k::hc_combine_norm_fast(f.compute(c), hs, rows, res[c], out[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+            } else {
+              const k::HcPairSum ps{part[c], &w, parity, out[c]};
+              k::hc_pair_combine_norm(f.compute(c), hs, rows, ps, res[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+            }
+          }
+          for (int c = 0; c < kC; ++c) {
+            f.compute(c).wait_and_throw();
+            std::vector<uint16_t> o(size_t(rows) * kH), r(size_t(rows) * kW), x(size_t(rows) * kW);
+            f.compute(c).memcpy(o.data(), out[c], o.size() * 2).wait();
+            f.compute(c).memcpy(r.data(), res[c], r.size() * 2).wait();
+            f.compute(c).memcpy(x.data(), xn[c], x.size() * 2).wait();
+            got[form][c][0] = std::move(o), got[form][c][1] = std::move(r), got[form][c][2] = std::move(x);
+          }
+        }
+        parity ^= 1;
+        for (int c = 0; c < kC; ++c)
+          for (int t = 0; t < 3; ++t)
+            for (size_t e = 0; e < got[0][c][t].size(); ++e) differ += got[0][c][t][e] != got[1][c][t][e];
+        for (int t = 0; t < 3; ++t)  // the cards agree too (the same sums, streams and logits)
+          for (size_t e = 0; e < got[1][0][t].size(); ++e) differ += got[1][0][t][e] != got[1][1][t][e];
+      }
+      uint32_t e[kC];
+      for (int c = 0; c < kC; ++c) f.compute(c).memcpy(&e[c], err[c], 4).wait();
+      expect(differ == 0 && e[0] == 0 && e[1] == 0, std::string("hc_pair_combine_norm two cards, ") + (b16 ? "bf16" : "fp32") + " wire, " + std::to_string(rows) +
+                                                        " rows, 2 calls: the sum's rows, res and xn == pair_reduce + hc_combine_norm_fast on both cards" +
+                                                        (differ ? " (" + std::to_string(differ) + " words differ)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
+    }
+  {
+    k::PairWire w{inbox[0], inbox[1], err[0], 2800000000ull, true};
+    w.i8 = true;
+    const k::HcShape h2560{kS, 2560, kInjCol, 1e-6f};
+    k::PairWire plain{inbox[0], inbox[1], err[0], 2800000000ull, false};
+    expect(!k::hc_pair_norm_supported(hs, &w) && !k::hc_pair_norm_supported(h2560, &plain) && k::hc_pair_norm_supported(hs, &plain),
+           "hc_pair_combine_norm: the int8 wire and hidden 2560 are not taken; the plain wire at 2048 is");
+  }
+  for (int c = 0; c < kC; ++c) {
+    f.compute(c).wait();
+    for (void *p : {(void *)part[c], (void *)inj[c], (void *)out[c], (void *)res[c], (void *)xn[c], (void *)normw[c], (void *)err[c], (void *)inbox[c]}) f.release(p);
+  }
+}
+
 int main() {
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric f(loader, {0, 1}, false);
@@ -753,6 +857,7 @@ int main() {
                                                                     (differ ? " (" + std::to_string(differ) + " words differ between the cards)" : "") +
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
+  test_pair_sum_norm(f);
   if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_owner(loader);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);

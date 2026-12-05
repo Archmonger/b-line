@@ -29,6 +29,7 @@
 // peer's mailbox and the peer's are awaited (time-bounded); out = bf16(p_0 + p_1)
 // Expert blobs are read through a per-card pointer table: a hot expert points into VRAM, a
 // cold one into pinned host memory (read in place over PCIe).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <algorithm>
@@ -207,6 +208,11 @@ struct MoeWire {
   // On (with owner): the owner sum of steps of kOwnerCopyMinRows rows and more goes by copies (comm/wire.hpp): the
   // combine writes every row's fp32 sum to MoeScratch::acc and kernels::pair_reduce's copy path sums the owner's rows.
   OwnerSumCopy copy{};
+  // XEN_MOE_WIRE_BF16: the two-card pair wire's combine sends bf16(own) packed two per word (half the words of
+  // the fp32 wire, the same slot layout: its first half used) and both cards write bf16(bf16(own) + bf16(peer)) (fp32 add:
+  // it commutes, so both cards keep the same bits), as the decode's attention-side bf16 wire (PairWire::bf16). The plain
+  // pair wire only: the four-card, owner and copy sums ignore it (fp32). A numerics change (KL-gated); false = fp32.
+  bool bf16 = false;
 };
 size_t moe_wire_words(const MoeShape &s);
 sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox);
@@ -283,6 +289,8 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
 // named by the routing must be present in w.experts. force (optional): use these h vectors
 // instead of computing them (teacher forcing at the h rounding point: one bf16 flip of h moves
 // a whole output row by a fraction of an ulp, so the down half is checked from the device's h).
-void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force = nullptr);
+// wire_bf16: two cards' sum as the bf16 combine wire (MoeWire::bf16) adds them, bf16(p0) + bf16(p1)
+// (moe_wire_ref.hpp); ignored unless s.cards == 2.
+void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force = nullptr, bool wire_bf16 = false);
 
 }  // namespace xenithium:kernels

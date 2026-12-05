@@ -230,6 +230,76 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
       });
 }
 
+// ---- the combine + norm whose block is a pending two-card sum (hc_pair_combine_norm) ----
+// One work-group per row: kPairNormItems = kStreams x kNormParts items. Item i first runs pair_reduce's item for the row's
+// columns [64 i, 64 i + 64) (kernels/comm/wire.cpp reduce<true, B16, 64>: send this card's partial - bf16 on the bf16 wire
+// - into the peer's slot, take the peer's from its own, add, round to bf16), writes them to the sum's rows and to SLM;
+// after a barrier each (stream, part) item runs norm_reg<true, 256>'s body with its block values from SLM.
+constexpr int kPairNormHidden = 2048, kPairNormPer = kPairNormHidden / kNormParts;  // norm_reg's 256 values per item
+constexpr int kPairNormItems = kStreams * kNormParts;
+constexpr int kPairCols = 64;  // pair_reduce's item width at 1-2 rows (pair_cols): every element's sum is the same at any width
+static_assert(kPairNormHidden == kPairNormItems * kPairCols && kPairNormPer % kNormChunk == 0, "one 64-column chunk per item");
+constexpr uint32_t kPairNormBlockBytes = kPairNormHidden * sizeof(bf16);  // SLM: the row's sum, then the norm's partials
+
+// wire.cpp's exchange<B16, 64> (one message: 64 or 32 words)
+template <bool B16>
+inline esimd::simd<float, kPairCols> pair_exchange(esimd::simd<float, kPairCols> acc, uint32_t *peer_slot, uint32_t *slot, uint64_t wait_cycles,
+                                                   uint32_t *error) SYCL_ESIMD_FUNCTION {
+  constexpr int W = B16 ? kPairCols / 2 : kPairCols;
+  const uint32_t nan_word = B16 ? mail::kNanPairWord : mail::kNanWord;
+  esimd::simd<float, kPairCols> mine_f = acc;
+  esimd::simd<uint32_t, W> mine;
+  if constexpr (B16) {
+    const esimd::simd<bf16, kPairCols> mb = acc;
+    mine_f = mb;
+    mine = mail::pack_bf16<kPairCols>(mb);
+  } else {
+    mine = acc.template bit_cast_view<uint32_t>();
+  }
+  mail::mail_send<W>(peer_slot, mine, kPairMailEmpty, nan_word);
+  esimd::simd<uint32_t, W> got = mail::mail_take<W>(slot, kPairMailEmpty, wait_cycles, error, nan_word);
+  if constexpr (B16) return mine_f + esimd::simd<float, kPairCols>(mail::unpack_bf16<kPairCols>(got));
+  else return acc + got.template bit_cast_view<float>();
+}
+
+template <bool B16>
+class HcPairNorm;
+
+template <bool B16>
+sycl::event pair_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, bf16 *res, const float *inj, int inj_ld, int inj_col, const bf16 *w,
+                      bf16 *xn) {
+  constexpr int S = kStreams, H = kPairNormHidden;
+  const float eps = s.eps;
+  const float *part = sum.part;
+  uint32_t *inbox = sum.wire->inbox, *peer = sum.wire->peer_inbox, *error = sum.wire->error;
+  const uint64_t wait_cycles = sum.wire->wait_cycles;
+  const size_t at0 = static_cast<size_t>(sum.parity & 1) * kPairRows;  // the parity's half of the slot (pair_reduce's layout, n = hidden)
+  bf16 *out = sum.out;
+  return q.parallel_for<HcPairNorm<B16>>(
+      sycl::nd_range<1>(static_cast<size_t>(rows) * kPairNormItems, kPairNormItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kPairNormBlockBytes + kPairNormItems * sizeof(float)>();
+        const int row = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+        const int c0 = lid * kPairCols;
+        const size_t off = static_cast<size_t>(row) * H + static_cast<size_t>(c0);
+        esimd::simd<float, kPairCols> acc = esimd::block_load<float, kPairCols>(part + off);
+        const size_t at = (at0 + static_cast<size_t>(row)) * H + static_cast<size_t>(c0);
+        acc = pair_exchange<B16>(acc, peer + at, inbox + at, wait_cycles, error);
+        const esimd::simd<bf16, kPairCols> o = acc;
+        o.copy_to(out + off);
+        esimd::slm_block_store<bf16, kPairCols>(static_cast<uint32_t>(c0 * sizeof(bf16)), o);
+        esimd::barrier();
+        const int st = lid / kNormParts, p = lid % kNormParts;
+        const size_t base = (static_cast<size_t>(row) * S + st) * H + static_cast<size_t>(p) * kPairNormPer;
+        const float m = combine_scale(inj + static_cast<size_t>(row) * inj_ld, inj_col, st, S);
+        auto block_chunk = [&](int j) SYCL_ESIMD_FUNCTION {
+          const uint32_t a = static_cast<uint32_t>((p * kPairNormPer + j * kNormChunk) * sizeof(bf16));
+          return esimd::simd<float, kNormChunk>(esimd::slm_block_load<bf16, kNormChunk>(a));
+        };
+        norm_part<true, kPairNormPer>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H,
+                                      kPairNormBlockBytes + static_cast<uint32_t>(st * kNormParts * sizeof(float)), p, H, eps, xn);
+      });
+}
+
 template <DenseKind KIND>
 inline esimd::simd<bf16, kCallElems> load_call(const void *w, size_t elem) SYCL_ESIMD_FUNCTION {
   if constexpr (KIND == DenseKind::bf16) {
@@ -541,6 +611,19 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
 }
 
 bool hc_sum_norm_supported(const HcShape &s) { return s.streams == kStreams && s.hidden == kSumNormHidden; }
+
+bool hc_pair_norm_supported(const HcShape &s, const PairWire *wire) {
+  return hc_fast_supported(s) && s.streams == kStreams && s.hidden == kPairNormHidden && wire && wire->inbox && wire->peer_inbox && wire->error && !wire->i8 &&
+         !wire->quad.on() && !wire->owner.on();
+}
+
+sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
+                                 const hc_bf16 *norm_w, hc_bf16 *xn) {
+  if (!hc_pair_norm_supported(s, sum.wire)) throw std::invalid_argument("hc_pair_combine_norm: 4 streams of 2048 on the plain two-card wire");
+  if (rows < 1 || rows > kPairRows || !sum.part || !sum.out || !inj || !res || !norm_w || !xn)
+    throw std::invalid_argument("hc_pair_combine_norm: rows 1..kPairRows, the sum's partial and rows, the injection logits, res, the norm weights and xn");
+  return sum.wire->bf16 ? pair_norm<true>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn) : pair_norm<false>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+}
 
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn) {

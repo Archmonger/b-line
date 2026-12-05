@@ -74,6 +74,10 @@
 namespace q38 = xenithium::arch::qwen38;
 // pf_graphs.cpp: --pf-graph-gate
 int pf_graph_gate(q38::Model &m, const std::vector<int32_t> &tok, int calls, const std::vector<int> &sizes);
+// pf_exact.cpp: --pf-exact-gate
+int pf_exact_gate(q38::Model &m, const std::vector<int32_t> &tok, int calls, const std::vector<int> &sizes, int reps);
+// pf_dfctx.cpp: --pf-dfctx-gate 
+int pf_dfctx_gate(q38::Model &m, const std::vector<int32_t> &tok, int rounds, const std::vector<int> &sizes, int reps);
 
 namespace {
 
@@ -164,9 +168,12 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     std::string t;
     while (std::getline(ss, t, ','))
       if (!t.empty()) row_list.push_back(t == "pf" ? 0 : std::stoi(t));
+    // 5..8 rows (one sequence's 8-row verify) with the DFlash drafter loaded (--dflash DIR: a segment of up to 8
+    // rows needs its 8-row GDN logs); every row is committed (all drafts accepted: the GDN's wide core after 5+ rows)
+    const int max_rows = g_dflash.empty() ? 4 : 8;
     for (int r : row_list)
-      if (r < 0 || r > 4) {
-        std::fprintf(stderr, "model: --rows takes 1..4 or pf\n");
+      if (r < 0 || r > max_rows) {
+        std::fprintf(stderr, "model: --rows takes 1..4 or pf (1..8 with --dflash DIR)\n");
         return 2;
       }
   }
@@ -178,6 +185,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
   mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
+  mo.decode_moe_wire_bf16 = g_q38_dec_moe_wire_bf16;
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;
@@ -186,13 +194,38 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.prefill_fetch = g_pf_fetch;
   mo.prefill_graphs = g_pf_graphs || g_pf_graph_gate != 0;
   if (g_pf_graph_gate > 0) mo.slots = std::max(mo.slots, 2);  // the gate's script runs two slots (< 0: the timing alone)
+  if (g_pf_exact_gate > 0) mo.slots = std::max(mo.slots, 2);  // its script runs two slots
+  if (g_pf_dfctx_gate != 0) {  // its script runs two slots and forks a snapshot (a prefix-cache store)
+    mo.slots = std::max(mo.slots, 2);
+    mo.snap_gib = std::max(mo.snap_gib, 1.0);
+  }
   mo.gdn_scan = g_gdn_scan;
   mo.moe_cpu.mode = g_moe_cpu, mo.moe_cpu.pct = g_moe_cpu_pct, mo.moe_cpu.threads = g_moe_cpu_threads;
   mo.moe_cpu.min_cold = g_moe_cpu_min_cold;
+  if (!g_dflash.empty()) {  // the DFlash drafter loaded (8-row segments: --rows 5..8); the drafter itself is not run
+    mo.dflash_dir = g_dflash;
+    mo.mtp_vocab = g_q38_mtp_vocab;
+    if (g_dflash_bytes > 0) mo.dflash_dense_bytes = g_dflash_bytes;
+    mo.dflash_feat_tap = g_df_feat_tap;  // --df-feat-tap (the server's --drafter-feat-tap)
+  }
   int64_t longest = 0;
   for (const auto &st : sets)
     for (const auto &c : st) longest = std::max<int64_t>(longest, static_cast<int64_t>(c.size()));
   mo.context = std::max<int64_t>({context, longest, generate > 0 ? std::max<int64_t>(at, longest) + 16LL * generate + 64 : int64_t{0}});
+  if (g_pf_dfctx_gate != 0) {  // the gate's script (~13K tokens a slot at most) and its timing prompts
+    int64_t need = 32768;
+    std::stringstream ss(g_pf_dfctx_sizes);
+    for (std::string t; std::getline(ss, t, ',');)
+      if (!t.empty()) need = std::max<int64_t>(need, std::stoll(t) + 64);
+    mo.context = std::max(mo.context, need);
+  }
+  if (g_pf_exact_gate != 0) {  // the gate's script (~25K tokens a slot at most) and its timing prompts
+    int64_t need = 32768;
+    std::stringstream ss(g_pf_exact_sizes);
+    for (std::string t; std::getline(ss, t, ',');)
+      if (!t.empty()) need = std::max<int64_t>(need, std::stoll(t) + 64);
+    mo.context = std::max(mo.context, need);
+  }
   mo.kv = probe_kv(kv_bytes);
   mo.hot = hot;
   mo.threads = threads;
@@ -219,6 +252,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.graphs = graphs;
   mo.moe_tp = moe_tp;
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;
+  if (g_pf_onednn >= 0) mo.prefill_dense_onednn = g_pf_onednn;  // --pf-onednn (the server's --prefill-gemm onednn: 1024)
   if (!hot_rank.empty()) {
     const auto mc = xenithium::model::ModelConfig::load(model);
     const auto c = q38::Config::parse(mc);
@@ -353,6 +387,54 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     return rc | pf_graph_gate(m, tok, g_pf_graph_gate, sizes);
   }
 
+  // ---- --pf-dfctx-gate N: the DFlash context pass switches against them off (pf_dfctx.cpp), then exit ----
+  if (g_pf_dfctx_gate != 0) {
+    if (chunks.empty()) {
+      std::fprintf(stderr, "model: --pf-dfctx-gate needs --ppl (its tokens; cycled to the length the gate needs)\n");
+      return 2;
+    }
+    std::vector<int> sizes;
+    std::stringstream ss(g_pf_dfctx_sizes);
+    for (std::string t; std::getline(ss, t, ',');)
+      if (!t.empty()) sizes.push_back(std::stoi(t));
+    size_t need = 65536;  // the script reads ~47K fresh tokens a round (cycled)
+    for (int P : sizes) need = std::max<size_t>(need, static_cast<size_t>(P) + 64);
+    size_t total = 0;
+    for (const auto &c : chunks) total += c.size();
+    if (total == 0) {
+      std::fprintf(stderr, "model: --pf-dfctx-gate: the --ppl file holds no tokens\n");
+      return 2;
+    }
+    std::vector<int32_t> tok;
+    while (tok.size() < need)
+      for (const auto &c : chunks) tok.insert(tok.end(), c.begin(), c.end());
+    return rc | pf_dfctx_gate(m, tok, g_pf_dfctx_gate, sizes, g_pf_dfctx_reps);
+  }
+
+  // ---- --pf-exact-gate N: the exact prompt-read switches against them off (pf_exact.cpp), then exit ----
+  if (g_pf_exact_gate != 0) {
+    if (chunks.empty()) {
+      std::fprintf(stderr, "model: --pf-exact-gate needs --ppl (its tokens; cycled to the length the gate needs)\n");
+      return 2;
+    }
+    std::vector<int32_t> sizes;
+    std::stringstream ss(g_pf_exact_sizes);
+    for (std::string t; std::getline(ss, t, ',');)
+      if (!t.empty()) sizes.push_back(std::stoi(t));
+    size_t need = 32768;
+    for (int32_t P : sizes) need = std::max<size_t>(need, static_cast<size_t>(P) + 64);
+    std::vector<int32_t> tok;
+    size_t total = 0;
+    for (const auto &c : chunks) total += c.size();
+    if (total == 0) {
+      std::fprintf(stderr, "model: --pf-exact-gate: the --ppl file holds no tokens\n");
+      return 2;
+    }
+    while (tok.size() < need)
+      for (const auto &c : chunks) tok.insert(tok.end(), c.begin(), c.end());
+    return rc | pf_exact_gate(m, tok, g_pf_exact_gate, std::vector<int>(sizes.begin(), sizes.end()), g_pf_exact_reps);
+  }
+
   // ---- --pf-route-trace: capture for xenithium-lookahead, then exit ----
   if (!g_pf_route_trace.empty()) {
     if (!moe_tp) {
@@ -413,6 +495,25 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   const auto &chunks = sets[si];
   std::vector<std::vector<double>> nll_by_rows;  // [row count][chunk]
   for (int R : row_list) {
+    // this row count's replayed steps (printed after the pass). Summed here per step, from steps of exactly R
+    // rows: a chunk's short tail step is left out, and the model's own reset every 512 steps (dec_finish's server
+    // totals) never fires (the profile is reset before every step).
+    q38::Model::DecProfile dsum{};
+    auto add_prof = [&dsum](const q38::Model::DecProfile &d) {
+      dsum.steps += d.steps;
+      dsum.ghz += d.ghz * d.steps;  // the clock summed per step: the mean below
+      for (int c = 0; c < q38::kMaxCards; ++c) {
+        for (int k = 0; k < q38::StepProfile::kParts; ++k) dsum.ms[c][k] += d.ms[c][k], dsum.launches[c][k] = d.launches[c][k];
+        dsum.span[c] += d.span[c];
+        for (int k = 0; k < 4; ++k) dsum.moe[c][k] += d.moe[c][k];
+      }
+    };
+    // --count-experts 1: distinct experts per layer of each step's rows (one sequence's R rows: the MoE's byte
+    // floor), from the routing record (one read per step)
+    std::vector<double> ex_sum(static_cast<size_t>(cfg.layers), 0.0);
+    std::vector<int> ex_max(static_cast<size_t>(cfg.layers), 0);
+    int64_t ex_steps = 0;
+    std::vector<int32_t> ex_ids;
     double nll_all = 0;
     int64_t n_all = 0, hits_all = 0, pick_diff = 0, disagree = 0;
     std::vector<double> chunk_ppl, chunk_nll;
@@ -490,10 +591,27 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       } else {
         for (int p0 = 0; p0 < len; p0 += R) {
           const int rows = std::min(R, len - p0);
+          if (m.dec_profiling()) m.dec_profile_reset();  // this step's stamps alone (summed below)
           const auto ts = std::chrono::steady_clock::now();
           m.step(&tok[static_cast<size_t>(p0)], rows);
           step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+          if (m.dec_profiling() && rows == R) add_prof(m.dec_profile());
           if (!routes_out.empty()) read_routes(rows);
+          if (g_count_experts && rows == R) {
+            m.route_ids(rows, ex_ids);
+            std::vector<char> seen(static_cast<size_t>(cfg.experts));
+            for (int l = 0; l < cfg.layers; ++l) {
+              std::fill(seen.begin(), seen.end(), 0);
+              int u = 0;
+              for (int j = 0; j < rows * cfg.topk; ++j) {
+                const int e = ex_ids[static_cast<size_t>(l) * rows * cfg.topk + j];
+                if (e >= 0 && e < cfg.experts && !seen[static_cast<size_t>(e)]) seen[static_cast<size_t>(e)] = 1, ++u;
+              }
+              ex_sum[static_cast<size_t>(l)] += u;
+              ex_max[static_cast<size_t>(l)] = std::max(ex_max[static_cast<size_t>(l)], u);
+            }
+            ++ex_steps;
+          }
           score(p0, rows);
         }
       }
@@ -516,6 +634,37 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     std::snprintf(line, sizeof line, "%s rows %s: ppl %.4f finite, device picks == host argmax, every card bit-identical, no mailbox timeout", files[si].c_str(), rlabel(R).c_str(), ppl_v);
     check(std::isfinite(ppl_v) && pick_diff == 0 && disagree == 0 && we == 0, line);
     nll_by_rows.push_back(chunk_nll);
+    if (m.dec_profiling() && R > 0) {  // this row count's module stamps, cards 0 and 1 (TP1: card 0)
+      using P = q38::StepProfile;
+      const auto &dp = dsum;
+      if (dp.steps > 0) {
+        const int C = std::min(m.cards(), 2);
+        std::printf("decode stamps rows %d (XEN_DEC_PROFILE, %d replayed steps of %d rows, GPU clock %.3f GHz; ms per step, mean; stamps include their own launches)\n", R,
+                    dp.steps, R, dp.ghz / dp.steps);
+        std::printf("  %-26s %9s %9s\n", "module", "card0", C > 1 ? "card1" : "");
+        double s0 = 0, s1 = 0;
+        for (int k = 0; k < P::kParts; ++k) {
+          s0 += dp.ms[0][k] / dp.steps, s1 += C > 1 ? dp.ms[1][k] / dp.steps : 0.0;
+          std::printf("  %-26s %9.3f %9.3f\n", P::name(k), dp.ms[0][k] / dp.steps, C > 1 ? dp.ms[1][k] / dp.steps : 0.0);
+        }
+        std::printf("  %-26s %9.3f %9.3f\n", "sum of modules", s0, s1);
+        std::printf("  %-26s %9.3f %9.3f\n", "span (first -> last stamp)", dp.span[0] / dp.steps, C > 1 ? dp.span[1] / dp.steps : 0.0);
+        const char *mn[4] = {"  MoE: router", "  MoE: route", "  MoE: experts", "  MoE: combine + all-reduce"};
+        for (int k = 0; k < 4; ++k) std::printf("  %-26s %9.3f %9.3f\n", mn[k], dp.moe[0][k] / dp.steps, C > 1 ? dp.moe[1][k] / dp.steps : 0.0);
+        int t0 = 0, t1 = 0;
+        for (int k = 0; k < P::kParts; ++k) t0 += dp.launches[0][k], t1 += C > 1 ? dp.launches[1][k] : 0;
+        std::printf("  %-26s %9d %9d\n", "launches per step (graph)", t0, t1);
+      }
+    }
+    if (g_count_experts && ex_steps > 0 && R > 0) {  // the MoE's byte floor for one sequence's R rows
+      double mean = 0, worst = 0;
+      for (int l = 0; l < cfg.layers; ++l) mean += ex_sum[static_cast<size_t>(l)] / ex_steps, worst = std::max(worst, static_cast<double>(ex_max[static_cast<size_t>(l)]));
+      mean /= cfg.layers;
+      std::printf("experts rows %d: %lld steps, distinct routed experts per layer mean %.2f of %d slots (max %.0f; %.1f %% of rows x top-%d), per layer:", R,
+                  static_cast<long long>(ex_steps), mean, R * cfg.topk, worst, 100.0 * mean / (R * cfg.topk), cfg.topk);
+      for (int l = 0; l < cfg.layers; ++l) std::printf(" %.1f", ex_sum[static_cast<size_t>(l)] / ex_steps);
+      std::printf("\n");
+    }
     if (want_hidden) {
       const std::string base = files[si].substr(files[si].find_last_of('/') + 1);
       const std::string path = hidden_out + "/" + base.substr(0, base.find_last_of('.')) + ".xmh";

@@ -884,6 +884,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
   Cmp worst;
   HCmp hworst;
   std::vector<uint16_t> per_input[inputs];
+  k::MoeRefH dh_of[inputs];  // each input's device h (the bf16 combine wire's reference below)
   for (int st = 0; st < steps; ++st) {
     const auto a = read16(f.compute(0), dout[0][st], static_cast<size_t>(rows) * m.s.hidden);
     for (int c = 1; c < C; ++c) same &= read16(f.compute(c), dout[c][st], a.size()) == a;
@@ -891,7 +892,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     if (pi.empty()) {
       pi = a;
       // h of this step from every card (the scratch is overwritten by later steps: rerun it).
-      k::MoeRefH dh;
+      k::MoeRefH &dh = dh_of[st % inputs];
       for (int c = 0; c < C; ++c) {
         k::moe_decode(f.compute(c), s[c], rows, dx[c][st % inputs], d[c].w, d[c].sc, &d[c].wire, steps + st, dout[c][st]);
       }
@@ -998,6 +999,67 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     const Cmp c = compare(per_input[0], o1.out, m.s.hidden);
     std::snprintf(what, sizeof what, "%s vs the one-card reference (free-running, magnitude bound only): %s", who.c_str(), cmp_text(c).c_str());
     expect(c.scaled <= 1.0 / 128, what);
+  }
+  // the combine's sum on the bf16 wire (MoeWire::bf16, two cards): steps back to back without a host wait,
+  // every card bit-identical, repeated inputs bit-identical, steps of 4 / 5 / 8 / 16 / 20 / 32 rows back to back keep
+  // rows 0-3, no mailbox timeout and the inboxes empty after; vs the host reference with the same wire (moe_ref
+  // wire_bf16, from the device's h: the main check's bound) and within a bf16 rounding of the fp32 wire's output.
+  if (C == 2) {
+    for (int c = 0; c < C; ++c) d[c].wire.bf16 = true;
+    for (int st = 0; st < steps; ++st)
+      for (int c = 0; c < C; ++c) k::moe_decode(f.compute(c), s[c], rows, dx[c][st % inputs], d[c].w, d[c].sc, &d[c].wire, st, dout[c][st]);
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    bool b_same = true, b_det = true, b_near = true, b_mixed = true, b_ref = true;
+    Cmp b_worst, b_ref_worst;
+    std::vector<uint16_t> b_first[inputs];
+    size_t b_diff = 0, b_all = 0;  // outputs that differ from the fp32 wire's (0 = the bf16 wire never ran: every check above would pass)
+    for (int st = 0; st < steps; ++st) {
+      const auto a = read16(f.compute(0), dout[0][st], static_cast<size_t>(rows) * m.s.hidden);
+      b_same &= read16(f.compute(1), dout[1][st], a.size()) == a;
+      auto &bf = b_first[st % inputs];
+      if (bf.empty()) {
+        bf = a;
+        for (size_t i = 0; i < a.size(); ++i) b_diff += a[i] != per_input[st % inputs][i];
+        b_all += a.size();
+        std::vector<float> ref32(per_input[st % inputs].size());
+        for (size_t i = 0; i < ref32.size(); ++i) ref32[i] = static_cast<float>(k::bf16_value(per_input[st % inputs][i]));
+        const Cmp c = compare(a, ref32, m.s.hidden);
+        if (c.scaled >= b_worst.scaled) b_worst = c;
+        b_near &= c.scaled <= 1.0 / 32;
+        k::MoeRefOut of16;
+        k::moe_ref(s[0], rows, xs[st % inputs].data(), m.ref, of16, &dh_of[st % inputs], true);
+        const Cmp cr = compare(a, of16.out, m.s.hidden);
+        if (cr.scaled >= b_ref_worst.scaled) b_ref_worst = cr;
+        b_ref &= cmp_ok(cr);
+      } else {
+        b_det &= bf == a;
+      }
+    }
+    for (int st = 0; st < steps; ++st) {
+      const int j = st % 8;
+      const int r = j == 3 ? 32 : j == 5 ? 16 : j == 6 ? 20 : j == 2 ? 5 : j % 4 == 0 ? 4 : 8;
+      for (int c = 0; c < C; ++c) k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &d[c].wire, 3 * steps + st, dout[c][st]);
+    }
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    for (int st = 0; st < steps; ++st)
+      for (int c = 0; c < C; ++c) b_mixed &= read16(f.compute(c), dout[c][st], static_cast<size_t>(rows) * m.s.hidden) == b_first[0];
+    std::vector<uint32_t> b_err(C);
+    for (int c = 0; c < C; ++c) f.compute(c).memcpy(&b_err[c], d[c].wire.error, 4).wait();
+    bool b_clean = std::all_of(b_err.begin(), b_err.end(), [](uint32_t e) { return e == 0; });
+    for (int c = 0; c < C; ++c) {
+      std::vector<uint32_t> box(k::moe_wire_words(s[c]));
+      f.compute(c).memcpy(box.data(), d[c].wire.inbox, box.size() * 4).wait();
+      for (uint32_t v : box) b_clean &= v == k::kMoeMailEmpty;
+    }
+    for (int c = 0; c < C; ++c) d[c].wire.bf16 = false;
+    expect(b_diff > 0, who + ": bf16 combine wire in effect: " + std::to_string(b_diff) + " of " + std::to_string(b_all) +
+                           " outputs differ from the fp32 wire's (0 = the pair16 combine did not run)");
+    expect(b_same, who + ": bf16 combine wire (MoeWire::bf16): every card bit-identical every step");
+    expect(b_det, who + ": bf16 combine wire: repeated inputs bit-identical across steps");
+    expect(b_mixed, who + ": bf16 combine wire: steps of 4 / 5 / 8 / 16 / 20 / 32 rows back to back: rows 0-3 == the 4-row step's, every card");
+    expect(b_ref, who + ": bf16 combine wire vs the host reference with the same wire (moe_ref wire_bf16, the device's h), " + cmp_text(b_ref_worst));
+    expect(b_near, who + ": bf16 combine wire vs the fp32 wire's output (a bf16 rounding of each partial), " + cmp_text(b_worst));
+    expect(b_clean, who + ": bf16 combine wire: no mailbox timeout, inboxes empty after the run");
   }
   // A decode step's rows by owner: the combine as an owner sum (MoeWire:owner). A card's own rows of
   // out == the four-card wire's, bit for bit; its other rows are not written (a sentinel stays).
@@ -1801,6 +1863,69 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
       }
       split_ok &= read16(f.compute(0), orow[0], a.size()) == a && read16(f.compute(1), orow[1], a.size()) == a;
     }
+    // (qwen38 XEN_PF_ROUTE_OWNER_TP2): W4A16 routed by owner on two cards. Each card routes its own rows
+    // (moe_rows_route, a8 false) into a poisoned scratch, the owner's ids / top-k weights go to the other card (the
+    // model's pf_lane_share; here through the host), then moe_rows with the split's one part, the shared expert on the own
+    // rows and MoeRowsWire::routed (no router, no top-k), and the owner sum (SplitRows::owner). Each card's own rows ==
+    // the mailbox combine's, bit for bit; two calls (parities 0 / 1) on fresh sequence numbers.
+    bool routed_ok = true;
+    {
+      const size_t A = static_cast<size_t>(M) * K;
+      for (int call = 0; call < 2; ++call) {
+        ++seq;
+        int lo[2] = {}, hi[2] = {};
+        for (int c = 0; c < 2; ++c) {
+          k::pair_split_owner_rows(c, M, &lo[c], &hi[c]);
+          f.compute(c).memset(rs[c].ids, 0xff, A * 4);
+          f.compute(c).memset(rs[c].topw, 0xff, A * 4);
+          f.compute(c).memset(rs[c].sg, 0xff, static_cast<size_t>(M) * 4);
+          f.compute(c).memset(orow[c], 0, static_cast<size_t>(M) * H * 2).wait();
+          k::moe_rows_route(f.compute(c), s[c], lo[c], hi[c], x[c], d[c].w, rs[c], false);
+          f.compute(c).wait_and_throw();
+        }
+        for (int c = 0; c < 2; ++c) {  // the owner's rows of ids / topw into the other card's
+          const size_t r0 = static_cast<size_t>(lo[c]) * K, n = static_cast<size_t>(hi[c] - lo[c]) * K;
+          if (n == 0) continue;
+          std::vector<int32_t> ids(n);
+          std::vector<float> tw(n);
+          f.compute(c).memcpy(ids.data(), rs[c].ids + r0, n * 4);
+          f.compute(c).memcpy(tw.data(), rs[c].topw + r0, n * 4).wait();
+          f.compute(1 - c).memcpy(rs[1 - c].ids + r0, ids.data(), n * 4);
+          f.compute(1 - c).memcpy(rs[1 - c].topw + r0, tw.data(), n * 4).wait();
+        }
+        sycl::queue *qs[2] = {&f.compute(0), &f.compute(1)};
+        const float *part[2];
+        bf16 *outp[2];
+        k::PairSplitAdd ad[2];
+        k::PairSplitSend send[2];
+        k::MoeSplitPart parts[2];
+        for (int c = 0; c < 2; ++c) {
+          k::MoeRowsWire w = rw[c];
+          w.split = true;
+          w.shared_own_rows = true;
+          w.routed = true;
+          send[c] = {side[c], &sp[c], seq};
+          parts[c] = {0, M, &send[c]};
+          w.parts = std::span<const k::MoeSplitPart>(&parts[c], 1);
+          k::moe_rows(f.compute(c), s[c], M, x[c], d[c].w, rs[c], &w, call & 1, orow[c]);
+          part[c] = rs[c].part;
+          outp[c] = orow[c];
+          ad[c] = k::PairSplitAdd{rs[c].sy, rs[c].sg};
+        }
+        k::pair_split_finish(qs, side, M, H, part, outp, sp, seq, ad, k::SplitRows::owner);
+        for (int c = 0; c < 2; ++c) {
+          f.compute(c).wait_and_throw();
+          sideq[c].wait_and_throw();
+        }
+        for (int c = 0; c < 2; ++c) {
+          const auto got = read16(f.compute(c), orow[c], a.size());
+          routed_ok &= std::equal(got.begin() + static_cast<std::ptrdiff_t>(lo[c]) * H, got.begin() + static_cast<std::ptrdiff_t>(hi[c]) * H,
+                                  a.begin() + static_cast<std::ptrdiff_t>(lo[c]) * H);
+        }
+      }
+    }
+    std::snprintf(what, sizeof what, "%s rows %d: W4A16 routed by owner (moe_rows_route on each card's own rows, ids / topw shared, MoeRowsWire::routed, owner sums) == the mailbox combine on each card's own rows, 2 calls", tag, M);
+    expect(routed_ok, what);
     uint32_t e2 = 0;
     for (int c = 0; c < 2; ++c) {
       uint32_t e = 0;

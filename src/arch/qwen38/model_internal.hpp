@@ -276,6 +276,9 @@ struct Model::PfRun {
   // The MoE input by owner (W4A8 blocks): each row's owner routes it and quantises it to int8 after its MLP mixer, and
   // shares the routing and the int8 row instead of the bf16 one (pf_lane_mixers, kernels::moe_rows_route).
   bool moe_routed = false;
+  // XEN_PF_ROUTE_OWNER_TP2 (two cards, W4A16): each row's owner runs the router + top-k after its MLP mixer
+  // and shares the ids and weights beside the bf16 row (pf_lane_mixers); moe_rows then skips them (MoeRowsWire::routed).
+  bool moe_route_bf16 = false;
   // The GDN layers' attention input by owner: each row's owner quantises it for the W8A8 qkvz and dots it with every
   // card's a | b, and shares those instead of the bf16 row (pf_gdn_owner_inputs).
   bool gdn_owner = false;

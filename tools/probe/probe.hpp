@@ -22,6 +22,7 @@ extern int g_head_rescore, g_draft_head;
 extern std::string g_pf_a8_keep;  // --pf-a8-keep SPEC (ModelOptions:prefill_a8_keep)
 extern std::string g_head_x_out;
 extern int g_dflash_bytes;
+extern int g_count_experts;  // model --count-experts 1
 extern int g_dflash_check;
 extern bool g_draft_conf;  // --draft-conf FILE (audit C2): per-step draft confidences of --spec (DFlash)
 extern std::string g_draft_conf_path;
@@ -68,6 +69,7 @@ extern int g_pf_dense_a8;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the
 // --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
 extern bool g_q38_pf_wire_bf16;
 extern bool g_q38_dec_wire_bf16;
+extern bool g_q38_dec_moe_wire_bf16;
 extern int g_q38_moe_dn_ks;  // --moe-dn-ks N for every qwen38 model command
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -103,6 +105,26 @@ extern int g_pf_fetch;
 extern bool g_pf_graphs;
 extern int g_pf_graph_gate;
 extern std::string g_pf_graph_sizes;
+// --pf-exact-gate N: probe model (two cards) runs the exact prompt-read switches' gate
+// (pf_exact.cpp: N calls per slot on two slots per mode, bit for bit against the switches off, then the timing of
+// --pf-exact-sizes P,P.. tokens, --pf-exact-reps runs each) and exits. --df-feat-tap 0|1: ModelOptions::dflash_feat_tap
+// for probe model with --dflash (the server's --drafter-feat-tap).
+extern int g_pf_exact_gate;
+extern std::string g_pf_exact_sizes;
+// --pf-exact-modes NAME,NAME runs only those modes of the gate (and "off", the reference); empty = every mode.
+extern std::string g_pf_exact_modes;
+extern int g_pf_exact_reps;
+extern int g_df_feat_tap;
+// --pf-dfctx-gate N: probe model (with --dflash) runs the DFlash context pass switches' gate
+// (pf_dfctx.cpp: XEN_PF_DFLASH_CTX's modes against off, the script N times per mode: logits, first tokens, the drafter's
+// ring bits, first drafts, decode tokens; then the timing of --pf-dfctx-sizes P,P.. tokens, --pf-dfctx-reps runs each;
+// N < 0: the timing alone) and exits.
+extern int g_pf_dfctx_gate;
+extern std::string g_pf_dfctx_sizes;
+extern int g_pf_dfctx_reps;
+// --pf-onednn N: ModelOptions::prefill_dense_onednn for probe model (the server's --prefill-gemm onednn = 1024 with
+// chunks of >= 2,048 rows; -1 = the process default)
+extern int g_pf_onednn;
 extern std::string g_moe_cpu;  // --moe-cpu
 extern int g_moe_cpu_pct, g_moe_cpu_threads, g_moe_cpu_min_cold;
 // --pf-route-trace F: probe model writes every prefill call's MoE inputs and

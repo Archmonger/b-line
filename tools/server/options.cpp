@@ -159,6 +159,9 @@
 //   32-row budget (2..6): fewer streams then draft deeper (e.g. 4 x 8 rows); the adaptive layouts pick by measured time.
 // --decode-wire auto|bf16|fp32 [auto] (qwen38) the decode GDN / QSA two-card sums' wire: bf16 partials (half the
 //   link bytes; a numerics change, KL-gated) or fp32; auto = fp32. qwen38 does not read --wire.
+// --decode-moe-wire auto|bf16|fp32 [auto] (qwen38 TP2) the decode MoE combine's two-card sum: bf16 partials (each
+//   card sends bf16(own), both sum bf16(own) + bf16(peer): half the combine's link words; a numerics change, KL-gated) or
+//   fp32; auto = fp32. Env XEN_MOE_WIRE_BF16=1 turns it on too.
 // --w4-items N [1024] the decode W4 GEMMs' k split target in work-items (512 = another fp32 order of the group sums).
 // --prefill-attn auto|exact|fast|int8|int8-fast|onednn [auto = int8-fast on int8 KV, fast on bf16 KV] the prefill
 // attention's numerics: exact = the decode path's; fast = the P.V sums as one bf16 number per term (half the P.V work,
@@ -278,6 +281,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--wire", "bf16|fp32|int8", str(o.wire)},
       {"--prefill-wire", "auto|bf16|fp32", str(o.prefill_wire)},
       {"--decode-wire", "auto|bf16|fp32", str(o.decode_wire)},
+      {"--decode-moe-wire", "auto|bf16|fp32", str(o.decode_moe_wire)},
       {"--rows32-from", "0|2..6", i32(o.rows32_from)},
       {"--yarn-tiers", "on|off", str(o.yarn_tiers)},
       {"--threads", "N", i32(o.threads)},
@@ -421,7 +425,7 @@ int validate(const serve::Options &o) {
   };
   if (o.model_dir.empty()) return bad("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
-  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
+  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
       !one_of(o.lm_head, {"auto", "int8", "int4", "int4-rescore"}) || o.lm_head_tiles < 1 || o.lm_head_tiles > 32 || !one_of(o.draft_head, {"auto", "int8", "int4"}) ||
       o.prefill_chunk < 0 || o.prefill_chunk % 4 || o.draft_vocab < 0 || o.draft_vocab % 32 || !one_of(o.prefill_moe, {"auto", "w4a8", "w4a16", "w4a16-fast"}) ||
@@ -429,7 +433,7 @@ int validate(const serve::Options &o) {
       !one_of(o.kv_lend, {"on", "off"}) || o.kv_lend_keep < 0 || o.kv_lend_park_s < 0 || o.kv_lend_grace_s < 0 ||
       !one_of(o.kv_lend_pressure, {"kv", "lru", "idle"}) || !one_of(o.kv_split, {"heads", "tokens"}) ||
       !one_of(o.expert_exchange, {"on", "off"}))
-    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast, --decode-moe auto|w4a8|w4a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
+    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --decode-moe-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast, --decode-moe auto|w4a8|w4a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
   if (o.drafter_defer < 0 || (o.drafter_defer > 0 && o.drafter_defer < 8) || o.drafter_defer > 512 || !(o.drafter_cut >= 0 && o.drafter_cut < 1) ||
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)

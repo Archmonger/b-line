@@ -30,6 +30,8 @@ target_sources(xenithium-test-thinking-budget-host PRIVATE ${PROJECT_SOURCE_DIR}
 xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # the per-effort thinking budget table, reasoning.effort alias, own thinking_token_budget, --thinking-budget-table
 target_sources(xenithium-test-thinking-effort-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call: the lane planner, its refusals, and a toy hybrid model run merged vs solo bit for bit
+xenithium_test(pf-exact-host LIBS xenithium_util)  # the exact two-card prompt-read switches' host decisions (pf_exact.hpp: env parse, what applies, lane counts / cuts as before when off, MoE calls, gates); the bits: probe model --pf-exact-gate
+xenithium_test(pf-dfctx-host LIBS xenithium_util)  # the DFlash context pass switches' host decisions (pf_exact.hpp PfDfCtx: XEN_PF_DFLASH_CTX parse, what applies, which passes are kept, the ring rule and a ring simulation); the bits: probe model --pf-dfctx-gate
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
