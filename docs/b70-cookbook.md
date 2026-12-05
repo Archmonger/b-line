@@ -42,7 +42,7 @@ off, one card gives 141 tok/s for one user ([proof](../proof/PROOF.md)).
 we have not run this port on 7.0 ourselves. Two replications did, on the stock Ubuntu kernel 7.0.0-44 with runtime 26.44
 ([#1](https://github.com/nxtlvlyt/b-line/issues/1), [#2](https://github.com/nxtlvlyt/b-line/issues/2); numbers in the README's [Replications](../README.md#replications)): both ran clean, quality 34/34.
 The driver memory compression that `XEN_UNCOMPRESSED` works around needs kernel 7.2.7 or newer, so on 7.0 the switch
-should have nothing to do; the crash below is a 7.3.7 problem.
+has nothing to do: #1's control run with `none` gave the same numbers within noise. The crash below is a 7.3.7 problem.
 
 **The kernel 7.3.7 crash and its fix.** On kernel 7.3.7 with runtime 26.35 or 26.44, our first multi-card Xenithium
 servers crashed about 30 seconds after launch: a card read a GPU address that was not mapped, the driver logged a
