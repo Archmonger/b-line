@@ -126,7 +126,7 @@ config; `--decode-moe` / `--prefill-moe` `auto`, `w8a16` and `w4a16` (bf16 activ
 
 Refused with int8 experts (clear messages at start): one card (above), four cards, `--decode-moe w4a8`,
 `--prefill-moe w4a8 | w4a16-fast`, the CPU path for cold experts (`--moe-cpu`), the MTP drafter (DFlash 2 is unaffected),
-64-row steps. Older builds refuse the int8 bake (`bits 8`); this build refuses a config that does not match its expert
+64-row steps. Older builds refuse the int8 bake (they stop at its `group_size -1`); this build refuses a config that does not match its expert
 files, a format version it does not know, expert files of mixed bakes, and `native/` packs of the other format.
 
 ### The bake, checked on the CPU

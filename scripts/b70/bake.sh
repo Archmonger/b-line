@@ -14,14 +14,15 @@
 #
 # BITS=8: the 8-bit experts option (docs/qwen4-quant.md "Q8 experts option"): experts int8, one scale per output row
 # (W8A16), everything else as above. Default OUT=$HOME/models/qwen4-35b-a3b-w8, output ~92 GB (~86 GiB). Needs two 32 GB
-# cards to serve (serve-2card.sh MODEL=<it>). PLE=DIR reuses an earlier bake's engram work folder (DIR/ple-int8-*).
+# cards to serve (serve-2card.sh MODEL=<it>). PLE=DIR reuses a finished earlier bake's engram work folder (DIR/ple-int8-*,
+# e.g. PLE=$HOME/models/qwen4-35b-a3b-w4.work/ple) instead of making it again; without PLE the table is always made anew.
 # THREADS=N caps the CPU threads of each step (default: every core).
 set -euo pipefail
 SRC=$(realpath -m "${SRC:?SRC = the downloaded Qwen/Qwen4-35B-A3B folder}")
 BITS=${BITS:-4}
 [ "$BITS" = 4 ] || [ "$BITS" = 8 ] || { echo "BITS=4 (int4 experts) or BITS=8 (int8 experts)" >&2; exit 1; }
 if [ "$BITS" = 8 ]; then OUT=$(realpath -m "${OUT:-$HOME/models/qwen4-35b-a3b-w8}"); else OUT=$(realpath -m "${OUT:-$HOME/models/qwen4-35b-a3b-w4}"); fi
-PLE=$(realpath -m "${PLE:-$OUT.work/ple}")
+if [ -n "${PLE:-}" ]; then PLE_REUSE=1; PLE=$(realpath -m "$PLE"); else PLE_REUSE=0; PLE="$OUT.work/ple"; fi
 T=()
 if [ -n "${THREADS:-}" ]; then T=(--threads "$THREADS"); fi
 B=${BUILD:-build}/xenithium-bake
@@ -31,7 +32,9 @@ I=${BUILD:-build}/xenithium-inspect
 # shellcheck disable=SC1091
 source scripts/oneapi-env.sh   # the bake tools need oneAPI's libdnnl.so.3
 
-if ! ls "$PLE"/ple-int8-*.safetensors > /dev/null 2>&1; then
+if [ "$PLE_REUSE" = 1 ]; then  # (an explicit PLE= only: a folder left by an interrupted run must not be taken by default)
+  ls "$PLE"/ple-int8-*.safetensors > /dev/null 2>&1 || { echo "PLE=$PLE holds no ple-int8-*.safetensors" >&2; exit 1; }
+else
   nice -n 19 "$B" ple --src "$SRC" --out "$PLE" "${T[@]}"        # engram table: 128 BF16 shards -> int8 rows (~19.7 GiB)
 fi
 nice -n 19 "$B" rtn --src "$SRC" --out "$OUT" --bits "$BITS" "${T[@]}"  # 40 layers x 256 experts: int4 g128 RTN, or int8 rows

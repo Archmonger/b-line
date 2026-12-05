@@ -543,6 +543,10 @@ int cmd_load(const Options &o) {
   }
   const auto mc = m::ModelConfig::load(o.model);
   const q38::Config cfg = q38::Config::parse(mc);
+  if (cfg.wfmt != q38::ExpertFormat::w4g128) {  // (its checks run the int4 W4A16 GEMM on the packed blobs)
+    std::fprintf(stderr, "load: int4 experts only for now; this checkpoint's experts are %s\n", q38::expert_format_name(cfg.wfmt));
+    return 2;
+  }
   const m::Checkpoint ck = m::Checkpoint::open(o.model);
   const auto lay = q38::ExpertLayout::of(cfg);
   const int E = cfg.experts, L = o.layer;
@@ -806,6 +810,7 @@ TpBlobCheck check_tp_blob(xenithium::Fabric &fab, size_t card, const xenithium::
   TpBlobCheck r;
   r.bytes = got.size();
   for (size_t i = 0; i < got.size(); ++i) r.differing += got[i] != want[i];
+  if (cfg.wfmt != xenithium::arch::qwen38::ExpertFormat::w4g128) return r;  // int8 rows: the bytes alone (check_expert runs the int4 GEMM)
   const CardAlloc d_full(fab, card, full.size());
   fab.compute(card).memcpy(d_full.ptr, full.data(), full.size()).wait();
   r.rel = check_expert(fab.compute(card), fab, card, ck, cfg, lay, layer, e, static_cast<const uint8_t *>(d_full.ptr));
@@ -836,6 +841,10 @@ int spot_check_experts(xenithium::Fabric &fab, const xenithium::model::Checkpoin
         const uint8_t *blob = store.blob(layer, *pick, &is_hot, c);
         const char *where = is_hot ? "hot, VRAM" : "cold, pinned host";
         if (!store.tp()) {
+          if (cfg.wfmt != xenithium::arch::qwen38::ExpertFormat::w4g128) {  // (the server runs int8 experts in the TP layout only)
+            std::printf("[SKIP] card %d layer %2d expert %3d (%s): EP blob check is int4 only\n", c, layer, *pick, where);
+            continue;
+          }
           const double rel = check_expert(fab.compute(c), fab, c, ck, cfg, store.layout(), layer, *pick, blob);
           const bool ok = rel <= kRelBound;
           rc |= !ok;
@@ -846,9 +855,13 @@ int spot_check_experts(xenithium::Fabric &fab, const xenithium::model::Checkpoin
         const TpBlobCheck r = check_tp_blob(fab, c, ck, cfg, store, layer, *pick, blob);
         const bool ok = r.differing == 0 && r.rel <= kRelBound;
         rc |= !ok;
-        std::printf("[%s] card %d layer %2d expert %3d (%s): stored TP blob == the packer's cut, %zu of %zu bytes differ; full blob W4A16 vs "
-                    "raw-tensor reference, rel err %.2e\n",
-                    ok ? "PASS" : "FAIL", c, layer, *pick, where, r.differing, r.bytes, r.rel);
+        if (cfg.wfmt != xenithium::arch::qwen38::ExpertFormat::w4g128)
+          std::printf("[%s] card %d layer %2d expert %3d (%s): stored TP blob == the packer's cut, %zu of %zu bytes differ (int8 rows: the bytes only)\n",
+                      ok ? "PASS" : "FAIL", c, layer, *pick, where, r.differing, r.bytes);
+        else
+          std::printf("[%s] card %d layer %2d expert %3d (%s): stored TP blob == the packer's cut, %zu of %zu bytes differ; full blob W4A16 vs "
+                      "raw-tensor reference, rel err %.2e\n",
+                      ok ? "PASS" : "FAIL", c, layer, *pick, where, r.differing, r.bytes, r.rel);
       }
     }
   return rc;

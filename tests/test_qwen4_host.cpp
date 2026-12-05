@@ -313,8 +313,8 @@ void write_config(const fs::path &d, const std::string &qc) {
   std::ofstream(d / "config.json") << cfg.substr(0, end) + qc;
 }
 // The trunk + PLE files, and every layer's experts in int8 rows (w8 true) or int4 GPTQ; `odd` (>= 0): that layer's file
-// carries no format in its metadata (a file from another bake).
-void write_files(const fs::path &d, bool int8, int odd = -1) {
+// carries `odd_meta` as its metadata instead (default none: a file from another bake).
+void write_files(const fs::path &d, bool int8, int odd = -1, const std::string &odd_meta = "") {
   const int L = 40, E = 256, H = 2048, I = 512;
   std::vector<T> trunk, ple;
   for (const auto &t : official_tensors()) {
@@ -350,9 +350,9 @@ void write_files(const fs::path &d, bool int8, int odd = -1) {
     }
     char n[48];
     std::snprintf(n, sizeof n, "experts-L%02d.safetensors", l);
-    const std::string meta = int8 && l != odd ? R"(,"xenithium_scheme":"w8row-sym-rtn","xenithium_expert_format":"w8r1")"
-                             : int8          ? ""
-                                             : R"(,"xenithium_scheme":"w4g128-sym-rtn")";
+    const std::string meta = l == odd ? odd_meta
+                             : int8   ? R"(,"xenithium_scheme":"w8row-sym-rtn","xenithium_expert_format":"w8r1")"
+                                      : R"(,"xenithium_scheme":"w4g128-sym-rtn")";
     sparse_shard(d / n, ex, meta);
   }
 }
@@ -461,10 +461,29 @@ void baked_w8() {
     w8::write_files(d4, false);
     auto pr = w8::problems(d4);
     expect(pr.size() == 1 && has(pr, "the config says int8 experts (w8r1) but the expert tensors are int4"), "w8 refusal: an int8 config on int4 files (" + joined(pr, 2) + ")");
+    // the expert store's own check (the server runs no validate()): the same mix-up named before any read or pack
+    {
+      const auto ck4 = m::Checkpoint::open(d4.string());
+      const std::string why = q38::check_expert_files(ck4, q38::ExpertFormat::w8r1);
+      expect(why.find("the config says int8 experts (w8r1) but the expert tensors are int4") != std::string::npos,
+             "w8 refusal: the expert store's file check names an int8 config on int4 files (" + why + ")");
+      expect(q38::check_expert_files(ck4, q38::ExpertFormat::w4g128).empty(), "w8: the file check passes int4 files under an int4 config");
+    }
     w8::write_config(d4, w8::kQc4);
     w8::write_files(d4, true);
     pr = w8::problems(d4);
     expect(pr.size() == 1 && has(pr, "the config says int4 experts (w4g128) but the expert tensors are int8"), "w8 refusal: an int4 config on int8 files (" + joined(pr, 2) + ")");
+    {
+      const auto ck8 = m::Checkpoint::open(d4.string());
+      const std::string why = q38::check_expert_files(ck8, q38::ExpertFormat::w4g128);
+      expect(why.find("the config says int4 experts (w4g128) but the expert tensors are int8") != std::string::npos,
+             "w8 refusal: the expert store's file check names an int4 config on int8 files (" + why + ")");
+    }
+    // an int4 bake with one layer's file claiming int8 rows in its metadata
+    w8::write_files(d4, false, 5, R"(,"xenithium_expert_format":"w8r1")");
+    pr = w8::problems(d4);
+    expect(has(pr, "experts-L05.safetensors: its metadata names expert format 'w8r1', the config int4"),
+           "w8 refusal: an int4 bake with a layer file naming w8r1 (" + joined(pr, 2) + ")");
     fs::remove_all(d4);
   }
   fs::remove_all(d);

@@ -86,6 +86,14 @@ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const mod
     return ck.at(expert_name(layer, expert, proj, part));
   };
   if (lay.fmt == ExpertFormat::w8r1) {  // int8 rows: the codes into pack_dense_i8's tiles, the fp32 row scales as they are
+    // (the server runs no validate(): the sizes are checked here, before the packer reads [n][k] codes and [n] scales)
+    for (const char *proj : {"gate_proj", "up_proj", "down_proj"}) {
+      const size_t n = proj[0] == 'd' ? static_cast<size_t>(H) : static_cast<size_t>(I), kk = proj[0] == 'd' ? static_cast<size_t>(I) : static_cast<size_t>(H);
+      const model::TensorInfo &q = t(proj, "weight"), &s = t(proj, "weight_scale");
+      if (q.dtype != model::DType::i8 || q.bytes != n * kk || s.dtype != model::DType::f32 || s.bytes != n * 4)
+        throw std::runtime_error(expert_name(layer, expert, proj, "weight") + ": not int8 rows of this model's shape (want weight I8 [" + std::to_string(n) + "][" +
+                                 std::to_string(kk) + "], weight_scale F32 [" + std::to_string(n) + "])");
+    }
     auto codes = [&](const char *proj) { return reinterpret_cast<const int8_t *>(buf.data(t(proj, "weight"))); };
     auto scales = [&](const char *proj) { return reinterpret_cast<const float *>(buf.data(t(proj, "weight_scale"))); };
     k::moe_w8_pack(codes("gate_proj"), codes("up_proj"), scales("gate_proj"), scales("up_proj"), codes("down_proj"), scales("down_proj"), H, I, out);
@@ -129,13 +137,22 @@ std::map<std::string, std::string> safetensors_metadata(const std::string &path)
 }
 
 std::string check_expert_files(const model::Checkpoint &ck, ExpertFormat fmt) {
-  // every shard that holds a layer's expert 0 (the bake writes one experts-LNN file per layer)
+  // every shard that holds a layer's expert 0 (the bake writes one experts-LNN file per layer). Both formats' tensor names
+  // are looked up, so a config copied onto the other format's files is named here (the reads would only miss its tensors).
+  const bool w8 = fmt == ExpertFormat::w8r1;
+  auto int8_rows = [&](int l) -> const model::TensorInfo * {
+    const model::TensorInfo *t = ck.find(expert_name(l, 0, "gate_proj", "weight"));
+    return t && t->dtype == model::DType::i8 ? t : nullptr;  // (a BF16 source's per-expert weight is not int8 rows)
+  };
+  auto int4 = [&](int l) { return ck.find(expert_name(l, 0, "gate_proj", "qweight")); };
   std::set<uint32_t> shards;
-  const char *probe = fmt == ExpertFormat::w8r1 ? "weight" : "qweight";
   for (int l = 0;; ++l) {
-    const model::TensorInfo *t = ck.find(expert_name(l, 0, "gate_proj", probe));
-    if (!t) break;
-    shards.insert(t->shard);
+    const model::TensorInfo *own = w8 ? int8_rows(l) : int4(l), *other = w8 ? int4(l) : int8_rows(l);
+    if (!own && !other) break;
+    if (!own)
+      return "layer " + std::to_string(l) + ": the config says " + (w8 ? "int8 experts (w8r1)" : "int4 experts (w4g128)") + " but the expert tensors are " +
+             (w8 ? "int4 (qweight / qzeros / scales)" : "int8 rows (weight / weight_scale)") + ": a config copied onto other files";
+    shards.insert(own->shard);
   }
   for (const uint32_t s : shards) {
     const model::ShardInfo &sh = ck.shards()[s];
