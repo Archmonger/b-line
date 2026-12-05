@@ -7,7 +7,8 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 W=$(realpath -m "${1:?WORKDIR}"); [ -n "$W" ] && [ "$W" != / ] || exit 2; mkdir -p "$W"
 # whatever this run started (fake servers, supervisors) is stopped on any exit; only processes that name this WORKDIR
-cleanup() { pkill -f -- "--key-file $W/" 2>/dev/null; pkill -f -- "$W/repo/scripts/bline-" 2>/dev/null; [ ! -f "$W/busy.pid" ] || kill "$(cat "$W/busy.pid")" 2>/dev/null; true; }
+cleanup() { pkill -f -- "--key-file $W/" 2>/dev/null; pkill -f -- "$W/repo/scripts/bline-" 2>/dev/null; [ ! -f "$W/busy.pid" ] || kill "$(cat "$W/busy.pid")" 2>/dev/null
+  [ ! -f "$W/holders.pid" ] || kill $(cat "$W/holders.pid") 2>/dev/null; true; }
 trap cleanup EXIT INT TERM
 PASS=0 FAIL=0
 # the installer runs from a scratch copy of the repo's scripts (it writes models/*.env and reads server.env in its repo)
@@ -28,15 +29,27 @@ inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status
     BLINE_KERNEL="${KERNEL:-7.0.0-44-generic}" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$PATH" ONEAPI_ROOT="${ONEAPI:-$D/oneapi}" \
     XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="${LIBS-libze_loader.so.1 level_zero/ze_api.h}" \
     BLINE_FAKE_DISK_GB="${DISK:-500}" BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT="${WAIT:-60}" FAKE_FAIL_BUILD="${FAILB:-}" FAKE_CRASH="$D/crash" \
-    FAKE_HF_FAIL="$D/hf-fail" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
+    FAKE_HF_FAIL="$D/hf-fail" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
+    XEN_ONEAPI="${XONE:-/nonexistent}" XEN_DNNL_ROOT="${XDNNL:-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
 }
-calls() { grep -c "^$1" "$D/calls.log" 2>/dev/null || true; }
+calls() { [ -f "$D/calls.log" ] || { echo 0; return; }; grep -c "^$1" "$D/calls.log" || true; }
 authfile() { ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$D/home/.bline/api-key")" > "$W/auth" ); echo "$W/auth"; }   # for the checks below
 probe_out() {  # probe_out "BDF..." : what xenithium-probe devices prints for these PCI addresses, in this order
   local i=0 a; echo "Level Zero API 1.13, $# device(s) after ZE_AFFINITY_MASK"; printf '%-4s %-34s %-13s %9s %5s %10s\n' dev name pci "VRAM GiB" EUs "clock MHz"
   for a in "$@"; do printf '%-4s %-34s %-13s %9.2f %5u %10u\n' $i "Intel(R) Graphics [0xe223]" "$a" 31.9 256 2800; i=$((i+1)); done
   i=0; for a in "$@"; do echo "card $i: pci id 0xe223: Arc Pro B70"; i=$((i+1)); done
   local j; for ((i = 0; i < $#; i++)); do for ((j = 0; j < $#; j++)); do [ $i = $j ] || echo "peer $i -> $j: ${PEER:-yes} (driver answer)"; done; done
+}
+probe_mask() {  # probe_mask BDF... : xenithium-probe devices for a machine whose Level Zero devices are BDF... in order,
+  # honouring ZE_AFFINITY_MASK (the masked devices, renumbered from 0); each call's mask is logged to $PROBE_LOG
+  local all=("$@") sel=() m x; echo "${ZE_AFFINITY_MASK:-all}" >> "$PROBE_LOG"
+  if [ -n "${ZE_AFFINITY_MASK:-}" ]; then IFS=, read -ra m <<<"$ZE_AFFINITY_MASK"; for x in $(printf '%s\n' "${m[@]}" | sort -n); do sel+=("${all[$x]}"); done
+  else sel=("${all[@]}"); fi
+  probe_out "${sel[@]}"
+}
+hold() {  # hold FILE [TAG] : a process that keeps FILE open (as a program keeps a card's render node open); pid in HP
+  if [ -n "${2:-}" ]; then ( export BLINE_TAG=$2; exec 3<"$1"; exec sleep 300 ) & else ( exec 3<"$1"; exec sleep 300 ) & fi
+  HP=$!; echo "$HP" >> "$W/holders.pid"; for _ in $(seq 1 30); do [ -e "/proc/$HP/fd/3" ] && break; sleep 0.1; done
 }
 BP=${BLINE_TEST_PORT:-28300}
 
@@ -331,6 +344,88 @@ chk "bline-ctl start with an empty key file: refused (a server must never run wi
 rm -f "$D/home/.bline/layout"; OUT=$(BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop 2>&1); RC=$?
 chk "bline-ctl stop without a layout: works from the pid files" bash -c "[ $RC = 0 ] && grep -q stopped <<<\"\$1\"" _ "$OUT"
 chk "the fake sudo was never asked for anything but tee into a fake machine" bash -c "! grep -rh '^sudo ' '$W'/*/calls.log 2>/dev/null | grep -qv '^sudo tee '"
+
+echo "== --pci, busy cards, --share-host, --no-serve, several --model-dir"
+machine pci4 4; inst --dry-run --port $BP --pci 05:00.0,0000:03:00.0
+chk "--pci: exactly the cards given, in that order (PCI places 2,0: one 2-card copy)" bash -c "grep -q 'using 2 of the 4 cards (--pci, in this order): 0000:05:00.0 0000:03:00.0' <<<\"\$1\" && grep -q 'copy1: card(s) 2,0  port $BP' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --port $BP --pci 06:00.0,04:00.0 --copies-of 1
+chk "--pci --copies-of 1: two 1-card copies on the given cards behind the router" bash -c "grep -q 'copy1: card(s) 3  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --port $BP --pci 09:00.0
+chk "--pci with an address that is not a B70 / B65: stops, names it" bash -c "[ $RC != 0 ] && grep -q -- '--pci 0000:09:00.0: no Arc Pro B70 / B65 at that address' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --pci c3
+chk "--pci with something that is not a PCI address: refused" bash -c "[ $RC = 2 ] && grep -q 'is not a PCI address' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --pci 03:00.0,03:00.0
+chk "--pci with a card twice: refused" bash -c "[ $RC = 2 ] && grep -q 'listed twice' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --pci 03:00.0 --cards 1
+chk "--pci with --cards: refused" bash -c "[ $RC = 2 ] && grep -q 'not both' <<<\"\$1\"" _ "$OUT"
+# render nodes (reverse PCI order): 03 -> renderD131, 04 -> 130, 05 -> 129, 06 -> 128
+RENDER=1 machine busy4 4; hold "$D/dev/dri/renderD130"; H1=$HP
+inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+chk "a card another program has open: stops in the checks, names the card and the pid, nothing fetched" bash -c "[ $RC != 0 ] && grep -q 'card(s) in use by another program: 0000:04:00.0 (pid $H1 sleep)' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
+inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0 --no-serve
+chk "--no-serve: a busy card is only warned about; steps 1-5 run; nothing is started" bash -c "[ $RC = 0 ] && grep -q 'it has to be sorted out before you serve' <<<\"\$1\" && grep -q 'Stopped before serving (--no-serve)' <<<\"\$1\" && grep -qx done:bake '$D/home/.bline/state' && ! grep -q '^serve-' '$D/calls.log' && [ ! -e '$D/home/.bline/layout' ]" _ "$OUT"
+chk "--no-serve: built, model found or fetched, baked (one call each)" bash -c "[ '$(calls build)' = 1 ] && [ '$(calls bake)' = 1 ] && [ '$(calls get-neo)' = 1 ]"
+inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+chk "serving while the card is still busy: stops again" bash -c "[ $RC != 0 ] && grep -q 'in use by another program' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
+kill "$H1"; wait "$H1" 2>/dev/null
+inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+chk "card free again: serves on the given cards, nothing built or baked again" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=1,2 PORT=$((BP+90)) ' '$D/calls.log' && [ '$(calls build)' = 1 ] && [ '$(calls bake)' = 1 ] && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "the layout names each copy's render nodes" grep -qxF "copy copy1 1,2 $((BP+90)) $D/dev/dri/renderD130,$D/dev/dri/renderD129" "$D/home/.bline/layout"
+hold "$D/dev/dri/renderD130" "$D/home/.bline:copy1"; inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+chk "a card open in one of our own copies is not 'busy' (rerun with the copies up)" bash -c "[ $RC = 0 ] && ! grep -q 'in use by another program' <<<\"\$1\"" _ "$OUT"
+kill "$HP"; BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# another program on another card: needs --share-host
+hold "$D/dev/dri/renderD128"; H2=$HP
+inst --yes --port $((BP+92)) --pci 04:00.0,05:00.0
+chk "another program on another card, no --share-host: stops and points to --share-host" bash -c "[ $RC != 0 ] && grep -q 'other GPU programs run on this machine (pid $H2 (sleep))' <<<\"\$1\" && grep -q 'pass --share-host' <<<\"\$1\"" _ "$OUT"
+inst --yes --port $((BP+92)) --pci 04:00.0,05:00.0 --share-host
+chk "--share-host: warned (what is shared, what can happen), serves on its own cards" bash -c "[ $RC = 0 ] && grep -q -- '--share-host: other GPU programs run on this machine (pid $H2 (sleep))' <<<\"\$1\" && grep -q 'a card or PCIe fault can stop every program' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "--share-host: the single copy starts with XEN_OTHER_SERVER_OK=1, the layout says share_host=1" bash -c "tail -n 1 '$D/calls.log' | grep -q '^serve-2card CARDS=1,2 PORT=$((BP+92)) .* OK=1 ' && grep -qx share_host=1 '$D/home/.bline/layout'"
+CTLB="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=0 BLINE_QUICK_DEATH=2 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
+$CTLB stop >/dev/null 2>&1; hold "$D/dev/dri/renderD129"; H3=$HP; $CTLB start >/dev/null 2>&1
+for _ in $(seq 1 10); do grep -q 'copy1 not started' "$D/home/.bline/logs/supervisor.log" 2>/dev/null && break; sleep 0.5; done
+chk "bline-ctl: a copy is not started while another program has its card open (supervisor log names the pid)" bash -c "grep -q 'copy1 not started: its card(s) are open in another program (pid $H3 sleep' '$D/home/.bline/logs/supervisor.log' && ! curl -fsS -m 2 http://127.0.0.1:$((BP+92))/health"
+$CTLB stop >/dev/null 2>&1; kill "$H2" "$H3" 2>/dev/null
+# a xenithium-server B-Line did not start (a process named xenithium-serve)
+machine xs 3; mkdir -p "$W/xs-bin"; cp "$(command -v sleep)" "$W/xs-bin/xenithium-serve"; "$W/xs-bin/xenithium-serve" 300 & XS=$!; echo "$XS" >> "$W/holders.pid"; sleep 0.3
+inst --yes --port $((BP+94))
+chk "another xenithium-server, no --share-host: stops before anything" bash -c "[ $RC != 0 ] && grep -q 'other GPU programs run on this machine (pid $XS (xenithium-serve))' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
+inst --yes --port $((BP+94)) --share-host
+chk "another xenithium-server with --share-host: both copies start with XEN_OTHER_SERVER_OK=1" bash -c "[ $RC = 0 ] && grep '^serve-2card CARDS=0,1 ' '$D/calls.log' | grep -q ' OK=1 ' && grep '^serve-1card CARD=2 ' '$D/calls.log' | grep -q ' OK=1 '" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1; kill "$XS" 2>/dev/null
+# --no-serve: a busy port is a warning
+machine nsp 1; ( python3 -I -m http.server $BP --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > "$W/busy.pid" )
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$BP") 2>/dev/null && break; sleep 0.1; done; inst --yes --no-serve --port $BP
+chk "--no-serve: a busy port is only warned about" bash -c "[ $RC = 0 ] && grep -q 'port(s) $BP already in use' <<<\"\$1\" && grep -q 'Stopped before serving' <<<\"\$1\"" _ "$OUT"
+kill "$(cat "$W/busy.pid")" 2>/dev/null; rm -f "$W/busy.pid"
+# --model-dir more than once
+machine md2 2; mkdir -p "$D/home/a" "$D/home/b"
+( cd "$D/home/a"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B --local-dir bf ); ( cd "$D/home/b"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B-Dflash2 --local-dir dr )
+inst --dry-run --port $BP --model-dir "$D/home/a" --model-dir "$D/home/b"
+chk "--model-dir twice: the source in one folder, the drafter in the other, no download" bash -c "grep -q 'BF16 source found: $D/home/a/bf' <<<\"\$1\" && grep -q 'drafter: found $D/home/b/dr' <<<\"\$1\" && ! grep -q 'will download' <<<\"\$1\"" _ "$OUT"
+# --pci: the probe looks at the chosen cards only when the PCI order guess holds; else at every card
+machine pm 4; PROBE_LOG=$D/probe.log
+BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst --yes --port $((BP+96)) --pci 06:00.0,04:00.0
+chk "--pci: probe run with ZE_AFFINITY_MASK=1,3 only (the other cards not opened), copy on Level Zero 3,1" bash -c "[ $RC = 0 ] && [ \"\$(cat '$PROBE_LOG')\" = 1,3 ] && grep -q '^serve-2card CARDS=3,1 PORT=$((BP+96)) ' '$D/calls.log' && grep -q 'the other cards were not opened' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine pm2 4; PROBE_LOG=$D/probe.log
+BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:00:02.0 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst --yes --port $((BP+96)) --pci 06:00.0,04:00.0
+chk "--pci with an iGPU first in Level Zero: the masked guess is caught, every card asked, copy on 4,2" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '1,3 all' ] && grep -q '^serve-2card CARDS=4,2 PORT=$((BP+96)) ' '$D/calls.log' && grep -q 'asking about every card' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# a oneAPI in a conda environment (bin/icpx, lib/libdnnl.so, no oneDNN headers): XEN_ONEAPI finds it, XEN_DNNL_ROOT the headers
+machine cond 1; mkdir -p "$D/conda/bin" "$D/conda/lib" "$D/dnnl/lib" "$D/dnnl/include/oneapi/dnnl"
+cp "$D/oneapi/compiler/2026.2.0/bin/icpx" "$D/conda/bin/icpx"; : > "$D/conda/lib/libdnnl.so"; : > "$D/dnnl/lib/libdnnl.so"; : > "$D/dnnl/include/oneapi/dnnl/dnnl.hpp"
+ONEAPI=$W/empty-oneapi XONE=$D/conda inst --yes --port $((BP+98))
+chk "oneAPI via XEN_ONEAPI=<conda env>: found; oneDNN without headers stops before the build, names XEN_DNNL_ROOT" bash -c "[ $RC != 0 ] && grep -q 'oneAPI 2026.2 found' <<<\"\$1\" && grep -q 'has libdnnl.so but not its headers' <<<\"\$1\" && grep -q XEN_DNNL_ROOT <<<\"\$1\" && [ '$(calls build)' = 0 ]" _ "$OUT"
+ONEAPI=$W/empty-oneapi XONE=$D/conda XDNNL=$D/dnnl inst --yes --port $((BP+98))
+chk "...with XEN_DNNL_ROOT: builds and serves; the layout keeps both for later starts" bash -c "[ $RC = 0 ] && grep -q 'oneDNN found ($D/dnnl/lib' <<<\"\$1\" && grep -qxF 'xen_oneapi=$D/conda' '$D/home/.bline/layout' && grep -qxF 'xen_dnnl_root=$D/dnnl' '$D/home/.bline/layout'" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# bline-ctl stop with BLINE_STOP_KILL=0: a copy that ignores SIGTERM is reported, never killed
+machine nk 1; inst --yes --port $((BP+99)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+( export BLINE_TAG="$D/home/.bline:copy1"; trap '' TERM; exec setsid sleep 300 ) & TP=$!; echo "$TP" >> "$W/holders.pid"; echo "$TP" > "$D/home/.bline/run/copy1.pid"; sleep 0.3
+OUT=$(BLINE_HOME=$D/home/.bline BLINE_STOP_WAIT=2 BLINE_STOP_KILL=0 "$RR/scripts/bline-ctl.sh" stop 2>&1); RC=$?
+chk "bline-ctl stop, BLINE_STOP_KILL=0: a copy that outlives SIGTERM is named, not killed, exit 1" bash -c "[ $RC = 1 ] && grep -q 'copy1 (pid $TP) still runs 2 s after SIGTERM; not killed' <<<\"\$1\" && kill -0 $TP" _ "$OUT"
+kill -9 "$TP" 2>/dev/null; wait "$TP" 2>/dev/null
 
 echo
 echo "$PASS passed, $FAIL failed"

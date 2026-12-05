@@ -29,8 +29,8 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 
 | # | Step | What it does | Needs |
 |---|---|---|---|
-| 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, disk (a download that stopped half way counts what it has), Docker or host mode, a `xenithium-server` B-Line did not start, free ports. Every miss gets a plain explanation. | nothing changed |
-| 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout); if missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
+| 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, disk (a download that stopped half way counts what it has), Docker or host mode, free cards (no other program has their render node open), other GPU programs on the machine (a `xenithium-server` B-Line did not start, or any program with another card open: a stop unless `--share-host`), free ports. Every miss gets a plain explanation. | nothing changed |
+| 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout, or the folder `XEN_ONEAPI` names: an umbrella folder, or a conda / pip environment with `bin/icpx` and `lib/`); oneDNN's library and its headers are checked too (a conda environment often has `libdnnl.so` without the headers: point `XEN_DNNL_ROOT` at a oneDNN 3.13 install). If oneAPI is missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
 | 4 | model | Finds model files by content (see `--model-dir`), else downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and the drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) with the `hf` command. Downloads resume; every weight file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
 | 5 | bake | `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk. It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
@@ -49,18 +49,43 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
+| `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
 | `--copies-of 1\|2` | with 2 or more cards: copies of 2 cards (default) or of 1 card |
-| `--model-dir PATH` | use files already on disk. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake (`quantization_config` with `xenithium_bake`, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are never deleted. |
+| `--model-dir PATH` | use files already on disk; give it more than once for files in several places. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake (`quantization_config` with `xenithium_bake`, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are only read: never written into, never deleted. |
 | `--models-dir PATH` | where downloads and the baked model go: `PATH/src`, `PATH/qwen4-35b-a3b-w4` (default `~/models-src`, `~/models/qwen4-35b-a3b-w4`) |
 | `--port N` | the port you use (default 8000) |
 | `--host ADDR` | IPv4 listen address (default `127.0.0.1`; `0.0.0.0` opens it to the network, the key is then your only guard) |
+| `--share-host` | other GPU programs (another `xenithium-server`, vLLM, ...) run on other cards of this machine: run beside them on B-Line's own cards. Off by default: without it the installer stops when it sees them. |
+| `--no-serve` | stop after step 5 (checks, runtime, build, model, bake): nothing is started. Busy cards and ports are only warned about, so the long steps can run while the cards still serve something else. Run again without it to serve. |
 | `--force` | run the driver and build steps again (the model files and the bake are found by content) |
 | `--uninstall` | stop the servers and remove only what the installer added (see below) |
 | `--purge-models` | with `--uninstall`: also delete model files the installer downloaded or baked |
 
 Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/bline`; not your home folder itself),
-`NEO_DIR`, `ZE_LOADER_DIR`, `XEN_ONEAPI` / `ONEAPI_ROOT` as in the cookbook, `BLINE_SPILL_GIB` (the KV spill cap per copy
-in GiB, or `off`).
+`NEO_DIR`, `ZE_LOADER_DIR`, `XEN_ONEAPI` / `ONEAPI_ROOT`, `XEN_DNNL_ROOT` as in the cookbook (`XEN_ONEAPI` and
+`XEN_DNNL_ROOT` are kept in the layout, so the copies get them also when `bline-ctl.sh` starts them from another shell),
+`JOBS` (parallel build jobs, default all cores), `BLINE_SPILL_GIB` (the KV spill cap per copy in GiB, or `off`).
+
+## Beside other servers (`--pci`, `--share-host`, `--no-serve`)
+
+By default the installer wants the machine to itself. On a machine where other programs already use some of the cards:
+
+```bash
+scripts/install.sh --pci c3:00.0,cf:00.0 --share-host --no-serve   # checks, driver, build, model, bake; starts nothing
+scripts/install.sh --pci c3:00.0,cf:00.0 --share-host              # later, with those two cards free: serve
+```
+
+- `--pci` takes exactly the cards named, in that order (pairs for 2-card copies are made in that order). Their Level
+  Zero numbers are guessed from their place among the B70 / B65 cards in PCI order and checked with
+  `xenithium-probe devices` run with `ZE_AFFINITY_MASK` set to the guess, so the probe does not open the other cards.
+  Only when the guess is wrong (another Intel GPU is seen by Level Zero too) does it ask about every card.
+- A card is busy when a process has its render node (`/dev/dri/renderD*`, from `/sys/bus/pci/devices/<address>/drm/`)
+  open; B-Line's own copies do not count. A busy card stops the install (a warning with `--no-serve`). Processes of other
+  users cannot be seen without root.
+- `--share-host` allows other GPU programs on the other cards, with a warning: they share the host's CPU, RAM, disk and
+  PCIe with B-Line, so speeds can be lower than ours (measured on machines to themselves), and a card or PCIe fault can
+  stop every program on the machine. Every copy starts with `XEN_OTHER_SERVER_OK=1`, and `bline-ctl.sh` does not start
+  (or restart) a copy while another program has one of its cards open.
 
 ## How the cards are used
 
@@ -127,6 +152,9 @@ scripts/bline-ctl.sh logs [copy1|router|supervisor]
 scripts/bline-ctl.sh unit          # prints an optional systemd --user unit
 ```
 
+`stop` sends SIGTERM and waits `BLINE_STOP_WAIT` seconds (default 30) before SIGKILL; with `BLINE_STOP_KILL=0` it never
+sends SIGKILL, names what still runs and exits 1.
+
 `start` runs a small supervisor (a shell loop, your user, no system service). It starts the copies one after the other
 (they all write `models/qwen4-35b-a3b.env` at start) and restarts any copy or the router that dies. A copy that dies
 within 2 minutes of its start is tried again after a pause that grows from 15 s to 5 minutes (its log says why). It does
@@ -181,6 +209,7 @@ Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more tha
 ## Tests
 
 `tests/install/test-install.sh WORKDIR` (fake machines for 1, 2, 3, 5, 8 and 12 cards, resume after a failed step,
-restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall) and
+restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
+`--pci`, busy cards and other programs with and without `--share-host`, `--no-serve`, a conda oneAPI) and
 `python3 -I tests/install/test-router.py` (the router against fake backends).
 They run on any Linux host: no GPU, no downloads, no sudo.

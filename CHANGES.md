@@ -166,5 +166,10 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   (Python 3 standard library; one port, one API key, least-busy copy, same conversation to the same copy, health checks,
   429 when full); `scripts/bline-ctl.sh` starts, stops and restarts them. `scripts/data/*.sha256` list the pinned model
   files. New files; no engine code changed. Tests: `tests/install/` (fakes, host only).
+  Later: `--pci LIST` (exact cards by PCI address; Level Zero numbers checked with a masked `xenithium-probe`),
+  `--share-host` (beside other GPU programs on other cards; off by default, with a warning), `--no-serve` (steps 1-5
+  only), `--model-dir` more than once; a card another program has open (its render node) is refused, also by
+  `bline-ctl.sh` before it starts a copy; `BLINE_STOP_KILL=0` (stop never sends SIGKILL); a check for oneDNN's headers
+  before the build; `XEN_ONEAPI` may name a conda / pip oneAPI environment (`scripts/oneapi-env.sh`).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.

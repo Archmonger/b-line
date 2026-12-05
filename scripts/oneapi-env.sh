@@ -6,12 +6,17 @@
 # (unset = oneAPI's). Its lib dir goes FIRST in LD_LIBRARY_PATH: the binaries' RUNPATH yields to it, and oneapi-vars.sh
 # puts oneAPI's libdnnl.so.3 (same soname) there. Changing it: delete build/CMakeCache.txt and rebuild.
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md):
-# a component-layout install with neither the umbrella dir nor setvars.sh falls back to compiler/2026.2*|latest.
+# a component-layout install with neither the umbrella dir nor setvars.sh falls back to compiler/2026.2*|latest; an
+# XEN_ONEAPI folder with bin/icpx and lib/ but no oneapi-vars.sh (a conda or pip environment) is put on PATH /
+# LD_LIBRARY_PATH as it is (such an environment often has libdnnl.so without its headers: XEN_DNNL_ROOT then).
 case $- in *u*) _xen_nounset=1; set +u ;; *) _xen_nounset=0 ;; esac  # oneapi-vars.sh reads unset variables
 _xen_oneapi=${XEN_ONEAPI:-/opt/intel/oneapi/2026.2}
 _xen_dnnl=${XEN_DNNL_ROOT:-}
 if [ -f "$_xen_oneapi/oneapi-vars.sh" ]; then
   . "$_xen_oneapi/oneapi-vars.sh" --force >/dev/null 2>&1
+elif [ -n "${XEN_ONEAPI:-}" ] && [ -x "$XEN_ONEAPI/bin/icpx" ] && [ -d "$XEN_ONEAPI/lib" ]; then
+  export PATH=$XEN_ONEAPI/bin${PATH:+:$PATH}
+  export LD_LIBRARY_PATH=$XEN_ONEAPI/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 elif [ -f /opt/intel/oneapi/setvars.sh ]; then
   # component layout without the versioned umbrella dir (apt packages alone, e.g. the Docker image): each component's
   # newest version
