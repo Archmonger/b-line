@@ -180,6 +180,9 @@ def sticky_key(path, body):
 def make_handler(pool, key, args):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # TCP_NODELAY towards the client: a stream is many small writes, and Nagle's algorithm held some of them back
+        # (measured on two B70 copies: 1 user 296 tok/s through the router without it, 333 with it = the copy itself)
+        disable_nagle_algorithm = True
         server_version = "bline-router"
         sys_version = ""
         timeout = args.client_timeout   # a client that stops sending or reading for this long is dropped

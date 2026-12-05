@@ -434,6 +434,20 @@ pid=$(cat "$D/home/.bline/run/copy1.pid"); kill -9 -- "-$pid" 2>/dev/null || kil
 for _ in $(seq 1 30); do [ "$(grep -c 'started copy1' "$D/home/.bline/logs/supervisor.log")" = 2 ] && break; sleep 0.5; done; t1=$(date +%s)
 chk "BLINE_RETRY_MIN=4: a copy that died after running is started again only after 4 s, and says why" bash -c "grep -q 'copy1 is down (next try in 4s: BLINE_RETRY_MIN' '$D/home/.bline/logs/supervisor.log' && [ $((t1 - t0)) -ge 3 ] && [ \$(grep -c 'started copy1' '$D/home/.bline/logs/supervisor.log') = 2 ]"
 $CTLR stop >/dev/null 2>&1
+# BLINE_STAGGER: a pause between two copy starts, none after the last one (the router starts right after it; it used to
+# wait one more stagger, and the installer's 30 s wait for the router ran out with BLINE_STAGGER=60)
+machine stg 2; inst --yes --port $((BP+100)) --copies-of 1
+chk "first run: no 'stop what an earlier run started' (nothing ran before)" bash -c "[ $RC = 0 ] && ! grep -q 'stop what an earlier run started' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+CTLS="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=3 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
+rm -f "$D/home/.bline/logs/supervisor.log"; $CTLS start >/dev/null 2>&1
+for _ in $(seq 1 30); do grep -q 'started router' "$D/home/.bline/logs/supervisor.log" 2>/dev/null && break; sleep 0.5; done
+st() { local l; l=$(grep -m1 "started $1" "$D/home/.bline/logs/supervisor.log" 2>/dev/null | cut -c1-19); [ -n "$l" ] && date -d "$l" +%s || echo 0; }
+t1=$(st copy1); t2=$(st copy2); t3=$(st router)
+chk "BLINE_STAGGER=3: copy2 starts >= 3 s after copy1, the router at once after copy2" bash -c "[ $t1 -gt 0 ] && [ $((t2 - t1)) -ge 3 ] && [ $t3 -gt 0 ] && [ $((t3 - t2)) -le 1 ]"
+inst --yes --port $((BP+100)) --copies-of 1
+chk "rerun while serving: not restarted, router smoke test passes" bash -c "[ $RC = 0 ] && grep -q 'already serving with this layout' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+$CTLS stop >/dev/null 2>&1
 
 echo
 echo "$PASS passed, $FAIL failed"

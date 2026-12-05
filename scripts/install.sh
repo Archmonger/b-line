@@ -916,7 +916,7 @@ else
     skip "already serving with this layout, every copy healthy: not restarted ($CTL restart restarts them)"
   else
     # stop what runs (the old layout's copies and router) before the new layout replaces it
-    if [ -d "$BLINE_HOME/run" ]; then plan "stop what an earlier run started (it restarts with the layout below)"; BLINE_HOME=$BLINE_HOME "$CTL" stop; fi
+    if compgen -G "$BLINE_HOME/run/*.pid" >/dev/null; then plan "stop what an earlier run started (it restarts with the layout below)"; BLINE_HOME=$BLINE_HOME "$CTL" stop; fi
     mv "$BLINE_HOME/layout.new" "$BLINE_HOME/layout"
     plan "start the servers"; BLINE_HOME=$BLINE_HOME "$CTL" start
   fi

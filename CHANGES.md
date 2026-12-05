@@ -172,5 +172,8 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   `bline-ctl.sh` before it starts a copy; `BLINE_STOP_KILL=0` (stop never sends SIGKILL), `BLINE_RETRY_MIN` (a
   minimum pause before a copy is started again); a check for oneDNN's headers
   before the build; `XEN_ONEAPI` may name a conda / pip oneAPI environment (`scripts/oneapi-env.sh`).
+  After the first run on real cards: the router turns Nagle off towards the client (TCP_NODELAY; one streaming user
+  was 11 % slower through it: 296 vs 333 tok/s), and `bline-ctl.sh` waits `BLINE_STAGGER` only between copy starts, no
+  longer after the last one (with `BLINE_STAGGER=60` the router came up after the installer's 30 s wait for it).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.

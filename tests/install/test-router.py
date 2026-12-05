@@ -71,6 +71,12 @@ def cleanup():
 
 
 try:
+    # 0 the handler turns Nagle off towards the client (small stream writes were held back: 1 user 296 -> 333 tok/s)
+    import importlib.util, types
+    sys.dont_write_bytecode = True   # no scripts/__pycache__ left in the tree
+    spec = importlib.util.spec_from_file_location("bline_router", ROUTER); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    H = mod.make_handler(None, KEY, types.SimpleNamespace(client_timeout=1))
+    check("router handler sets TCP_NODELAY (disable_nagle_algorithm)", getattr(H, "disable_nagle_algorithm", False) is True)
     # 1 non-stream passthrough + 2 key check + 8 /v1/models
     bp = [backend("b%d" % i) for i in range(3)]
     ports = [p for p, _ in bp]

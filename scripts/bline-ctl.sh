@@ -133,7 +133,7 @@ supervise() {
   [ "${BLINE_TAG:-}" = "$BLINE_HOME:supervisor" ] || exec env BLINE_TAG="$BLINE_HOME:supervisor" "$0" supervise
   echo $$ > "$RUN/supervisor.pid"
   trap 'exit 0' TERM INT
-  local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} retry_min=${BLINE_RETRY_MIN:-0} c name cards port nodes now d f why
+  local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} retry_min=${BLINE_RETRY_MIN:-0} c name cards port nodes now d f why last=0 w
   [[ $retry_min =~ ^[0-9]+$ ]] || retry_min=0
   declare -A started=() fails=() next=()
   log "supervisor up (pid $$)"
@@ -154,11 +154,14 @@ supervise() {
         log "$name is down$why"
       fi
       [ "${next[$name]:-0}" -le "$now" ] || continue
+      # BLINE_STAGGER seconds between two starts (the serve scripts all write models/qwen4-35b-a3b.env at their start).
+      # Only before the next start, not after the last one: the router below is not held back by it.
+      w=$(( last + stagger - $(date +%s) )); [ "$w" -le 0 ] || sleep "$w"
+      now=$(date +%s)
       next[$name]=
       started[$name]=$now
       start_copy "$name" "$cards" "$port" "$nodes"
-      # a pause after each start: the serve scripts all write models/qwen4-35b-a3b.env at their start
-      sleep "$stagger"
+      last=$now
     done
     if [ -n "$ROUTER_PORT" ] && ! alive router; then start_router; fi
     sleep "$tick"
