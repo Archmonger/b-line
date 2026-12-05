@@ -42,5 +42,6 @@ for f in root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1 root/usr/lib/x86_64-
          root/usr/lib/x86_64-linux-gnu/libigdgmm.so.12 root/usr/local/lib/libigc.so.2 root/usr/bin/ocloc-26.44.1; do
   [ -e "$NEO_DIR/$f" ] || { echo "missing $NEO_DIR/$f" >&2; exit 1; }
 done
-echo "unpacked into $NEO_DIR (not installed). Next: export NEO_DIR=$NEO_DIR; source $HERE/env-neo.sh"
-[ "$NEO_DIR" = "$HOME/neo-26.44.40734.8" ] || echo "not the default folder: export NEO_DIR=$NEO_DIR (export, not a plain NEO_DIR=... line) in every shell that builds or serves"
+printf 'unpacked into %s (not installed). Next: export NEO_DIR=%q; source %q/env-neo.sh\n' "$NEO_DIR" "$NEO_DIR" "$HERE"
+[ "$NEO_DIR" = "$(realpath -m "$HOME/neo-26.44.40734.8")" ] ||
+  printf 'not the default folder: export NEO_DIR=%q (export, not a plain NEO_DIR=... line) in every shell that builds or serves\n' "$NEO_DIR"

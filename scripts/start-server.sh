@@ -279,7 +279,8 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$XEN_PORT") 2>/dev/null; then
   echo "start-server: port $XEN_PORT is in use" >&2
   exit 1
 fi
-# other containers that can reach the cards (privileged, a /dev/dri device or bind mount) hold them; this project's own
+# other containers that can reach the cards (privileged, a /dev/dri device, a device rule for the cards, an Intel CDI
+# device, a bind mount of /dev or /dev/dri: scripts/container-check.sh) hold them; this project's own
 # (label org.xenithium, docker/Dockerfile) share the host's process table, so a server in one was caught by the check
 # above. Containers that map no card (CPU-only services) are fine. XEN_OTHER_CONTAINERS_OK=1 skips the check.
 # shellcheck disable=SC1091
