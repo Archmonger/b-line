@@ -17,6 +17,20 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-05: chat-calibrated experts measured on the cards; not adopted
+
+- What changed: nothing in the live build. We re-did the chat calibration of the rotated group-128 experts with
+  Qwen4's own tokenizer (the first attempt had used another model's token ids) and also fixed a leak where some
+  held-out windows overlapped the calibration text.
+- Measured on: 2 x Arc Pro B70, the live build and flags, only the expert weights swapped; quality on our question bank
+  (105 x 3) and coding set (36 x 3), temperature 0.6, effort high raised to xhigh.
+- Result: KL vs BF16 on held-out chat, assistant tokens: 0.052 (live) -> 0.033 (-37 %), same top token 89.9 % ->
+  92.3 %. On the cards: bank 254 -> 253 of 315, code 88 -> 91 of 108 (both within run-to-run noise), one user
+  443 -> 426 tok/s, 16 users 1,133 -> 966 tok/s total. Lower error did not turn into more right answers, so it is
+  not used. The calibrated weights are fitted to private chats and are not published.
+- Raw logs: not published.
+- Replaces: the "being re-done" note in docs/qwen4-quant.md.
+
 ## 2026-12-04: the prompt-read switches are now in this repository
 
 - What changed: the engine code of the two-card prompt-read switches in the two entries below (all off by default in
