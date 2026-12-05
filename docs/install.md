@@ -12,9 +12,21 @@ installer downloads it from their page to your disk and never re-hosts it. Qwen4
 **Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`). Steps 1-5
 ran for real on a 12-card box that serves other models on its other cards (`--pci` two cards, `--share-host`,
 `--no-serve`, existing model files with `--model-dir`): checks 3 s, driver download and unpack 4 s, build with the host
-tests 9.5 minutes (16 jobs), model and drafter found and checked in 1 s. Serving (steps 6-7) has not yet been run on
-real cards. The cookbook's manual
-steps are what we measured; this script is the same steps in order.
+tests 9.5 minutes (16 jobs), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same two cards:
+- One 2-card copy answered `/health` 26 s after its start. The smoke test passed, and a request without the key got
+  401. Greedy output was identical to our hand-started server on 3 prompts. Speed matched the cookbook: 1 user 438 and
+  421 tok/s (cookbook 443), 4 users 767 (786), 16 users 1,077 (1,122). The copy ran at the lowest CPU priority on 30
+  host threads.
+- `--copies-of 1` started two 1-card copies behind the router. Each conversation stayed on one copy. After a `kill -9`
+  of one copy, the router kept answering: 275 of 276 requests got 200, and the one sent into the dying copy got 502 (by
+  design, a request a copy already took is never sent twice). The supervisor started the copy again after
+  `BLINE_RETRY_MIN`.
+- Speed through the router: 1 user 333 tok/s (the same as one copy on its own), 16 users 1,217-1,255, 32 users
+  1,557-1,570 (the estimate below said about 1,550).
+- `--uninstall` removed only what the installer had added. The model folders kept every file with the same size and
+  time, and the files of the other server already on the box were unchanged.
+
+The cookbook's manual steps are what we measured; this script is the same steps in order.
 
 ```bash
 git clone https://github.com/nxtlvlyt/b-line && cd b-line
@@ -108,7 +120,7 @@ by default half the free disk at `BLINE_HOME`, shared by the copies, at most 64 
 | Cards | Default: copies of 2 | Total at 16 users, estimate | With `--copies-of 1` | Total at 16 users, estimate |
 |---:|---|---:|---|---:|
 | 1 | one 1-card copy (measured) | 773 | same | 773 |
-| 2 | one 2-card copy (measured) | 1,122 | 2 x 1 card | about 1,550 |
+| 2 | one 2-card copy (measured) | 1,122 | 2 x 1 card | 1,557-1,570 (measured once) |
 | 3 | 2 + 1 | about 1,900 | 3 x 1 | about 2,320 |
 | 4 | 2 x 2 | about 2,240 | 4 x 1 | about 3,090 |
 | 5 | 2 + 2 + 1 | about 3,020 | 5 x 1 | about 3,870 |
@@ -116,9 +128,10 @@ by default half the free disk at `BLINE_HOME`, shared by the copies, at most 64 
 | 7 | 3 x 2 + 1 | about 4,140 | 7 x 1 | about 5,410 |
 | 8 | 4 x 2 | about 4,490 | 8 x 1 | about 6,180 |
 
-**Every "about" number is an estimate, not a measurement** (2 cards as 2 x 1, and every row from 3 cards on). They are
+**Every "about" number is an estimate, not a measurement** (every row from 3 cards on). They are
 the number of copies times the 16-user total we measured for one copy (1,122 for 2 cards, 773 for 1 card), ignoring the router, the host CPU and RAM bandwidth that the copies
-share, and the PCIe topology. We have not run any multi-copy layout yet. One user keeps 443 tok/s on a 2-card copy and
+share, and the PCIe topology. The only multi-copy layout we have run is 2 x 1 card (16 users per copy, through the
+router; the Status section above). The estimate for it was about 1,550. One user keeps 443 tok/s on a 2-card copy and
 334 on a 1-card copy (measured on single copies); more copies add users, not speed for one user. 2-card copies fit best
 on cards that sit on the same PCIe switch or CPU; the installer pairs cards in PCI order and does not know your wiring.
 We also want to measure 4 cards as 2 x 2 against one 4-card server (today the engine refuses Qwen4 on 4 cards; see the
