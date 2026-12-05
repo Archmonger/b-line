@@ -19,20 +19,30 @@ elif [ -f /opt/intel/oneapi/setvars.sh ]; then
 fi
 if ! command -v icpx >/dev/null 2>&1; then
   # last resort: the component layout's compiler dir (newest 2026.2*, else latest) and its dnnl, put on PATH / LD_LIBRARY_PATH
+  # (plain sh, as the rest of this file: no compgen or process substitution)
   _xen_root=${ONEAPI_ROOT:-/opt/intel/oneapi}
-  for _xen_c in $(compgen -G "$_xen_root/compiler/2026.2*" | sort -r) "$_xen_root/compiler/latest"; do
-    if [ -x "$_xen_c/bin/icpx" ]; then
-      export PATH=$_xen_c/bin${PATH:+:$PATH}
-      export LD_LIBRARY_PATH=$_xen_c/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-      for _xen_d in $(compgen -G "$_xen_root/dnnl/2026.2*" | sort -r) "$_xen_root/dnnl/latest"; do
-        [ -f "$_xen_d/lib/libdnnl.so" ] || continue
-        export DNNLROOT=$_xen_d LD_LIBRARY_PATH=$_xen_d/lib:$LD_LIBRARY_PATH CPATH=$_xen_d/include${CPATH:+:$CPATH}
-        break
-      done
+  _xen_cv=$({ command ls -1 "$_xen_root/compiler" 2>/dev/null | command grep '^2026\.2' || true; } | command sort -rV)
+  _xen_dv=$({ command ls -1 "$_xen_root/dnnl" 2>/dev/null | command grep '^2026\.2' || true; } | command sort -rV)
+  while IFS= read -r _xen_c; do
+    [ -n "$_xen_c" ] && [ -x "$_xen_root/compiler/$_xen_c/bin/icpx" ] || continue
+    _xen_c=$_xen_root/compiler/$_xen_c
+    export PATH=$_xen_c/bin${PATH:+:$PATH}
+    export LD_LIBRARY_PATH=$_xen_c/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    while IFS= read -r _xen_d; do
+      [ -n "$_xen_d" ] && [ -f "$_xen_root/dnnl/$_xen_d/lib/libdnnl.so" ] || continue
+      _xen_d=$_xen_root/dnnl/$_xen_d
+      export DNNLROOT=$_xen_d LD_LIBRARY_PATH=$_xen_d/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} CPATH=$_xen_d/include${CPATH:+:$CPATH}
       break
-    fi
-  done
-  unset _xen_root _xen_c _xen_d
+    done <<EOF
+$_xen_dv
+latest
+EOF
+    break
+  done <<EOF
+$_xen_cv
+latest
+EOF
+  unset _xen_root _xen_cv _xen_dv _xen_c _xen_d
 fi
 if [ -n "$_xen_dnnl" ] && [ -f "$_xen_dnnl/lib/libdnnl.so" ]; then
   export DNNLROOT=$_xen_dnnl

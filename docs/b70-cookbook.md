@@ -84,7 +84,7 @@ After logging in again: `cd ~/qwen4-port` and check that the cards show up (`ls 
 `install-deps.sh` installs Xenithium's pinned GPU runtime (26.35) system-wide. That is not the runtime we measured;
 step 2 is required, not optional. A oneAPI 2026.2 installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
 
-**oneAPI layouts.** The scripts find oneAPI 2026.2 in the umbrella folder (`$XEN_ONEAPI`, else
+**oneAPI layouts.** The scripts find oneAPI 2026.2 in the umbrella folder (`$XEN_ONEAPI`, then
 `/opt/intel/oneapi/2026.2`) or in the component layout the apt packages alone give (`/opt/intel/oneapi/compiler/2026.2*`,
 `compiler/latest`, with oneDNN in `dnnl/2026.2*` or `dnnl/latest`; `ONEAPI_ROOT` moves the root). `env-neo.sh` takes the
 first of these, then the lib folder beside the `icpx` on your PATH, that holds `libsycl.so*`, and prints the one it
@@ -166,11 +166,6 @@ LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT build/
 CARDS=0,1 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-2card.sh
 ```
 
-Before it starts, `start-server.sh` refuses to run while another container can reach the cards: a privileged one, or one
-with a `/dev/dri` device or bind mount (Docker or Podman). Containers that map no card (web servers, databases) are fine.
-If one of them does use the cards on purpose and you accept that, start with `XEN_OTHER_CONTAINERS_OK=1`. It also stops
-early on an `XEN_UNCOMPRESSED` other than `peer`, `all` or `none`.
-
 This turns on the prompt-read switches ([6a](#6a-prompt-read-switches-two-cards)): prompts are read about a third
 faster, with the same output bits, for a smaller KV pool. `PROMPT_SWITCHES=0` in front of the command starts the server
 without them.
@@ -185,6 +180,12 @@ The server runs in the foreground and is ready when it logs `serving on` (about 
 terminal for everything after this. The scripts write `models/qwen4-35b-a3b.env`, a copy of the shipped preset that
 names your `MODEL` folder. Any `XEN_*` setting in the table below can be overridden from the environment
 (e.g. `XEN_VISION=0`), and extra arguments go to the server (e.g. `--api-key-file FILE`).
+
+Both scripts start the server through `start-server.sh`, which refuses to run while another container can reach the
+cards: a privileged one, or one with a `/dev/dri` device, a device rule for the cards or a bind mount of `/dev` or
+`/dev/dri` (Docker or Podman). Containers that map no card (web servers, databases) are fine. If one can reach the
+cards but does not use them, start with `XEN_OTHER_CONTAINERS_OK=1`. It also stops early on an `XEN_UNCOMPRESSED` other
+than `peer` (the default, also when empty), `all` or `none`.
 
 On one card `XEN_RESERVE=1.6` is required (the script sets it). With the default 0.25 GiB kept free, the KV cache,
 the experts and the vision tower left 0.04 GiB, and the first 64K-token prompt crashed the server. With 1.6 GiB it ran

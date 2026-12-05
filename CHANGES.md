@@ -15,7 +15,8 @@ rows), the reasoning-field rules
 tests (`ctest -L host`, CPU only) cover the items below, except where noted under Tests; the GPU gates were extended
 for the new shapes. The flags are listed here and in `xenithium-server --help`; `docs/server-env.md` covers the
 settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_QAT`, `XEN_UNCOMPRESSED`,
-`XEN_OTHER_SERVER_OK`). Other new settings are passed as extra arguments or environment variables.
+`XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
+variables.
 
 ## Qwen4-35B-A3B (`model_type qwen4_moe`)
 
@@ -124,8 +125,9 @@ numbers.
 - `XEN_STEP_TIMERS=1`: a speculative step's host timeline, printed every 512 steps. `XEN_VERIFY_FETCH=1`: a verify's
   readbacks are queued behind its step graph (same kernels and tokens, fewer host waits). Both off by default.
 - `scripts/start-server.sh` and `scripts/make-hot-rank.sh`: the "containers hold the cards" check now counts only
-  containers that can reach the cards (privileged, a `/dev/dri` device, a device cgroup rule for the DRM major, or a bind
-  mount of `/dev` or `/dev/dri`; Docker and Podman) instead of every container; `XEN_OTHER_CONTAINERS_OK=1` skips it.
+  containers that can reach the cards (privileged, a `/dev/dri` device, a device cgroup rule for the DRM major or every
+  major, an Intel CDI device, or a bind mount of `/dev` or `/dev/dri`; Docker and Podman) instead of every container;
+  `XEN_OTHER_CONTAINERS_OK=1` skips it. The launcher's own check (`tools/launch`) is unchanged.
   The check is `xen_gpu_containers` in the new `scripts/container-check.sh`. `start-server.sh` also refuses an
   `XEN_UNCOMPRESSED` other than `peer`, `all` or `none` before launch (the engine does the same, later and less friendly).
 - `scripts/oneapi-env.sh`: a component-layout oneAPI with neither the umbrella folder nor `setvars.sh` is found through

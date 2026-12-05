@@ -25,7 +25,8 @@ Template for a new entry:
   folder, the component layout (`compiler/2026.2*`, `compiler/latest`, oneDNN in `dnnl/...`) or beside `icpx`, takes the
   first with `libsycl.so*`, and names `ONEAPI_LIB` when none; `scripts/oneapi-env.sh` has the same component fallback.
   (3) `start-server.sh` and `make-hot-rank.sh` refuse only containers that can reach the cards (privileged, `/dev/dri`
-  device or bind), not every container; `XEN_OTHER_CONTAINERS_OK=1` skips the check (new `scripts/container-check.sh`).
+  device or bind, a device rule for the cards, an Intel CDI device; Docker and Podman), not every container;
+  `XEN_OTHER_CONTAINERS_OK=1` skips the check (new `scripts/container-check.sh`).
   (4) `start-server.sh` rejects an `XEN_UNCOMPRESSED` other than `peer`, `all` or `none` with a message naming them.
   The engine is unchanged. Docs: kernel 7.0.0-44 marked as replicated in the cookbook; a Replications table in the README.
 - Measured on: the testers' own machines, not ours. [#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1): 2 x Arc Pro B70 in x16 slots, kernel 7.0.0-44,
@@ -34,8 +35,9 @@ Template for a new entry:
   11,300 / 11,300 / 11,060 tok/s at 8K / 32K / 128K (9,240 / 9,250 / 8,760 with the switches off, +22 / +22 / +26 %),
   quality 34/34, KV pool 3.96M -> 3.41M tokens. Our x8 numbers were within 0.3-1.9 % of theirs. On this kernel
   `XEN_UNCOMPRESSED=none` changed nothing (11,260 / 11,221 / 11,042 against 11,300 / 11,300 / 11,060; 16 users 1,105
-  against 1,107): without driver compression the switch does nothing. #2: TP2 328 tok/s for one user and 931 at 16,
-  one card 263, drafter off 130, quality 34/34, prompt read 7.7-8.1K tok/s flat from 2K to 128K.
+  against 1,107): without driver compression the switch does nothing. #2: TP2 328 tok/s for one user and 931 at 16
+  (172 for one user with the drafter off), one card 263 (130 with the drafter off), quality 34/34, prompt read
+  7.7-8.1K tok/s flat from 2K to 128K.
 - Raw logs: in the two issues.
 - Replaces: "kernel 7.0 untested" in the cookbook.
 
