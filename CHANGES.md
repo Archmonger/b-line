@@ -123,6 +123,13 @@ numbers.
 - `XEN_PF_LOG`: also logs speculative steps and graph recordings. `XEN_GRAPH_LOG=1`: graph recordings only.
 - `XEN_STEP_TIMERS=1`: a speculative step's host timeline, printed every 512 steps. `XEN_VERIFY_FETCH=1`: a verify's
   readbacks are queued behind its step graph (same kernels and tokens, fewer host waits). Both off by default.
+- `scripts/start-server.sh` and `scripts/make-hot-rank.sh`: the "containers hold the cards" check now counts only
+  containers that can reach the cards (privileged, a `/dev/dri` device, a device cgroup rule for the DRM major, or a bind
+  mount of `/dev` or `/dev/dri`; Docker and Podman) instead of every container; `XEN_OTHER_CONTAINERS_OK=1` skips it.
+  The check is `xen_gpu_containers` in the new `scripts/container-check.sh`. `start-server.sh` also refuses an
+  `XEN_UNCOMPRESSED` other than `peer`, `all` or `none` before launch (the engine does the same, later and less friendly).
+- `scripts/oneapi-env.sh`: a component-layout oneAPI with neither the umbrella folder nor `setvars.sh` is found through
+  `compiler/2026.2*` / `compiler/latest` (and `dnnl/...`).
 
 ## Tools
 

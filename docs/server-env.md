@@ -17,6 +17,10 @@ the script are appended to the server's command line, so a flag passed by hand w
 - `XEN_OTHER_SERVER_OK=1` starts it although another `xenithium-server` runs (the script refuses that by default): for a
   second model on other cards than the running one's, picked with `ZE_AFFINITY_MASK` (e.g. Qwen4-35B-A3B on two spare
   cards beside another server). The port check still applies.
+- Running docker / podman containers that can reach the cards (privileged, a `/dev/dri` device or bind mount) also stop
+  it; containers that map no card do not, nor this project's own (label `org.xenithium`). `XEN_OTHER_CONTAINERS_OK=1`
+  skips that check.
+- `XEN_UNCOMPRESSED` other than `peer`, `all`, `none` or empty is refused before launch.
 - `MODELS_DIR=<folder>` is what `scripts/download-model.sh` downloads into: it wins over an exported
   `XEN_MODELS_DIR` and over the `~/models` default. The helper reads no settings file, so a folder set in
   `server.env` alone does not move a download (docs/models.md, "The models folder").

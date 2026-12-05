@@ -57,9 +57,11 @@ for p in xenithium-serve xenithium-probe xenithium-bake; do
     exit 1
   fi
 done
-others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ')
-if [[ -n "$others" ]]; then  # this project's own containers (label org.xenithium) are not counted (start-server.sh)
-  echo "make-hot-rank: containers hold the cards ($others); stop them first" >&2
+# shellcheck disable=SC1091
+source scripts/container-check.sh
+others=$(xen_gpu_containers)  # containers that can reach the cards; this project's own (label org.xenithium) are not counted
+if [[ -n "$others" ]]; then
+  echo "make-hot-rank: containers that can reach the cards are running ($others); stop them first, or set XEN_OTHER_CONTAINERS_OK=1" >&2
   exit 1
 fi
 echo "make-hot-rank: $name -> $out"

@@ -37,7 +37,10 @@ off, one card gives 141 tok/s for one user ([proof](../proof/PROOF.md)).
 | Engine | Xenithium upstream master `8cabdb1e` (2 Dec 2026) + our patches + our Qwen4 port: this repository. Its engine code is the build we measured on 4 Dec; only comments, docs, notices, one log message and one test changed since. |
 
 **Kernel.** Upstream Xenithium lists the stock Ubuntu 26.04 kernel (7.0) for B70 cards. Every number here ran on 7.3.7;
-we have not run this port on 7.0.
+we have not run this port on 7.0 ourselves. Two replications did, on the stock Ubuntu kernel 7.0.0-44 with runtime 26.44
+([#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1), [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2); numbers in the README's [Replications](../README.md#replications)): both ran clean, quality 34/34.
+That kernel has no driver memory compression, so `XEN_UNCOMPRESSED` does nothing there (`none` gave the same numbers within
+noise); the crash below is a 7.3.7 problem.
 
 **The kernel 7.3.7 crash and its fix.** On kernel 7.3.7 with runtime 26.35 or 26.44, our first multi-card Xenithium
 servers crashed about 30 seconds after launch: a card read a GPU address that was not mapped, the driver logged a
@@ -81,6 +84,13 @@ After logging in again: `cd ~/qwen4-port` and check that the cards show up (`ls 
 `install-deps.sh` installs Xenithium's pinned GPU runtime (26.35) system-wide. That is not the runtime we measured;
 step 2 is required, not optional. A oneAPI 2026.2 installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
 
+**oneAPI layouts.** The scripts find oneAPI 2026.2 in the umbrella folder (`$XEN_ONEAPI`, else
+`/opt/intel/oneapi/2026.2`) or in the component layout the apt packages alone give (`/opt/intel/oneapi/compiler/2026.2*`,
+`compiler/latest`, with oneDNN in `dnnl/2026.2*` or `dnnl/latest`; `ONEAPI_ROOT` moves the root). `env-neo.sh` takes the
+first of these, then the lib folder beside the `icpx` on your PATH, that holds `libsycl.so*`, and prints the one it
+chose. Set `ONEAPI_LIB=<the folder with libsycl.so>` to pick another; it must hold `libsycl.so*` or the script stops
+and names `ONEAPI_LIB`.
+
 ### 2. The 26.44 GPU runtime (no sudo)
 
 ```bash
@@ -91,7 +101,9 @@ scripts/b70/build-ze-loader.sh     # optional: the loader our numbers used, into
 `scripts/b70/env-neo.sh` is what the other scripts source. It puts the unpacked libraries first, points the Level Zero
 loader at the unpacked driver only (`ZE_ENABLE_ALT_DRIVERS`) and gives OpenCL (which oneDNN uses) its own vendors
 folder, because the packaged `intel.icd` names the system driver's path. It finds both folders above by default; if
-you put them elsewhere, export `NEO_DIR` / `ZE_LOADER_DIR` in every shell that builds or serves.
+you put them elsewhere, **export** `NEO_DIR` / `ZE_LOADER_DIR` in every shell that builds or serves (`export NEO_DIR=...`;
+a plain `NEO_DIR=...` line is not seen by the scripts you start from that shell, so they fall back to the default folder).
+When the folder has no unpacked driver the script stops and names `NEO_DIR`.
 
 ### 3. Build
 
@@ -153,6 +165,11 @@ LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT build/
 ```bash
 CARDS=0,1 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-2card.sh
 ```
+
+Before it starts, `start-server.sh` refuses to run while another container can reach the cards: a privileged one, or one
+with a `/dev/dri` device or bind mount (Docker or Podman). Containers that map no card (web servers, databases) are fine.
+If one of them does use the cards on purpose and you accept that, start with `XEN_OTHER_CONTAINERS_OK=1`. It also stops
+early on an `XEN_UNCOMPRESSED` other than `peer`, `all` or `none`.
 
 This turns on the prompt-read switches ([6a](#6a-prompt-read-switches-two-cards)): prompts are read about a third
 faster, with the same output bits, for a smaller KV pool. `PROMPT_SWITCHES=0` in front of the command starts the server
@@ -466,8 +483,8 @@ repository. In this image, "16 users at once" counts every row the same way: tot
   (step 6a).
 - **The drafter costs ~1 GiB per card** of KV cache: on 2 cards, 15 chats of 262K fit at once instead of 16.
 - **One card needs `XEN_RESERVE` >= 1.6** with vision on (above). One card was tested to 192K-token prompts.
-- **Runtime and kernel:** measured on runtime 26.44 and kernel 7.3.7 only. Runtime 26.05 gives wrong results; 26.35
-  and kernel 7.0 are untested.
+- **Runtime and kernel:** we measured on runtime 26.44 and kernel 7.3.7; two replications ran runtime 26.44 on kernel
+  7.0.0-44 ([#1](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/1), [#2](https://github.com/nxtlvlyt/qwen4-b70-xenithium/issues/2)). Runtime 26.05 gives wrong results; 26.35 is untested.
 - **Vision** was checked with simple images only (a colour; left/right and top/bottom layout).
 - **Thinking:** at `high` Qwen4 thinks briefly and sometimes skips thinking on counting tasks. `XEN_EFFORT_RAISE=1`
   maps `high` to `xhigh`. There is no thinking budget unless you set one.
