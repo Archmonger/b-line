@@ -314,8 +314,10 @@ void write_config(const fs::path &d, const std::string &qc) {
   std::ofstream(d / "config.json") << cfg.substr(0, end) + qc;
 }
 // The trunk + PLE files, and every layer's experts in int8 rows (w8 true) or int4 GPTQ; `odd` (>= 0): that layer's file
-// carries `odd_meta` as its metadata instead (default none: a file from another bake).
-void write_files(const fs::path &d, bool int8, int odd = -1, const std::string &odd_meta = "") {
+// carries `odd_meta` as its metadata instead (default none: a file from another bake). split_e > 0: layer `odd`'s experts
+// [split_e, E) go to a second file experts-LNNb (an export that spreads a layer over shards), which carries odd_meta; the
+// first keeps the bake's metadata.
+void write_files(const fs::path &d, bool int8, int odd = -1, const std::string &odd_meta = "", int split_e = 0) {
   const int L = 40, E = 256, H = 2048, I = 512;
   std::vector<T> trunk, ple;
   for (const auto &t : official_tensors()) {
@@ -327,10 +329,11 @@ void write_files(const fs::path &d, bool int8, int odd = -1, const std::string &
   sparse_shard(d / "trunk-00.safetensors", trunk);
   sparse_shard(d / "ple-int8-00.safetensors", ple);
   for (int l = 0; l < L; ++l) {
-    std::vector<T> ex;
+    std::vector<T> ex, ex2;
     const std::string P = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
     for (int e = 0; e < E; ++e) {
       const std::string p = P + std::to_string(e) + ".";
+      if (l == odd && split_e > 0 && e == split_e) std::swap(ex, ex2);  // experts [split_e, E) into the second file
       if (int8) {
         for (const char *proj : {"gate_proj.", "up_proj."}) {
           ex.push_back({p + proj + "weight", "I8", {I, H}});
@@ -351,10 +354,14 @@ void write_files(const fs::path &d, bool int8, int odd = -1, const std::string &
     }
     char n[48];
     std::snprintf(n, sizeof n, "experts-L%02d.safetensors", l);
-    const std::string meta = l == odd ? odd_meta
-                             : int8   ? R"(,"xenithium_scheme":"w8row-sym-rtn","xenithium_expert_format":"w8r1")"
-                                      : R"(,"xenithium_scheme":"w4g128-sym-rtn")";
-    sparse_shard(d / n, ex, meta);
+    const std::string own = int8 ? R"(,"xenithium_scheme":"w8row-sym-rtn","xenithium_expert_format":"w8r1")" : R"(,"xenithium_scheme":"w4g128-sym-rtn")";
+    if (l == odd && split_e > 0) {  // (ex holds experts [split_e, E) after the swap, ex2 the first ones)
+      sparse_shard(d / n, ex2, own);
+      std::snprintf(n, sizeof n, "experts-L%02db.safetensors", l);
+      sparse_shard(d / n, ex, odd_meta);
+    } else {
+      sparse_shard(d / n, ex, l == odd ? odd_meta : own);
+    }
   }
 }
 std::vector<std::string> problems(const fs::path &d) {
@@ -483,6 +490,18 @@ void baked_w8() {
     const auto pr = w8::problems(d3);
     expect(has(pr, "experts-L17.safetensors: its metadata names expert format 'none'"), "w8 refusal: a layer's file without the w8r1 metadata (" + joined(pr, 2) + ")");
     fs::remove_all(d3);
+  }
+  // a layer spread over two shards: the check reads every shard that holds experts, not only expert 0's
+  {
+    const fs::path d6 = temp_dir("w8split");
+    w8::write_config(d6, w8::kQc8);
+    w8::write_files(d6, true, 9, "", 200);
+    const auto pr = w8::problems(d6);
+    expect(has(pr, "experts-L09b.safetensors: its metadata names expert format 'none'"),
+           "w8 refusal: a second shard of layer 9 (experts 200-255) without the w8r1 metadata (" + joined(pr, 2) + ")");
+    w8::write_files(d6, true, 9, R"(,"xenithium_expert_format":"w8r1")", 200);
+    expect(w8::problems(d6).empty(), "w8: the same split with w8r1 on both shards is clean");
+    fs::remove_all(d6);
   }
   // the int8 config on int4 files, and the int4 config on int8 files
   {

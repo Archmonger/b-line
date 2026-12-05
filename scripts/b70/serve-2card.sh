@@ -41,6 +41,7 @@ if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
   ENV_ID=qwen4-35b-a3b-w8
   echo "serve-2card: $MODEL has 8-bit experts (int8 rows, W8A16): about half the int4 bake's KV room (docs/qwen4-quant.md)" >&2
 fi
+[ -f "models/presets/$ENV_ID.env" ] || { echo "serve-2card: no models/presets/$ENV_ID.env in this checkout" >&2; exit 1; }
 { grep -v '^XEN_MODEL=' "models/presets/$ENV_ID.env"; printf 'XEN_MODEL=%q\n' "$MODEL"; } > "models/$ENV_ID.env"
 
 export ZE_AFFINITY_MASK=$CARDS ZE_FLAT_DEVICE_HIERARCHY=FLAT XEN_Q38_TP=2

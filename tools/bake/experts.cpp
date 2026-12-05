@@ -199,7 +199,8 @@ int cmd_check_layout(const Args &a) {
   const std::string src_dir = a.str("src", home() + "/models/Qwen3.8-Flash-Next");
   const auto src = m::Checkpoint::open(src_dir);
   const auto ref = m::Checkpoint::open(a.str("ref", home() + "/models/qwen38-w4a16"));
-  const int layer = static_cast<int>(a.num("layer", 0)), n_ex = static_cast<int>(a.num("experts", 8));
+  const int layer = static_cast<int>(a.num("layer", 0));
+  const int n_ex = std::min(static_cast<int>(a.num("experts", 8)), expert_shape(src_dir).experts);  // (past it: reads beyond the layer's buffers)
   if (a.num("bits", 4) == 8) return check_layout_w8(src, src_dir, ref, layer, n_ex);
   const q::ArShape s = expert_shape(src_dir);
   const int H = s.hidden, I = s.inter;

@@ -1607,7 +1607,10 @@ MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride, Mo
 }
 
 size_t moe_tp_content(int hidden, int inter, int cards, MoeWFmt fmt) {
-  if (fmt == MoeWFmt::w8r1) return moe_w8_layout(hidden, inter / cards).bytes;
+  if (fmt == MoeWFmt::w8r1) {
+    if (cards < 1 || inter % cards) throw std::invalid_argument("moe_tp_content: inter does not split over " + std::to_string(cards) + " cards");
+    return moe_w8_layout(hidden, inter / cards).bytes;
+  }
   const MoeBlobLayout l = moe_tp_layout(hidden, inter, cards, nullptr);
   return l.dn_scales + static_cast<size_t>(moe_tp_scale_rows(inter, cards)) * static_cast<size_t>(hidden) * 2;
 }
