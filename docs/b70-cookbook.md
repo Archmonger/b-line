@@ -154,6 +154,10 @@ LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH ZE_FLAT_DEVICE_HIERARCHY=FLAT build/
 CARDS=0,1 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-2card.sh
 ```
 
+This turns on the prompt-read switches ([6a](#6a-prompt-read-switches-two-cards)): prompts are read about a third
+faster, with the same output bits, for a smaller KV pool. `PROMPT_SWITCHES=0` in front of the command starts the server
+without them.
+
 **One card:**
 
 ```bash
@@ -176,7 +180,7 @@ What the settings are:
 | `XEN_MODEL_ENV` | `qwen4-35b-a3b` | the preset: 1M context, int8-v4 KV, engram table in RAM, no hot-expert set (on 2 cards every expert fits in VRAM) |
 | `XEN_Q38_TP` | 2 or 1 | cards; Qwen4 runs on the engine's `qwen38` path (the Qwen3.8 Flash-Next graph, at Qwen4's sizes) |
 | `XEN_KV` | `int8-v4` | int8 keys, int4 values |
-| `XEN_KV_POOL_TOKENS` | `auto` | all VRAM the weights leave: 3.96M tokens on 2 cards, 1.05M on 1 |
+| `XEN_KV_POOL_TOKENS` | `auto` | all VRAM the weights leave: 3.41M tokens on 2 cards with the prompt-read switches (3.96M without them), 1.05M on 1 |
 | `XEN_SLOTS` | 16 | conversations at once |
 | `XEN_VISION` | 1 | image input on (~1 GiB) |
 | `XEN_DRAFTER_MODEL` | the DFlash2 folder | speculative decoding ([drafting.md](drafting.md)) |
@@ -186,6 +190,7 @@ What the settings are:
 | `--step-rows 32` | | 8-16 users each verify 2-3 drafts per step instead of about 1 |
 | `--decode-wire bf16` | | 2 cards: decode partial sums cross between the cards as bf16 (half the bytes) |
 | `XEN_EFFORT_RAISE` | 0 | 1 = `high` and an unset reasoning effort think at `xhigh`; 0 = the official template |
+| `XEN_PF_*`, `XEN_PREFILL_CHUNK`, `XEN_RESERVE` | 2 cards: see [6a](#6a-prompt-read-switches-two-cards) | the prompt-read switches (`serve-2card.sh` only) |
 
 The server listens on `127.0.0.1:8000` and serves the name `qwen4-35b-a3b`. It has no API key by default: add
 `--api-key-file FILE` or put an authenticating proxy in front before you open it to a network. Try it:
@@ -196,6 +201,77 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
        "max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}'
 python3 scripts/b70/injection-check.py http://127.0.0.1:8000     # should print PASS
 ```
+
+### 6a. Prompt-read switches (two cards)
+
+Without these switches, both cards run some steps of every prompt row (the residual mixers, the shared expert, the
+attention index, the expert routing). The switches give each row to one card for those steps and share the result, and
+move the drafter's prompt pass off the first token's path. Every one is off in the engine; `serve-2card.sh` turns them
+on, and one card ignores them. On every check we ran, the output bits were the same as without them: greedy and seeded
+chat replies, greedy replies to 32K and 128K prompts, and the probe gates below (last-token logits bit for bit).
+
+| Setting | `serve-2card.sh` | What it does |
+|---|---|---|
+| `XEN_PF_OWNER_TP2` | 1 | each row's residual mixers, PLE and shared expert run on one card, the sums stay with that card, and the copies between the cards overlap with work in lanes (what the engine already does on four cards). 1 shares the GDN layers' input as int8 rows (with the default `XEN_PREFILL_DENSE=w8a8-row`; otherwise it runs as 2), 2 as bf16 rows |
+| `XEN_PF_SEL_OWNER_TP2` | 1 | the attention indexer's scores and top-512 pick for a row on one card, the picks shared (needs `XEN_PF_OWNER_TP2`) |
+| `XEN_PF_OWNER_TP2_LANES` | 2 | at most 2 lanes (0 = up to 4); 2 measured 2-3 % faster |
+| `XEN_PF_ROUTE_OWNER_TP2` | 1 | the MoE router and top-k for a row on one card, the picks shared (needs `XEN_PF_OWNER_TP2`) |
+| `XEN_PF_DFLASH_CTX` | 3 | the drafter's context pass over the prompt: 1 = after the first token is picked instead of before it; 2 = only over a step's last 2,176 rows (the ones the drafter's ring keeps); 3 = both |
+| `XEN_PREFILL_CHUNK` | 8192 | prompt rows per step (the preset has 4,096) |
+| `XEN_RESERVE` | 0.9 | GiB kept free per card; all our 8,192-row runs used it |
+
+`XEN_PF_SHARED_OWN=1` (the shared expert on each card's own rows, without lanes) is in the code too; it measured no
+gain, so the script leaves it off. Without the script, export the same settings before `scripts/start-server.sh`:
+
+```bash
+export XEN_PF_OWNER_TP2=1 XEN_PF_SEL_OWNER_TP2=1 XEN_PF_OWNER_TP2_LANES=2 XEN_PF_ROUTE_OWNER_TP2=1 XEN_PF_DFLASH_CTX=3
+export XEN_PREFILL_CHUNK=8192 XEN_RESERVE=0.9
+```
+
+The load log names what is in effect (`exact two-card prefill switches: ...` and `DFlash context pass switch ...`). A
+value out of range stops the load with a message.
+
+**Measured** 4 Dec 2026 on two cards: prompt tokens / time to the first token, one request at a time, fresh prompts of
+real source code, thinking off, drafter on, median of 2-4 runs.
+
+| 2 cards | 8K | 32K | 128K | first token, 128K |
+|---|---:|---:|---:|---:|
+| switches off (4,096-row chunks) | 8,410 | 8,290 | 7,850 | 16.7 s |
+| `XEN_PF_OWNER_TP2`, `_SEL_` and `_LANES` only (4,096-row chunks) | 10,570 | 10,620 | 10,240 | 12.8 s |
+| all of the above (`serve-2card.sh`) | 11,160 | 11,270 | 10,850 | 12.1 s |
+
+All on is 33 / 36 / 38 % faster than off. The last row comes from a second session the same day, in which the middle
+row measured 10,770 / 10,720 / 10,330. Decode did not change: 1 / 4 / 16 users 442 / 792 / 1,132 tok/s total with
+everything on (441 / 790 / 1,133 without the last four rows of the settings table). A 1M-token prompt: 3 of 3
+passphrases found, 173 s to the first token (288 s with the switches off).
+
+**The cost is KV cache.** The 8,192-row chunks' buffers and the 0.9 GiB reserve come out of the auto KV pool:
+
+| 2 cards | KV pool (tokens) | chats of 262K at once | chats of 1M at once |
+|---|---:|---:|---:|
+| switches off | 3,961,664 | 15 | 3 |
+| `XEN_PF_OWNER_TP2`, `_SEL_` and `_LANES` only | 3,957,824 | 15 | 3 |
+| all on (`serve-2card.sh`) | 3,406,656 | 12 | 3 |
+
+One request can still be 1M tokens. If you need the context more than the last few percent of prompt speed, go back to
+4,096-row chunks and keep the rest: `XEN_PREFILL_CHUNK=4096 XEN_RESERVE=0.25 scripts/b70/serve-2card.sh`. We measured
+the routing and drafter switches only together with 8,192-row chunks.
+
+To check the bits on your own two cards, the probe runs every mode against all switches off in one load and prints
+PASS / FAIL per check, then the timing (the flags we ran them with; `tok.bin` is a token file made with
+`tools/qwen4_ref/qwen4_ref.py tokens` as in [qwen4-35b-a3b.md](qwen4-35b-a3b.md), cycled to the length a gate needs):
+
+```bash
+F="--model $HOME/models/qwen4-35b-a3b-w4 --tp 2 --ppl tok.bin --dflash $HOME/models-src/Qwen4-35B-A3B-Dflash2 \
+   --df-feat-tap 1 --mtp-vocab 98304 --kv-bytes 1 --kv-v4 1 --pf-chunk 4096 --pf-dense-a8 2 --pf-onednn 1024 --dec-wire bf16"
+# owner, select, lane and routing switches (load with the two whose buffers are made at load)
+XEN_PF_OWNER_TP2=1 XEN_PF_SEL_OWNER_TP2=1 build/xenithium-probe model $F --pf-exact-gate 16
+# the drafter's context pass
+build/xenithium-probe model $F --pf-dfctx-gate 1
+```
+
+Run them from the repo root with the runtime set up as in step 6 (`ZE_AFFINITY_MASK` = your two cards,
+`ZE_FLAT_DEVICE_HIERARCHY=FLAT`) and with no server on those cards.
 
 ### 6b. Card clock and PCIe power settings (root, optional)
 
@@ -281,7 +357,9 @@ Still true after the fix:
 
 Measured 4 Dec 2026 on the setup above, with our build of this engine code (only comments, docs, notices, one log
 message and one test differ), or with the build just before the injection fix (same GPU code; rerun with the fix:
-1 user 442-443, 16 users 1,123 total).
+1 user 442-443, 16 users 1,123 total). These tables were measured without the prompt-read switches of step 6a, which
+came later the same day. With them, decode is the same (1 / 4 / 16 users: 442 / 792 / 1,132 tok/s total), and the
+prompt read, the 1M-token first token and the KV cache change as step 6a shows.
 
 How to read them: **each** = the decode speed one request sees (tokens per second while it streams). **Total** = all
 tokens of all streams over the wall-clock time of the round, which also counts first-token waits and streams that
@@ -327,19 +405,21 @@ faster for one user and holds about twice the context per card.
 **Prompt read by prompt size** (tokens per second; measured 4 Dec 2026 in one session on the setup above). Prompt
 tokens divided by the time to the first token, one request at a time, a fresh prompt each time (nothing from the prefix
 cache), thinking off, drafter on. Median of 2-4 runs; single runs for the repeated-paragraph and 1-card rows at
-64K / 128K and for the switch row at 64K.
+64K / 128K and for the switch row at 64K. The last row comes from a second session the same day (step 6a).
 
 | prompt | 8K | 16K | 32K | 64K | 128K |
 |---|---:|---:|---:|---:|---:|
 | 2 cards, real source code | 8,410 | 8,330 | 8,290 | 8,130 | 7,850 |
 | 2 cards, repeated paragraphs (the prompt of the [Radiance R9700 fork](https://github.com/machddev/radiance-r9700-qwen4)'s bench) | 8,210 | 8,280 | 8,290 | 8,060 | 7,800 |
 | 1 card, real source code | 6,530 | 6,450 | 6,370 | 6,210 | 5,960 |
-| 2 cards + two-card prompt-read switches (not in this repo yet), real source code | 10,570 | 10,660 | 10,620 | 10,420 | 10,240 |
+| 2 cards + `XEN_PF_OWNER_TP2`, `_SEL_` and `_LANES` ([6a](#6a-prompt-read-switches-two-cards)), real source code | 10,570 | 10,660 | 10,620 | 10,420 | 10,240 |
+| 2 cards + all prompt-read switches (`serve-2card.sh`, [6a](#6a-prompt-read-switches-two-cards)), real source code | 11,160 | - | 11,270 | - | 10,850 |
 
-First token for a 128K-token prompt: 16.7 s on 2 cards, 12.8 s with the switches, 22.0 s on 1 card. The prompt's
-kind makes no real difference. Two cards read prompts 1.29-1.32x faster than one. The switches (tested 4 Dec, same
-output bits as without them on every check we ran) make each prompt row's mixers, shared expert and attention-index pick
-run on one card instead of both, and overlap the cards' sums in two lanes.
+First token for a 128K-token prompt: 16.7 s on 2 cards, 12.8 s with `XEN_PF_OWNER_TP2`, `_SEL_` and `_LANES`,
+12.1 s with all the switches, 22.0 s on 1 card. The prompt's kind makes no real difference. Without the switches, two
+cards read prompts 1.29-1.32x faster than one. The switches (same output bits as without them on every check we ran)
+make each prompt row's mixers, shared expert, attention-index pick and expert routing run on one card instead of both,
+overlap the cards' sums in two lanes, and move the drafter's prompt pass off the first token's path.
 
 **One user on one card, by prompt type, drafter on and off:** 141 tok/s with no drafter on every prompt; with it,
 186 (free prose) to 426 (greedy code), median 322 over 18 runs, same text either way. Raw stream logs, the recompute
@@ -380,8 +460,10 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 - **One or two cards only.** Four cards are refused at load (the attention kernel is built for 8 query heads per KV
   head on 1 or 2 cards). `--step-rows 64` needs four cards.
 - **Plain round-to-nearest 4-bit experts.** No calibrated quantization yet.
-- **Long prompts are read one at a time.** A 262K-token prompt holds the prompts behind it for about 39 s; a 1M prompt
-  takes about 5 minutes to the first token.
+- **Long prompts are read one at a time.** A 262K-token prompt holds the prompts behind it for about 39 s (measured
+  without the prompt-read switches); a 1M prompt takes about 3 minutes to the first token with them, 5 without.
+- **The prompt-read switches cost KV cache** (8,192-row chunks): on 2 cards 12 chats of 262K fit at once instead of 15
+  (step 6a).
 - **The drafter costs ~1 GiB per card** of KV cache: on 2 cards, 15 chats of 262K fit at once instead of 16.
 - **One card needs `XEN_RESERVE` >= 1.6** with vision on (above). One card was tested to 192K-token prompts.
 - **Runtime and kernel:** measured on runtime 26.44 and kernel 7.3.7 only. Runtime 26.05 gives wrong results; 26.35

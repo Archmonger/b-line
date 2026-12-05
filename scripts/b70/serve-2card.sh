@@ -3,14 +3,16 @@
 # Copyright 2026 nxtlvltech
 #
 # serve-2card.sh - Qwen4-35B-A3B on TWO Arc Pro B70 (tensor parallel, TP2) with the DFlash2 drafter. These are the
-# settings our 2-card numbers were measured with (see the results tables in docs/b70-cookbook.md). Runs in the foreground: use a second
-# terminal for requests and the bench.
+# settings our 2-card numbers were measured with (see the results tables in docs/b70-cookbook.md; the prompt-read switches
+# below came after the first tables and leave decode unchanged). Runs in the foreground: use a second terminal for
+# requests and the bench.
 #
 # Usage (from the port's repo root):
 #   CARDS=0,1 MODEL=$HOME/models/qwen4-35b-a3b-w4 DRAFTER=$HOME/models-src/Qwen4-35B-A3B-Dflash2 \
 #     scripts/b70/serve-2card.sh [extra server flags, e.g. --api-key-file FILE]
 #   CARDS      the two Level Zero device indices (check with xenithium-probe devices, docs/b70-cookbook.md step 6)  default 0,1
 #   PORT       default 8000; HOST default 127.0.0.1
+#   PROMPT_SWITCHES  1 (default) = the prompt-read switches below on; 0 = all of them off (4,096-row chunks, as before)
 #   Any XEN_* setting below can be overridden from the environment, e.g. XEN_VISION=0 or XEN_EFFORT_RAISE=1.
 # Ready when it logs "serving on" (about 20-30 s with the native packs from bake.sh).
 set -euo pipefail
@@ -39,6 +41,19 @@ export XEN_KV=${XEN_KV:-int8-v4} XEN_VISION=${XEN_VISION:-1} XEN_KV_POOL_TOKENS=
 export XEN_DRAFTER_MODEL=$DRAFTER XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0} XEN_QWEN38_MROPE=${XEN_QWEN38_MROPE:-1}
 export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-0}
 # XEN_OTHER_SERVER_OK=1   only if another xenithium-server already runs on OTHER cards of this machine
+
+# Prompt-read switches (docs/b70-cookbook.md, step 6a): two cards read prompts about a third faster, same output bits.
+# They are off in the engine itself; this script turns them on. To turn one off, set it in the environment as the
+# comment shows, e.g. XEN_PF_DFLASH_CTX=0 scripts/b70/serve-2card.sh. PROMPT_SWITCHES=0 turns them all off.
+if [ "${PROMPT_SWITCHES:-1}" != 0 ]; then
+  export XEN_PF_OWNER_TP2=${XEN_PF_OWNER_TP2:-1}              # off: =0 (the next three need it: off too)
+  export XEN_PF_SEL_OWNER_TP2=${XEN_PF_SEL_OWNER_TP2:-1}      # off: =0
+  export XEN_PF_OWNER_TP2_LANES=${XEN_PF_OWNER_TP2_LANES:-2}  # no cap (up to 4 lanes): =0
+  export XEN_PF_ROUTE_OWNER_TP2=${XEN_PF_ROUTE_OWNER_TP2:-1}  # off: =0
+  export XEN_PF_DFLASH_CTX=${XEN_PF_DFLASH_CTX:-3}            # off: =0 (1 = after the first token, 2 = window rows only)
+  export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-8192}         # back to 4,096-row chunks: =4096 (a bigger KV pool, step 6a)
+  export XEN_RESERVE=${XEN_RESERVE:-0.9}                      # with 4,096-row chunks: =0.25 (the default)
+fi
 
 # --drafter-feat-tap 1 : feed the drafter the input the next layer's attention reads (docs/drafting.md)
 # --step-rows 32       : with 8-16 users each stream verifies 2-3 drafts per step instead of ~1

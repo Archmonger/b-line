@@ -17,6 +17,19 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-04: the prompt-read switches are now in this repository
+
+- What changed: the engine code of the two-card prompt-read switches in the two entries below (all off by default in
+  the engine), and `scripts/b70/serve-2card.sh` now turns them on together with 8,192-row prompt chunks
+  (`PROMPT_SWITCHES=0` starts it without them). The cookbook's step 6a lists each switch, how to turn it off, and the
+  numbers. Also in the code, off by default and not used for any number here: decode diagnostics, two decode options
+  and an opt-in bf16 wire for the decode MoE sum (CHANGES.md).
+- Measured on: nothing new; the numbers are those of the two entries below.
+- Result: 2 cards, 8K / 32K / 128K: 8,410 / 8,290 / 7,850 tok/s with the switches off, 11,160 / 11,270 / 10,850 with
+  all of them on (two sessions the same day). Decode unchanged. The 2-card KV pool drops from 3.96M to 3.41M tokens.
+- Raw logs: not published.
+- Replaces: the "not in this repo yet" notes of the two entries below (their numbers stay as measured).
+
 ## 2026-12-04: prompt read about 5 % faster again (bigger prompt chunks + two more two-card changes)
 
 - What changed: nothing in this repo's code yet. On our test build of this port, on top of the two-card prompt-read

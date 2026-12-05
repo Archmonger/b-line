@@ -56,6 +56,10 @@ from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
 - `--w4-rot 0|1` (default 0): those matrices in a block-Hadamard basis (H128 along k); their GEMMs rotate the input.
 - `--decode-wire auto|bf16|fp32` (default auto = fp32): the decode step's two-card attention-side sums on a bf16 wire.
 - `--rows32-from N` (with `--step-rows 32` or 64): the stream count from which a step takes the 32-row budget.
+- `--decode-moe-wire auto|bf16|fp32` (default auto = fp32) / `XEN_MOE_WIRE_BF16=1`: the decode MoE combine's two-card
+  sum on bf16 partials (a numerics change; exact host form in `kernels/moe/moe_wire_ref.hpp`).
+- `XEN_HC_PAIR_NORM=1` (two cards): the decode GDN / QSA sum made inside the next mixer's norm launch (same bits, fewer
+  launches).
 - Fabric: the mailboxes the other cards write into are allocated uncompressed (on recent kernels the runtime compresses
   peer-accessible device memory and peer stores read back wrong); `XEN_UNCOMPRESSED` = `peer` (default) / `all` / `none`.
 
@@ -92,27 +96,49 @@ from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
   default for Qwen4 (`qwen4_moe`, which was trained that way; `XEN_QWEN38_MROPE=0` turns it off), off for Qwen3.8 (`=1`).
 - `XEN_GRAPH_FLOOR_GIB`, `XEN_GRAPH_ROOM_MIB`: VRAM headroom for decode graphs.
 
+## Two-card prompt read (qwen38)
+
+Environment switches read at load (`include/xenithium/arch/qwen38/pf_exact.hpp`), all off by default. They act on two
+cards with expert TP only (one and four cards are unchanged) and keep every output bit: they move per-row work to one
+card or skip work no card reads. `scripts/b70/serve-2card.sh` turns them on; `docs/b70-cookbook.md` step 6a has the
+numbers.
+
+- `XEN_PF_OWNER_TP2=1|2`: the four-card "rows by owner, in lanes" prompt path on two cards (each row's mixers, PLE and
+  shared expert on one card, the sums left with it, lanes overlap the copies with work); 1 also shares the GDN input as
+  int8 rows (W8A8-row trunk), 2 as bf16 rows. `XEN_PF_OWNER_TP2_LANES=1..4` caps the lanes, `XEN_PF_OWNER_TP2_MOE=1|2`
+  sets the MoE calls per lane set.
+- `XEN_PF_SEL_OWNER_TP2=1` and `XEN_PF_ROUTE_OWNER_TP2=1` (with `XEN_PF_OWNER_TP2`): the QSA indexer's select, and the
+  MoE router and top-k (W4A16 prompt experts), on each row's own card, the picks shared.
+- `XEN_PF_SHARED_OWN=1`: a split two-card call without lanes runs the shared expert on the card's own rows only.
+- `XEN_PF_DFLASH_CTX=0..3`: the DFlash 2 drafter's context pass of a prompt's last call runs after the first token is
+  picked (1), and a call longer than the drafter's ring runs it on the rows the ring keeps (2); 3 = both.
+- The lane cut and lane count rules moved out of `Model::pf_start` unchanged; the load log prints the switches in effect.
+
 ## Server and diagnostics
 
 - `--api-key-file FILE`: `/v1/*` needs `Authorization: Bearer <key>` (401 otherwise); the key is read from a file,
   never from the command line. `/health`, `/ping`, `/version`, `/metrics` stay open.
 - `--model-alias A,B`: extra model names a request may send.
 - `XEN_WARM_SWEEP=1`: one more warm-up wave so decode graphs of every row count are recorded at boot.
-- `XEN_PF_LOG`: also logs speculative steps and graph recordings.
+- `XEN_PF_LOG`: also logs speculative steps and graph recordings. `XEN_GRAPH_LOG=1`: graph recordings only.
+- `XEN_STEP_TIMERS=1`: a speculative step's host timeline, printed every 512 steps. `XEN_VERIFY_FETCH=1`: a verify's
+  readbacks are queued behind its step graph (same kernels and tokens, fewer host waits). Both off by default.
 
 ## Tools
 
 - `xenithium-probe` / `xenithium-inspect`: TP2 half-expert budgets, int8-v4 KV (`--kv-v4`), `--dec-wire`, `--w4-rot`.
+- `xenithium-probe model`: `--pf-exact-gate` and `--pf-dfctx-gate` (each prompt-read switch bit for bit against all of
+  them off, then timing), `--dec-moe-wire`, `--count-experts`, `--rows 5..8` with `--dflash`.
 
 ## Tests
 
 New host gates: `qwen4-host`, `qwen4-segments-host`, `thinking-effort-host`, `thinking-budget-host`, `kv-spill-host`,
-`kv-spill-async-host`, `pf-merge-host`, `qwen38-mrope-host`; extended: `chat`, `tokenizer`, `server`, `quant-host`
-and the GPU gates (`qsa`, `gdn`, `moe`, `ple`, `head`, `w4kn`, `dflash`). Known: `thinking-budget-host` has four
-failing checks (forced-close cases of the thinking budget), the same before and after this branch's clean-up; not
-investigated, so treat the forced close as less tested than the rest. Also not implemented: a request with a
-structured-output constraint that hits the budget gets the whole close string, not the bare end token. `server` has
-timing checks that can fail on a busy host (passes on a rerun).
+`kv-spill-async-host`, `pf-merge-host`, `qwen38-mrope-host`, `pf-exact-host`, `pf-dfctx-host`; extended: `chat`,
+`tokenizer`, `server`, `quant-host`, `moe-cpu-host` and the GPU gates (`qsa`, `gdn`, `moe`, `ple`, `head`, `w4kn`,
+`dflash`, `wire`). Known: `thinking-budget-host` has four failing checks (forced-close cases of the thinking budget),
+the same before and after this branch's clean-up; not investigated, so treat the forced close as less tested than the
+rest. Also not implemented: a request with a structured-output constraint that hits the budget gets the whole close
+string, not the bare end token. `server` has timing checks that can fail on a busy host (passes on a rerun).
 
 Test data under `tests/data/` includes files from the public Qwen/Qwen4-35B-A3B repository and goldens made with
 reference tools (transformers, tokenizers, jinja2, the Qwen4 reference encoder); some rules and test vectors follow
