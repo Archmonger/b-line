@@ -652,7 +652,7 @@ step 4 "model and drafter"
 verify_sums() {  # verify_sums DIR MANIFEST NAME
   [ -f "$2" ] || { warn "no checksum list $2"; return 0; }
   if [ $DRY = 1 ]; then plan "check sha256 of $3 files against $(basename "$2")"; return 0; fi
-  info "checking sha256 of $3 (reads every file once; a few minutes for the 106 GB)"
+  info "checking sha256 of $3 (reads every file once: a few minutes for the 106 GB model, seconds for the 0.8 GB drafter)"
   ( cd "$1" && sha256sum --quiet -c "$2" ) || return 1
 }
 # a check that passed is remembered (state "verified:DIR"); one that failed is run again next time

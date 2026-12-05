@@ -9,8 +9,11 @@ Qwen4-35B-A3B with an OpenAI API, in one command. It is the [cookbook](b70-cookb
 **Credit:** B-Line, built on Niluthon's Xenithium. The DFlash2 drafter is RadixArk's (no licence published): the
 installer downloads it from their page to your disk and never re-hosts it. Qwen4-35B-A3B is Qwen's.
 
-**Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`) and its
-card detection was run read-only on a 12-card box. It has not yet been run end to end on real cards. The cookbook's manual
+**Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`). Steps 1-5
+ran for real on a 12-card box that serves other models on its other cards (`--pci` two cards, `--share-host`,
+`--no-serve`, existing model files with `--model-dir`): checks 3 s, driver download and unpack 4 s, build with the host
+tests 9.5 minutes (16 jobs), model and drafter found and checked in 1 s. Serving (steps 6-7) has not yet been run on
+real cards. The cookbook's manual
 steps are what we measured; this script is the same steps in order.
 
 ```bash
