@@ -30,14 +30,17 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
       throw std::runtime_error("fabric: device " + std::to_string(r) + " requested, " + std::to_string(loader.size()) + " visible (" +
                                std::to_string(ranks_.size()) + " card(s) needed)");
 
-  // name every card (and refuse a bad XEN_EMU_CARD) before anything is allocated on it
+  // name every card (and refuse a bad XEN_EMU_CARD / XEN_LAUNCH_PROFILE) before anything is allocated on it
   std::vector<std::string> bdfs;
   bdfs.reserve(ranks_.size());
+  std::vector<l0::DeviceInfo> infos;
   for (size_t r : ranks_) {
     const l0::DeviceInfo info = loader.info(r);
     rt::log_card(r, info);
+    infos.push_back(info);
     bdfs.push_back(info.has_pci ? info.pci_bdf() : std::string());
   }
+  const std::vector<rt::LaunchProfile> profiles = rt::resolve_launch_profiles(infos);
   topo_ = util::PciTopology::probe(bdfs);
   spin_backoff_ = util::spin_backoff_from_env(host_staged());
   if (ranks_.size() > 1 && (p2p_mode_ != util::P2pMode::Peer || spin_backoff_ != 0 || host_tuning_.any())) {
@@ -49,6 +52,7 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
     devs_.push_back(loader.device(r));
     sdevs_.push_back(find_sycl_device(loader.device(r)));
   }
+  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profiles[i]);
 
   // One SYCL context over all ranks (the only way a kernel may later touch a
   // peer-written buffer); Level Zero borrows its native handle.

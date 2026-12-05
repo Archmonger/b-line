@@ -102,7 +102,7 @@ struct DfTopkWire {
   uint32_t *peer2_inbox = nullptr;  // card ^ 2's (four cards; null: two)
   int32_t *step = nullptr;          // device counter (parity)
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = 2800000000ull;
+  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
   uint32_t spin_backoff = 0;        // XEN_SPIN_BACKOFF (GT cycles)
   uint32_t *hop1_inbox = nullptr;   // optional hybrid intra-RC hop 1 inbox (local VRAM, 0 backoff; null = use inbox)
 };

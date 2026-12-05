@@ -28,6 +28,7 @@
 
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/embed/ple_ref.hpp"
+#include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
 
 namespace xenithium::kernels {
 
@@ -97,7 +98,7 @@ struct PleWait {
   const uint32_t *want = nullptr;  // pinned: the step's number (written before the submission)
   const uint32_t *word = nullptr;  // pinned: the published number (written after the rows)
   uint32_t *error = nullptr;       // pinned
-  uint64_t wait_cycles = 2800000000ull;  // >= 1 s at 2.8 GHz
+  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
   uint32_t spin_backoff = 0;             // XEN_SPIN_BACKOFF (GT cycles); 0 = exact prior behaviour
 };
 // rows x emb bf16 elements, emb a multiple of 128.

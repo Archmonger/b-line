@@ -196,7 +196,7 @@ struct QsaPairMail {
   uint32_t *inbox = nullptr;       // this card's (the partner writes it), qsa_pair_words(rows_max, hq) words
   uint32_t *peer_inbox = nullptr;  // the partner's (card ^ 1)
   uint32_t *error = nullptr;       // device word, 1 after a timed-out wait
-  uint64_t wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz (a prefill call's partner may still be selecting)
+  uint64_t wait_cycles = rt::wait_bound_cycles(4000);  // >= 4 s (a prefill call's partner may still be selecting)
   int rows_max = 0;                // rows per parity
   uint32_t spin_backoff = 0;       // XEN_SPIN_BACKOFF (GT cycles)
 };

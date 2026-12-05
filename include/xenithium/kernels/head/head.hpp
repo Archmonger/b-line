@@ -24,6 +24,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/rows.hpp"  // kMaxRows (kPickMaxRows)
+#include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
 
 namespace xenithium::kernels {
 
@@ -56,7 +57,7 @@ struct PickWire {
   uint32_t *peer_inbox = nullptr;
   int32_t *step = nullptr;
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = 2800000000ull;  // >= 1 s at 2.8 GHz
+  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
   uint32_t *peer2_inbox = nullptr;       // four cards: card ^ 2's inbox (null = two cards)
   uint32_t spin_backoff = 0;             // XEN_SPIN_BACKOFF (GT cycles)
   uint32_t *hop1_inbox = nullptr;        // optional hybrid intra-RC hop 1 inbox (local VRAM, 0 backoff; null = use inbox)
