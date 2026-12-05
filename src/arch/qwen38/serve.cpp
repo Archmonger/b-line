@@ -63,7 +63,7 @@ void check_expert_forms(const serve::Options &o, const Config &c) {
   }
   if (o.decode_moe == "w4a8") throw serve::OptionError("--decode-moe w4a8: this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--decode-moe auto|w8a16|w4a16)");
   if (o.prefill_moe == "w4a8" || o.prefill_moe == "w4a16-fast")
-    throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16)");
+    throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16|w4a16)");
   if (o.moe_cpu != "off") throw serve::OptionError("--moe-cpu " + o.moe_cpu + ": the CPU path reads int4 experts; with int8 experts (w8r1) every expert stays on the two cards (--moe-cpu off)");
   if (o.tp == 4) throw serve::OptionError("int8 experts (w8r1) run on two cards (--tp 2)");
   if (o.tp == 1 && !util::env_flag("XEN_W8_ONE_CARD"))

@@ -803,7 +803,7 @@ TpBlobCheck check_tp_blob(xenithium::Fabric &fab, size_t card, const xenithium::
   size_t tp_stride = 0;
   const k::MoeBlobLayout tp_lay = q38::expert_tp_layout(cfg, store.cards(), &tp_stride);
   if (tp_stride != store.stride())
-    throw std::runtime_error("store: the per-card blob stride is " + std::to_string(store.stride()) + " bytes, moe_tp_layout gives " + std::to_string(tp_stride));
+    throw std::runtime_error("store: the per-card blob stride is " + std::to_string(store.stride()) + " bytes, expert_tp_layout gives " + std::to_string(tp_stride));
   std::vector<uint8_t> want(tp_stride, 0), got(tp_stride);
   k::moe_split_tp(q38::moe_blob_layout(lay), cfg.hidden, cfg.moe_inter, store.cards(), static_cast<int>(card), full.data(), tp_lay, want.data(), q38::moe_wfmt(cfg));
   fab.compute(card).memcpy(got.data(), blob, got.size()).wait();

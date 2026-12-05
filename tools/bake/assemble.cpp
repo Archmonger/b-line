@@ -64,9 +64,11 @@ int cmd_assemble(const Args &a) {
       const auto md = xenithium::arch::qwen38::safetensors_metadata(out + e);
       const auto it = md.find("xenithium_expert_format");
       const std::string got = it == md.end() ? "" : it->second;
-      if ((expert_bits == 8) != (got == "w8r1"))
-        throw std::runtime_error("assemble: " + out + e + " holds " + (got == "w8r1" ? "int8-row (w8r1)" : "int4") + " experts, --expert-bits " +
-                                 std::to_string(expert_bits) + " asks for " + (expert_bits == 8 ? "int8 rows" : "int4") + ": every layer must come from one bake");
+      const bool ok = expert_bits == 8 ? got == "w8r1" : (got.empty() || got == "w4g128");  // (int4 bakes and AutoRound exports name none)
+      if (!ok)
+        throw std::runtime_error("assemble: " + out + e + ": its metadata names expert format '" + (got.empty() ? std::string("none") : got) + "', --expert-bits " +
+                                 std::to_string(expert_bits) + " asks for " + (expert_bits == 8 ? "int8 rows (w8r1)" : "int4 (w4g128)") +
+                                 ": every layer must come from one bake of that format");
     }
     if (!fs::exists(out + n)) {
       if (natives == "required") throw std::runtime_error("assemble: layer " + std::to_string(l) + " has no native blobs (" + out + n + "; --natives optional for the RTN flow)");

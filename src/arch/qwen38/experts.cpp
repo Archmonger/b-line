@@ -137,22 +137,28 @@ std::map<std::string, std::string> safetensors_metadata(const std::string &path)
 }
 
 std::string check_expert_files(const model::Checkpoint &ck, ExpertFormat fmt) {
-  // every shard that holds a layer's expert 0 (the bake writes one experts-LNN file per layer). Both formats' tensor names
-  // are looked up, so a config copied onto the other format's files is named here (the reads would only miss its tensors).
+  // every shard that holds a routed expert's gate_proj (the bake writes one experts-LNN file per layer; another export may
+  // spread a layer's experts over several shards). Both formats' tensor names are looked up, so a config copied onto the
+  // other format's files is named here (the reads would only miss its tensors).
   const bool w8 = fmt == ExpertFormat::w8r1;
-  auto int8_rows = [&](int l) -> const model::TensorInfo * {
-    const model::TensorInfo *t = ck.find(expert_name(l, 0, "gate_proj", "weight"));
+  auto int8_rows = [&](int l, int e) -> const model::TensorInfo * {
+    const model::TensorInfo *t = ck.find(expert_name(l, e, "gate_proj", "weight"));
     return t && t->dtype == model::DType::i8 ? t : nullptr;  // (a BF16 source's per-expert weight is not int8 rows)
   };
-  auto int4 = [&](int l) { return ck.find(expert_name(l, 0, "gate_proj", "qweight")); };
+  auto int4 = [&](int l, int e) { return ck.find(expert_name(l, e, "gate_proj", "qweight")); };
   std::set<uint32_t> shards;
   for (int l = 0;; ++l) {
-    const model::TensorInfo *own = w8 ? int8_rows(l) : int4(l), *other = w8 ? int4(l) : int8_rows(l);
-    if (!own && !other) break;
-    if (!own)
-      return "layer " + std::to_string(l) + ": the config says " + (w8 ? "int8 experts (w8r1)" : "int4 experts (w4g128)") + " but the expert tensors are " +
-             (w8 ? "int4 (qweight / qzeros / scales)" : "int8 rows (weight / weight_scale)") + ": a config copied onto other files";
-    shards.insert(own->shard);
+    int e = 0;
+    for (;; ++e) {
+      const model::TensorInfo *own = w8 ? int8_rows(l, e) : int4(l, e), *other = w8 ? int4(l, e) : int8_rows(l, e);
+      if (!own && !other) break;
+      if (!own)
+        return "layer " + std::to_string(l) + " expert " + std::to_string(e) + ": the config says " + (w8 ? "int8 experts (w8r1)" : "int4 experts (w4g128)") +
+               " but the expert tensors are " + (w8 ? "int4 (qweight / qzeros / scales)" : "int8 rows (weight / weight_scale)") +
+               ": a config copied onto other files";
+      shards.insert(own->shard);
+    }
+    if (e == 0) break;  // no routed experts in this layer: past the last layer
   }
   for (const uint32_t s : shards) {
     const model::ShardInfo &sh = ck.shards()[s];
