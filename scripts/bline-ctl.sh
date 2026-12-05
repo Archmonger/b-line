@@ -133,7 +133,8 @@ supervise() {
   [ "${BLINE_TAG:-}" = "$BLINE_HOME:supervisor" ] || exec env BLINE_TAG="$BLINE_HOME:supervisor" "$0" supervise
   echo $$ > "$RUN/supervisor.pid"
   trap 'exit 0' TERM INT
-  local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} c name cards port nodes now d f
+  local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} retry_min=${BLINE_RETRY_MIN:-0} c name cards port nodes now d f why
+  [[ $retry_min =~ ^[0-9]+$ ]] || retry_min=0
   declare -A started=() fails=() next=()
   log "supervisor up (pid $$)"
   while :; do
@@ -145,8 +146,12 @@ supervise() {
         # it died: right after its start counts as a failure in a row, and the next try waits longer (up to 5 min)
         if [ $((now - started[$name])) -lt "$quick" ]; then fails[$name]=$(( ${fails[$name]:-0} + 1 )); else fails[$name]=0; fi
         d=0; f=${fails[$name]}; [ "$f" -le 6 ] || f=6; [ "$f" = 0 ] || { d=$(( 15 << (f - 1) )); [ "$d" -le 300 ] || d=300; }
+        # BLINE_RETRY_MIN=S: never start a copy again sooner than S seconds after it died (default 0: a copy that ran
+        # for a while is started again at once). For machines that want a pause between one engine's stop and the next start.
+        if [ "$d" -lt "$retry_min" ]; then d=$retry_min; why=" (next try in ${d}s: BLINE_RETRY_MIN; see $LOGS/$name.log)"; else why=; fi
+        [ "$f" = 0 ] || why=" (died within ${quick}s of its start, ${fails[$name]} time(s) in a row; next try in ${d}s; see $LOGS/$name.log)"
         next[$name]=$((now + d))
-        log "$name is down$([ "$d" = 0 ] || echo " (died within ${quick}s of its start, ${fails[$name]} time(s) in a row; next try in ${d}s; see $LOGS/$name.log)")"
+        log "$name is down$why"
       fi
       [ "${next[$name]:-0}" -le "$now" ] || continue
       next[$name]=

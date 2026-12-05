@@ -160,7 +160,9 @@ sends SIGKILL, names what still runs and exits 1.
 
 `start` runs a small supervisor (a shell loop, your user, no system service). It starts the copies one after the other
 (they all write `models/qwen4-35b-a3b.env` at start) and restarts any copy or the router that dies. A copy that dies
-within 2 minutes of its start is tried again after a pause that grows from 15 s to 5 minutes (its log says why). It does
+within 2 minutes of its start is tried again after a pause that grows from 15 s to 5 minutes (its log says why);
+`BLINE_RETRY_MIN=S` makes every restart wait at least S seconds (for hosts that want a pause between one engine's stop
+and the next start). It does
 not survive a reboot; for that, use the unit `unit` prints. Every process it starts carries a tag in its environment, and
 `stop` only signals tagged processes, so a pid file left from before a reboot never hits another program.
 

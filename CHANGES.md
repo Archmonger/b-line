@@ -169,7 +169,8 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   Later: `--pci LIST` (exact cards by PCI address; Level Zero numbers checked with a masked `xenithium-probe`),
   `--share-host` (beside other GPU programs on other cards; off by default, with a warning), `--no-serve` (steps 1-5
   only), `--model-dir` more than once; a card another program has open (its render node) is refused, also by
-  `bline-ctl.sh` before it starts a copy; `BLINE_STOP_KILL=0` (stop never sends SIGKILL); a check for oneDNN's headers
+  `bline-ctl.sh` before it starts a copy; `BLINE_STOP_KILL=0` (stop never sends SIGKILL), `BLINE_RETRY_MIN` (a
+  minimum pause before a copy is started again); a check for oneDNN's headers
   before the build; `XEN_ONEAPI` may name a conda / pip oneAPI environment (`scripts/oneapi-env.sh`).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.
