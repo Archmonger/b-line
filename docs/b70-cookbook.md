@@ -10,6 +10,8 @@ RadixArk (not included; see [drafting.md](drafting.md)). Qwen4 by Qwen.
 This is an unofficial port. It is not made or endorsed by Niluthon and is not part of upstream Xenithium
 (<https://github.com/Niluthon/Xenithium>). Upstream is adding its own Qwen4 support; when that ships, prefer it.
 
+**One command instead:** `scripts/install.sh` runs steps 1-6 below for you (see [install.md](install.md)). This page is the manual path and keeps every detail.
+
 ## What you get
 
 | | 2 cards (TP2) | 1 card (TP1) |

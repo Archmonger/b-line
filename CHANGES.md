@@ -160,5 +160,11 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
 - `docs/b70-cookbook.md`: build, bake, serve on one or two Arc Pro B70 cards, bench, results and known limits.
 - `docs/drafting.md`: the DFlash 2 drafter (RadixArk), what we changed around it, acceptance and speed with it on and off.
 - `scripts/b70/`: the cookbook's scripts (runtime download, build, bake, serve, bench, checks). They are new files.
+- `scripts/install.sh`, `docs/install.md`: one command from a fresh Ubuntu 26.04 box to a served Qwen4-35B-A3B (checks,
+  runtime, build, download with pinned revisions and sha256, bake, serve, smoke test, uninstall). It calls the
+  `scripts/b70/` scripts. With 3 to 8 cards it runs several copies (default 2 cards each) behind `scripts/bline-router.py`
+  (Python 3 standard library; one port, one API key, least-busy copy, same conversation to the same copy, health checks,
+  429 when full); `scripts/bline-ctl.sh` starts, stops and restarts them. `scripts/data/*.sha256` list the pinned model
+  files. New files; no engine code changed. Tests: `tests/install/` (fakes, host only).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.

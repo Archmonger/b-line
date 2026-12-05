@@ -17,6 +17,24 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-05: one-command install (`scripts/install.sh`) and several copies behind a router
+
+- What changed: new `scripts/install.sh` (checks, Intel 26.44 runtime, build, model + drafter at pinned revisions with
+  sha256, bake, serve, smoke test, `--dry-run`, resume, `--uninstall`), `scripts/bline-ctl.sh` (start / stop / status /
+  logs, restarts a copy that dies) and `scripts/bline-router.py` (one port and one API key in front of several copies:
+  least-busy, same conversation to the same copy, health checks, backpressure). With 3 to 8 cards the default is copies of
+  2 cards each (an odd card makes one 1-card copy); `--copies-of 1` makes 1-card copies. README Quick start is now one
+  command; the cookbook stays as the manual path. See [docs/install.md](docs/install.md).
+- Measured on: nothing on cards. Host tests only: fake machines for 1, 2, 3, 5, 8 and 12 cards (plan printed, resume after a
+  failed step, a killed copy restarted, uninstall), the router against fake backends (passthrough, SSE, key check,
+  stickiness, least-busy, dead copy skipped, all-busy 429, no bodies in the log), and the card detection run read-only on a
+  12-card Ubuntu 26.04 box.
+- Result: no speed numbers. The totals for 3-8 cards in docs/install.md (for example 4 cards as 2 x 2 about 2,240; 8 cards
+  as 4 x 2 about 4,490, as 8 x 1 about 6,180 tok/s at 16 users per copy) are copies times the measured one-copy total, an
+  estimate that has not been measured. One user stays 443 tok/s on a 2-card copy and 334 on a 1-card copy.
+- Raw logs: `tests/install/` holds the tests, not run logs.
+- Replaces: nothing.
+
 ## 2026-12-05: replications on kernel 7.0.0-44 (#1, #2) and the script fixes they led to
 
 - What changed: four script fixes from the testers' snags. (1) `NEO_DIR`: the old hint printed by `get-neo-26.44.sh`
