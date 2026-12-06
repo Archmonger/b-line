@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/embed/ple.hpp"
 
 #include <stdexcept>
@@ -27,6 +28,7 @@ class PleGate;
 template <bool TREE>
 class PleConv;
 class PleMove;
+class PleMoveMany;
 class PleConvRows;
 class PleRing;
 
@@ -351,6 +353,53 @@ sycl::event ple_move(sycl::queue &q, const PleShape &s, const PleState &st, int 
 #pragma unroll
     for (int x = 0; x < kTreeRows; ++x)
       if ((mv >> x) & 1u) ring[static_cast<size_t>((p0 + x) % kPleRing) * C + c] = v[x];
+  });
+}
+
+sycl::event ple_move_many(sycl::queue &q, const PleShape &s, const PleState &st, const PleMoveSeg *segs, int n_segs) {
+  static_assert(kTreeRows <= 16, "4 bits per tree row");
+  static_assert(sizeof(PleMoveSeg::from) / sizeof(int) == kTreeRows, "PleMoveSeg::from matches kTreeRows");
+  if (!segs || n_segs < 1 || n_segs > kPleMoveSegs) throw std::invalid_argument("ple_move_many: 1..16 segments");
+  struct Seg {
+    int slot, p0;
+    uint32_t mv;
+    uint64_t from;  // 4 bits per row
+  };
+  struct Many {
+    Seg seg[kPleMoveSegs];
+  } b{};
+  int n_active = 0;
+  for (int i = 0; i < n_segs; ++i) {
+    const PleMoveSeg &ms = segs[i];
+    if (ms.slot < 0 || ms.p0 < 0 || ms.n < 1 || ms.n > kTreeRows || ms.from[0] != 0)
+      throw std::invalid_argument("ple_move_many: slot, p0 >= 0, 1..16 rows from the root");
+    for (int j = 0; j < i; ++j)
+      if (segs[j].slot == ms.slot) throw std::invalid_argument("ple_move_many: a slot twice");
+    uint32_t mv = 0;
+    uint64_t word = 0;
+    for (int x = 0; x < ms.n; ++x) {
+      if (x > 0 && (ms.from[x] <= ms.from[x - 1] || ms.from[x] >= kTreeRows))
+        throw std::invalid_argument("ple_move_many: rows descend the tree");
+      word |= static_cast<uint64_t>(ms.from[x]) << (4 * x);
+      if (ms.from[x] != x) mv |= 1u << x;
+    }
+    if (mv) b.seg[n_active++] = Seg{ms.slot, ms.p0, mv, word};
+  }
+  if (n_active == 0) return sycl::event{};
+  const int C = s.width();
+  const size_t slot_elems = st.slot_elems;
+  ple_bf16 *base = st.ring;
+  return q.parallel_for<PleMoveMany>(sycl::range<2>(static_cast<size_t>(n_active), static_cast<size_t>(C)), [=](sycl::item<2> it) {
+    const Seg g = b.seg[static_cast<int>(it[0])];
+    const int c = static_cast<int>(it[1]);
+    ple_bf16 *ring = base + static_cast<size_t>(g.slot) * slot_elems;
+    ple_bf16 v[kTreeRows];
+#pragma unroll
+    for (int x = 0; x < kTreeRows; ++x)
+      if ((g.mv >> x) & 1u) v[x] = ring[static_cast<size_t>((g.p0 + static_cast<int>((g.from >> (4 * x)) & 15u)) % kPleRing) * C + c];
+#pragma unroll
+    for (int x = 0; x < kTreeRows; ++x)
+      if ((g.mv >> x) & 1u) ring[static_cast<size_t>((g.p0 + x) % kPleRing) * C + c] = v[x];
   });
 }
 

@@ -1771,6 +1771,39 @@ void tree_case(TreeRig &g, const std::vector<TreeSeg> &segs, int code, uint32_t 
       else std::snprintf(what, sizeof what, "%s: segment %zu path to row %d: the next steps", tag.c_str(), si, end), t.fail(what);
     }
   }
+  // XEN_ACCEPT_BATCH: when a step has 2+ tree segments, qsa_kv_move_many == per-segment qsa_kv_move byte for byte
+  std::vector<k::QsaMoveSeg> batch_ms;
+  for (size_t si = 0, rb = 0; si < segs.size(); rb += static_cast<size_t>(segs[si].n), ++si) {
+    const TreeSeg &sg = segs[si];
+    if (sg.par.empty()) continue;
+    const auto path = tree_path(sg.par, sg.n - 1);
+    k::QsaMoveSeg ms{sg.slot, sg.pos, static_cast<int>(rb), k::QsaMove{}};
+    ms.mv.n = static_cast<int>(path.size());
+    std::copy(path.begin(), path.end(), ms.mv.from);
+    batch_ms.push_back(ms);
+  }
+  if (batch_ms.size() >= 2) {
+    auto snap_all = [&](bool batched) {
+      restore(g);
+      tree_step(g, segs, code, x, true);
+      for (size_t c = 0; c < g.d.size(); ++c) {
+        if (batched) {
+          k::qsa_kv_move_many(*g.d[c].q, g.d[c].s, &g.c[c], 1, batch_ms.data(), static_cast<int>(batch_ms.size()));
+        } else {
+          for (const auto &ms : batch_ms)
+            k::qsa_kv_move(*g.d[c].q, g.d[c].s, &g.c[c], 1, ms.slot, ms.p0, ms.r0, ms.mv);
+        }
+        g.d[c].q->wait_and_throw();
+      }
+      std::vector<std::vector<uint8_t>> out;
+      for (const auto &ms : batch_ms)
+        for (size_t c = 0; c < g.d.size(); ++c) out.push_back(path_state(g, static_cast<int>(c), ms.slot, ms.p0, ms.mv.n));
+      return out;
+    };
+    ++t.moves;
+    if (snap_all(true) == snap_all(false)) ++t.moves_ok;
+    else std::snprintf(what, sizeof what, "%s: qsa_kv_move_many vs sequential qsa_kv_move", tag.c_str()), t.fail(what);
+  }
 }
 
 const std::vector<std::vector<int>> &tree_shapes() {
@@ -1857,9 +1890,13 @@ void test_tree_refusals(xenithium::Fabric &f, const Model &m) {
   bad.from[0] = 1, bad.from[1] = 2, bad.from[2] = 3;  // from[0] != 0
   ok &= throws([&] { k::qsa_kv_move(*d.q, d.s, &c, 1, 0, 100, 0, bad); });
   ok &= throws([&] { k::qsa_kv_move(*d.q, d.s, &d.c, 1, 0, 100, 0, k::QsaMove{2, {0, 1}}); });  // no tkc
+  const k::QsaMoveSeg dup[2] = {{0, 100, 0, k::QsaMove{2, {0, 2}}}, {0, 100, 2, k::QsaMove{2, {0, 2}}}};
+  ok &= throws([&] { k::qsa_kv_move_many(*d.q, d.s, &c, 1, dup, 2); });  // duplicate slot
+  ok &= throws([&] { k::qsa_kv_move_many(*d.q, d.s, &c, 1, dup, 0); });  // empty
+  ok &= throws([&] { k::qsa_kv_move_many(*d.q, d.s, &d.c, 1, dup, 1); });  // no tkc
   d.q->wait_and_throw();
   expect(ok, "trees: qsa_store refuses a tree step; qsa_decode refuses one without tkc, records or with more than 13 rows a segment; "
-             "qsa_kv_move refuses a path not starting at 0 / not increasing, or a cache without tkc");
+             "qsa_kv_move / qsa_kv_move_many refuse malformed paths, duplicate slots, or caches without tkc");
   free_card(f, d);
 }
 

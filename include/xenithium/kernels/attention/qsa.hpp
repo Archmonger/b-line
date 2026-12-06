@@ -287,6 +287,14 @@ struct QsaMove {
   int from[kTreeRows] = {};   // step row (in the segment) of accepted position x
 };
 sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *caches, int n_caches, int slot, int p0, int r0, const QsaMove &mv);
+// XEN_ACCEPT_BATCH: qsa_kv_move of up to kQsaMoveSegs segments of one step (distinct slots: each moves within its own
+// pages and ring) in one launch per kQsaMoveCaches caches; the same bytes as one qsa_kv_move per segment, in order.
+inline constexpr int kQsaMoveSegs = 16;
+struct QsaMoveSeg {
+  int slot = 0, p0 = 0, r0 = 0;
+  QsaMove mv;
+};
+sycl::event qsa_kv_move_many(sycl::queue &q, const QsaShape &s, const QsaCache *caches, int n_caches, const QsaMoveSeg *segs, int n_segs);
 // qsa_decode's cache writes only (the qkv / idx projections and prep: K / V,
 // scales, the raw-key ring and compressed keys), bit for bit what qsa_decode stores for these rows;
 // no attention, no output, no wire. For a pass whose output nobody reads (the drafter's pass 1 on a

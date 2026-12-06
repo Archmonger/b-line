@@ -1564,18 +1564,53 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
   std::vector<uint8_t> moves(ns, 0);
   for (size_t i = 0; i < ns; ++i) moves[i] = paths[i] != nullptr && k::tree_path_moves(words[i], kv_in_step_area);
   if (std::ranges::none_of(moves, [](uint8_t m) { return m != 0; })) return;
-  for (int c = 0; c < nc_; ++c) {
-    auto &q = fab_.compute(c);
-    Card &K = *cards_[static_cast<size_t>(c)];
-    std::vector<k::QsaCache> qc;
-    for (int l : qs_.layers) qc.push_back(K.qc[static_cast<size_t>(l)]);
+  // XEN_ACCEPT_BATCH=1 (default off): batch every moving segment's QSA and PLE moves into one launch per card
+  // (matching qwen35's XEN_ACCEPT_BATCH for gqa_kv_move_many).
+  static const bool accept_batched = [] {
+    const char *e = std::getenv("XEN_ACCEPT_BATCH");
+    return e && e[0] == '1';
+  }();
+  if (accept_batched) {
+    std::vector<k::QsaMoveSeg> qms;
+    std::vector<k::PleMoveSeg> pms;
     for (size_t i = 0; i < ns; ++i) {
       if (!moves[i]) continue;
-      k::QsaMove mv;
-      mv.n = n[i];
-      for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x];
-      k::qsa_kv_move(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), run_slots_[i], static_cast<int>(p0[i]), row0[i], mv);
-      k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);  // a leading chain: nothing
+      k::QsaMoveSeg qm{run_slots_[i], static_cast<int>(p0[i]), row0[i], k::QsaMove{}};
+      qm.mv.n = n[i];
+      for (int x = 0; x < n[i]; ++x) qm.mv.from[x] = paths[i][x];
+      qms.push_back(qm);
+      if (words[i] != 0) {  // a leading chain leaves the PLE ring unchanged
+        k::PleMoveSeg pm{run_slots_[i], static_cast<int>(p0[i]), n[i], {}};
+        for (int x = 0; x < n[i]; ++x) pm.from[x] = paths[i][x];
+        pms.push_back(pm);
+      }
+    }
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[static_cast<size_t>(c)];
+      std::vector<k::QsaCache> qc;
+      for (int l : qs_.layers) qc.push_back(K.qc[static_cast<size_t>(l)]);
+      for (size_t i0 = 0; i0 < qms.size(); i0 += k::kQsaMoveSegs)
+        k::qsa_kv_move_many(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), qms.data() + i0,
+                            static_cast<int>(std::min<size_t>(k::kQsaMoveSegs, qms.size() - i0)));
+      for (size_t i0 = 0; i0 < pms.size(); i0 += k::kPleMoveSegs)
+        k::ple_move_many(q, ps_.shape, K.ple_st, pms.data() + i0,
+                         static_cast<int>(std::min<size_t>(k::kPleMoveSegs, pms.size() - i0)));
+    }
+  } else {
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[static_cast<size_t>(c)];
+      std::vector<k::QsaCache> qc;
+      for (int l : qs_.layers) qc.push_back(K.qc[static_cast<size_t>(l)]);
+      for (size_t i = 0; i < ns; ++i) {
+        if (!moves[i]) continue;
+        k::QsaMove mv;
+        mv.n = n[i];
+        for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x];
+        k::qsa_kv_move(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), run_slots_[i], static_cast<int>(p0[i]), row0[i], mv);
+        k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);  // a leading chain: nothing
+      }
     }
   }
   if (dflash_ && any_off_chain) {  // the verify's feature rows in path order

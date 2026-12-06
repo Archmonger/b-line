@@ -1464,6 +1464,7 @@ QsaEvents qsa_store(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, 
 // ---- the accepted path of a tree step to the chain's slots ----
 namespace {
 class QsaKvMoveK;
+class QsaKvMoveManyK;
 // one launch's caches (kernel arguments by value)
 struct QsaMoveBufs {
   uint8_t *k[kQsaMoveCaches], *v[kQsaMoveCaches];
@@ -1544,6 +1545,103 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
             const int blk = (p0 + x) / kQsaCompress;
             const size_t kr = static_cast<size_t>(b.pages[l][blk / kQsaPageBlocks]) * kQsaPageBlocks + blk % kQsaPageBlocks;
             reinterpret_cast<chunk *>(b.kc[l])[kr * kRow + c] = reinterpret_cast<const chunk *>(b.tkc[l])[static_cast<size_t>(r0 + fx) * kRow + c];
+          }
+        }
+      }
+    });
+  }
+  return e;
+}
+
+sycl::event qsa_kv_move_many(sycl::queue &q, const QsaShape &s, const QsaCache *caches, int n_caches, const QsaMoveSeg *segs, int n_segs) {
+  static_assert(kQsaTreeRows <= 16, "4 bits per tree row");
+  if (n_caches < 1 || !caches || !segs || n_segs < 1 || n_segs > kQsaMoveSegs)
+    throw std::invalid_argument("qsa_kv_move_many: caches and 1.." + std::to_string(kQsaMoveSegs) + " segments");
+  struct Seg {
+    int slot, p0, r0, n;
+    uint64_t from;  // 4 bits per accepted row
+  };
+  struct ManyBufs {
+    uint8_t *k[kQsaMoveCaches], *v[kQsaMoveCaches];
+    float *ks[kQsaMoveCaches], *vs[kQsaMoveCaches];
+    bf16 *kc[kQsaMoveCaches], *ring[kQsaMoveCaches];
+    const bf16 *tkc[kQsaMoveCaches];
+    const int32_t *pages[kQsaMoveCaches];
+    int slot_pages[kQsaMoveCaches];
+    int area[kQsaMoveCaches];
+    Seg seg[kQsaMoveSegs];
+  };
+  Seg active[kQsaMoveSegs];
+  int n_active = 0;
+  for (int i = 0; i < n_segs; ++i) {
+    const QsaMoveSeg &ms = segs[i];
+    const QsaMove &mv = ms.mv;
+    if (ms.slot < 0 || ms.p0 < 0 || ms.r0 < 0 || mv.n < 1 || mv.n > kQsaTreeRows)
+      throw std::invalid_argument("qsa_kv_move_many: slot, p0 >= 0, r0 >= 0 and 1.." + std::to_string(kQsaTreeRows) + " accepted rows");
+    bool moves = false;
+    uint64_t word = 0;
+    for (int x = 0; x < mv.n; ++x) {
+      if (mv.from[x] < 0 || mv.from[x] >= kQsaTreeRows || (x == 0 ? mv.from[0] != 0 : mv.from[x] <= mv.from[x - 1]))
+        throw std::invalid_argument("qsa_kv_move_many: from[0] = 0, then strictly increasing rows below " + std::to_string(kQsaTreeRows));
+      moves |= mv.from[x] != x;
+      word |= static_cast<uint64_t>(mv.from[x]) << (4 * x);
+    }
+    if (ms.r0 + mv.from[mv.n - 1] >= kMaxRows) throw std::invalid_argument("qsa_kv_move_many: the path's step rows past kMaxRows (tkc)");
+    for (int j = 0; j < i; ++j)
+      if (segs[j].slot == ms.slot) throw std::invalid_argument("qsa_kv_move_many: a slot twice");
+    for (int l = 0; l < n_caches; ++l) {
+      const QsaCache &c = caches[l];
+      if (!c.k || !c.v || !c.kc || !c.ring || !c.pages || !c.tkc || (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) || ms.p0 + mv.from[mv.n - 1] >= c.max_tokens)
+        throw std::invalid_argument("qsa_kv_move_many: cache " + std::to_string(l) + " lacks a pool / ring / page table / tkc, or the path passes its capacity");
+      if (s.kv_ways() > 1 && c.tree_row0 < 0)
+        throw std::invalid_argument("qsa_kv_move_many: the KV split by tokens needs cache " + std::to_string(l) + "'s step area");
+    }
+    if (moves || s.kv_ways() > 1) active[n_active++] = Seg{ms.slot, ms.p0, ms.r0, mv.n, word};
+  }
+  if (n_active == 0) return {};
+  const int hkv = s.hkv(), krow = kD * s.kv_elem(), vrow = s.v_row_bytes();
+  const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens();
+  const bool scaled = qsa_kv_scaled(s.kv), v4 = qsa_kv_v4(s.kv);
+  sycl::event e;
+  for (int l0 = 0; l0 < n_caches; l0 += kQsaMoveCaches) {
+    const int nl = std::min(kQsaMoveCaches, n_caches - l0);
+    ManyBufs b{};
+    for (int i = 0; i < n_active; ++i) b.seg[i] = active[i];
+    for (int l = 0; l < nl; ++l) {
+      const QsaCache &c = caches[l0 + l];
+      b.k[l] = c.k, b.v[l] = c.v, b.ks[l] = c.ks, b.vs[l] = c.vs, b.kc[l] = c.kc, b.ring[l] = c.ring, b.tkc[l] = c.tkc;
+      b.pages[l] = c.pages, b.slot_pages[l] = c.slot_pages, b.area[l] = c.tree_row0;
+    }
+    e = q.parallel_for<QsaKvMoveManyK>(sycl::range<3>(static_cast<size_t>(n_active) * nl, static_cast<size_t>(hkv), kMoveItems), [=](sycl::item<3> it) {
+      const int l = static_cast<int>(it[0]) % nl, si = static_cast<int>(it[0]) / nl;
+      const int h = static_cast<int>(it[1]), c = static_cast<int>(it[2]);
+      const Seg g = b.seg[si];
+      const int32_t *pages = b.pages[l] + static_cast<size_t>(g.slot) * b.slot_pages[l];
+      auto slot_of = [&](int p) { return (static_cast<size_t>(pages[p / kQsaPage]) * hkv + h) * ptok + p % kQsaPage / ways; };
+      using chunk = sycl::uint4;
+      for (int x = ways > 1 ? 0 : 1; x < g.n; ++x) {
+        const int fx = static_cast<int>((g.from >> (4 * x)) & 15u);
+        if (fx == x && ways == 1) continue;
+        if (ways == 1 || (g.p0 + x) % ways == side) {
+          const size_t src = ways > 1 ? static_cast<size_t>(b.area[l]) + static_cast<size_t>(g.r0 + fx) * hkv + h : slot_of(g.p0 + fx);
+          const size_t dst = slot_of(g.p0 + x);
+          if (c * kMoveChunk < krow) reinterpret_cast<chunk *>(b.k[l] + dst * krow)[c] = reinterpret_cast<const chunk *>(b.k[l] + src * krow)[c];
+          if (c * kMoveChunk < vrow) reinterpret_cast<chunk *>(b.v[l] + dst * vrow)[c] = reinterpret_cast<const chunk *>(b.v[l] + src * vrow)[c];
+          if (scaled && c == 0) {
+            b.ks[l][dst] = b.ks[l][src];
+            if (v4) reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];
+            else b.vs[l][dst] = b.vs[l][src];
+          }
+        }
+        if (fx == x) continue;
+        if (h == 0 && c * kMoveChunk < kID * 2) {
+          auto *ring = reinterpret_cast<chunk *>(b.ring[l] + static_cast<size_t>(g.slot) * kQsaRing * kID);
+          constexpr int kRow = kID * 2 / kMoveChunk;
+          ring[((g.p0 + x) % kQsaRing) * kRow + c] = ring[((g.p0 + fx) % kQsaRing) * kRow + c];
+          if ((g.p0 + x + 1) % kQsaCompress == 0) {
+            const int blk = (g.p0 + x) / kQsaCompress;
+            const size_t kr = static_cast<size_t>(pages[blk / kQsaPageBlocks]) * kQsaPageBlocks + blk % kQsaPageBlocks;
+            reinterpret_cast<chunk *>(b.kc[l])[kr * kRow + c] = reinterpret_cast<const chunk *>(b.tkc[l])[static_cast<size_t>(g.r0 + fx) * kRow + c];
           }
         }
       }

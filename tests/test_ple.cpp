@@ -569,6 +569,45 @@ void test_trees(xenithium::Fabric &f, const Model &m, const char *tag) {
   free_card(f, d);
 }
 
+// XEN_ACCEPT_BATCH: ple_move_many across multiple distinct slots == sequential ple_move, byte for byte, plus refusals.
+void test_ple_move_many(xenithium::Fabric &f, const Model &m, const char *tag) {
+  constexpr int S = 4;
+  auto &q = f.compute(0);
+  const size_t RE = k::ple_ring_elems(m.s), total = static_cast<size_t>(S) * RE;
+  bf16 *ring = static_cast<bf16 *>(f.alloc(0, total * 2));
+  const k::PleState st{ring, RE};
+  std::mt19937 rng(0x504c454du);
+  std::vector<uint16_t> init(total), ref(total), bat(total);
+  for (auto &x : init) x = static_cast<uint16_t>(rng() & 0xffffu);
+  const k::PleMoveSeg segs[S] = {
+      {0, 29, 4, {0, 2, 3, 6}},  // wraps ring (29..35 % 32)
+      {1, 10, 3, {0, 1, 2}},     // leading chain (no-op)
+      {2, 61, 5, {0, 1, 4, 5, 7}},
+      {3, 0, 3, {0, 3, 5}},
+  };
+  q.memcpy(ring, init.data(), total * 2).wait();
+  for (int i = 0; i < S; ++i) k::ple_move(q, m.s, st, segs[i].slot, segs[i].p0, segs[i].from, segs[i].n);
+  q.memcpy(ref.data(), ring, total * 2).wait();
+  q.memcpy(ring, init.data(), total * 2).wait();
+  k::ple_move_many(q, m.s, st, segs, S);
+  q.memcpy(bat.data(), ring, total * 2).wait();
+  auto throws = [&](auto &&fn) {
+    try {
+      fn();
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  const k::PleMoveSeg dup[2] = {{0, 10, 2, {0, 2}}, {0, 12, 2, {0, 2}}};
+  const bool ref_ok = throws([&] { k::ple_move_many(q, m.s, st, dup, 2); }) &&
+                      throws([&] { k::ple_move_many(q, m.s, st, dup, 0); });
+  char what[256];
+  std::snprintf(what, sizeof what, "%s ple_move_many: 4-slot batched ring move == sequential ple_move bit for bit, and refuses duplicate/empty", tag);
+  expect(bat == ref && ref_ok, what);
+  f.release(ring);
+}
+
 }  // namespace
 
 int main() {
@@ -584,6 +623,7 @@ int main() {
     test_segments(f, model, "model dims");
     test_trees(f, small, "small");
     test_trees(f, model, "model dims");
+    test_ple_move_many(f, small, "small");
     for (int M : {1, 13, 300}) test_rows(f, small, "small", M);
     test_rows(f, model, "model dims", 64);
     {  // Qwen4-35B-A3B (qwen4_moe): hidden 2048, E = ple_embed_dim 2048 (16 heads x 128)
@@ -592,6 +632,7 @@ int main() {
       if (f.size() > 1) test_two(f, q4, "qwen4 dims");
       test_segments(f, q4, "qwen4 dims");
       test_trees(f, q4, "qwen4 dims");
+      test_ple_move_many(f, q4, "qwen4 dims");
       test_rows(f, q4, "qwen4 dims", 64);
     }
   } catch (const std::exception &e) {

@@ -19,6 +19,7 @@
 // Launches: kv GEMM (int8, dense_gemm_m4), gate (one work-group per (row, stream)), conv (one item
 // per (row, channel)); the step's rows come from the host (pinned) first. The block is replicated
 // on every card: the cards compute bit-identical residuals.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>
@@ -78,6 +79,14 @@ PleEvents ple_decode(sycl::queue &q, const PleShape &s, int rows, const ple_bf16
 // `slot`, first position p0), row from[x]'s conv input moves to position p0 + x (ring slot (p0 + x) % 32) for each x
 // with from[x] != x. A path of rows 0 .. n - 1 launches nothing (the returned event is empty then).
 sycl::event ple_move(sycl::queue &q, const PleShape &s, const PleState &st, int slot, int p0, const int *from, int n);
+// XEN_ACCEPT_BATCH: ple_move of up to kPleMoveSegs segments of one step (distinct slots) in one launch; the same ring
+// state as one ple_move per segment. Leading-chain segments are skipped; if none move, returns an empty event.
+inline constexpr int kPleMoveSegs = 16;
+struct PleMoveSeg {
+  int slot = 0, p0 = 0, n = 0;
+  int from[16] = {};  // kTreeRows (rows.hpp)
+};
+sycl::event ple_move_many(sycl::queue &q, const PleShape &s, const PleState &st, const PleMoveSeg *segs, int n_segs);
 
 // The step's PLE rows arrive while the step runs. The host submits the step with *want (a pinned
 // word) set to its sequence number, reads the rows from the drive into emb_host, then stores *word = that number.

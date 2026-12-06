@@ -1117,10 +1117,10 @@ const char *brief_of(std::string_view key) {
        "Lower: + VRAM headroom on tight cards. Takes: - a recording (~20-40 ms) whenever a dropped step shape comes back.\n"
        "Output: the same."},
       {"XEN_ACCEPT_BATCH",
-       "qwen35 (Qwen3.8-27B): run the accept of a speculative step as one launch per card instead of one set per sequence: the trained page selection's accept (XEN_TRAINED_QSA_DELTA_DIR), a draft tree's K / V moves and the closed pages' bounds. On only with the value `1`; off by default.\n"
+       "Run the accept of a speculative step as one launch per card instead of one set per sequence: on qwen35 (Qwen3.8-27B), the trained page selection's accept (XEN_TRAINED_QSA_DELTA_DIR), a draft tree's K / V moves and the closed pages' bounds; on qwen38 (Qwen4-35B-A3B / Qwen3.8 Flash-Next), a draft tree's QSA K / V / index-key moves and PLE conv-ring moves. On only with the value `1`; off by default.\n"
        "\n"
-       "Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as without.\n"
-       "Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+       "Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps.\n"
+       "Output: the same as without (the batched accept writes the same bytes; the GPU accept gates compare them)."},
       {"XEN_STEP_GRAPHS",
        "The dense 27B and llama (flint always does): records each decode step shape once as a GPU graph per card and replays it, instead of launching the step's ~2,000 kernels one by one. Needs XEN_GRAPHS on (the default).\n"
        "\n"
@@ -1866,7 +1866,7 @@ std::vector<Spec> schema() {
   {
     auto &s = add("XEN_ACCEPT_BATCH", "Batched accept of a speculative step", spec, Kind::Bool);
     s.diag = true;
-    s.scope = Scope::Qwen35;
+    s.scope = Scope::All;
     s.allow_empty = true;
   }
   {
