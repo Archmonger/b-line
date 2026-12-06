@@ -2159,7 +2159,8 @@ Model make_model_w8(int H, int I, int SI, int E, int K, int distinct, uint32_t s
 //     double sums g, u (exact in fp32 here), the sigmoid the device's own (moe_swiglu_rows), bit for bit;
 //   any data: every routed (row, expert)'s h == dense_gemm int8 on the expert's [gate; up] at the same k split, then the
 //     device swiglu; its down partial == dense_gemm int8 of the device's h row on its down matrix at the down split
-//     (fp32 bits); the shapes 1-32 rows (row tiers, two- / four-block bodies), gate_up splits 1 / 4 / 16, down 1 / 2;
+//     (fp32 bits); the shapes 1-32 rows (row tiers, two- / four-block bodies), gate_up splits 1 / 4 / 8 (the decode
+//     default at every shape) / 16, down 1 / 2;
 //   prefill (moe_rows' W8 blocks): every list row's h == the decode's h at k split 1, its y == bf16(dense_gemm of that
 //     h at down split 1), bit for bit; two calls the same bits.
 void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool exact) {
@@ -2232,7 +2233,7 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
   if (exact)
     for (size_t i = 0; i < m.w8.size(); ++i) hx[i] = exact_h(i);
   for (int rows : {1, 2, 3, 5, 8, 12, 16, 17, 32})
-    for (int ks : {1, 4, 16})
+    for (int ks : {1, 4, 8, 16})
       for (int dks : {1, 2}) {
         k::moe_decode(q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, dks);
         q.wait_and_throw();
@@ -2310,6 +2311,10 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
       const auto hp2 = read16(q, rs.h, hp.size()), yp2 = read16(q, rs.y, yp.size());
       for (size_t a = 0; a < slot.size(); ++a) {
         const size_t p1 = static_cast<size_t>(slot[a]), p2 = static_cast<size_t>(slot2[a]);
+        if (p1 >= slot.size() || p2 >= slot.size()) {  // a list position out of range: a fail, not a read past the copies
+          again = false;
+          continue;
+        }
         again &= std::equal(hp.begin() + static_cast<std::ptrdiff_t>(p1 * I), hp.begin() + static_cast<std::ptrdiff_t>((p1 + 1) * I),
                             hp2.begin() + static_cast<std::ptrdiff_t>(p2 * I));
         again &= std::equal(yp.begin() + static_cast<std::ptrdiff_t>(p1 * H), yp.begin() + static_cast<std::ptrdiff_t>((p1 + 1) * H),
@@ -2330,6 +2335,7 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
             if (static_cast<size_t>(alias(m, ids[a])) != i) continue;
             if (h1.empty()) h1 = ref_h(i, 1);
             const size_t p = static_cast<size_t>(slot[a]);
+            if (p >= slot.size()) continue;  // out of range: n stays short of M x K, the check fails
             ++n;
             h_off += std::memcmp(&hp[p * I], &h1[static_cast<size_t>(r) * I], static_cast<size_t>(I) * 2) != 0;
             // y: the prefill's own h row (the first call's, at its position p) through dense_gemm at down split 1, rounded
