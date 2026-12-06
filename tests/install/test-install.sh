@@ -29,7 +29,7 @@ inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status
     BLINE_KERNEL="${KERNEL:-7.0.0-44-generic}" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$PATH" ONEAPI_ROOT="${ONEAPI:-$D/oneapi}" \
     XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="${LIBS-libze_loader.so.1 level_zero/ze_api.h}" \
     BLINE_FAKE_DISK_GB="${DISK:-500}" BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT="${WAIT:-60}" FAKE_FAIL_BUILD="${FAILB:-}" FAKE_CRASH="$D/crash" \
-    FAKE_HF_FAIL="$D/hf-fail" FAKE_HF_BAD="$D/hf-bad" BLINE_BAKED_REV="${BREV-}" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
+    FAKE_HF_FAIL="$D/hf-fail" FAKE_HF_BAD="$D/hf-bad" BLINE_BAKED_REV="${BREV-PLACEHOLDER}" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
     XEN_ONEAPI="${XONE:-/nonexistent}" XEN_DNNL_ROOT="${XDNNL:-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
 }
 calls() { [ -f "$D/calls.log" ] || { echo 0; return; }; grep -c "^$1" "$D/calls.log" || true; }
