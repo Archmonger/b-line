@@ -19,6 +19,7 @@
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
+#include "moe/w8_swiglu.hpp"
 
 // the host form of the bf16 combine wire (moe_wire_ref.hpp) names the device's words
 static_assert(xenithium::kernels::kMoeWire16Empty == xenithium::kernels::kMoeMailEmpty, "moe_wire_ref.hpp: the empty word");
@@ -797,7 +798,12 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
     }
     const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
     const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
-    esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
+    // W8: the swiglu's product order pinned (w8_swiglu.hpp; the routed and the shared slot alike): left to the fast fp
+    // model, the one-row bodies (MC = 1, the KR = 1 row tier) multiplied (g sigmoid(g)) u and the others (g u) sigmoid(g),
+    // so a row's h depended on its step's rows. int4: the expression as it was.
+    esimd::simd<bf16, kAcc> hv;
+    if constexpr (W8) hv = w8sw::swiglu<kAcc>(gb, ub);
+    else hv = gb * sigmoid_v<kAcc>(gb) * ub;
     bf16 *hp = a.h + static_cast<size_t>(entry_base<kM>(u)) * a.HW + col;
 #pragma unroll
     for (int r = 0; r < kR; ++r) {
@@ -1692,7 +1698,7 @@ sycl::event moe_swiglu_rows(sycl::queue &q, size_t n, const float *g, const floa
     const size_t at = id[0] * kW;
     const esimd::simd<float, kW> gb = esimd::simd<bf16, kW>(esimd::block_load<float, kW>(g + at));
     const esimd::simd<float, kW> ub = esimd::simd<bf16, kW>(esimd::block_load<float, kW>(u + at));
-    const esimd::simd<bf16, kW> hv = gb * sigmoid_v<kW>(gb) * ub;  // the gate_up epilogue's expression
+    const esimd::simd<bf16, kW> hv = w8sw::swiglu<kW>(gb, ub);  // the W8 gate_up epilogue's (w8_swiglu.hpp)
     esimd::block_store<bf16, kW>(h + at, hv);
   });
 }

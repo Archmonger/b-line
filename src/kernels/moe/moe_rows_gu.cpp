@@ -14,6 +14,7 @@
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
+#include "moe/w8_swiglu.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -843,7 +844,7 @@ inline void gate_up_w8_blk_body(int j, int n, int p0, int H, int I, int G, const
     }
     const esimd::simd<float, 8 * kW> gb = esimd::simd<bf16, 8 * kW>(gs);
     const esimd::simd<float, 8 * kW> ub = esimd::simd<bf16, 8 * kW>(us);
-    esimd::simd<bf16, 8 * kW> hv = gb * sigmoid_v<8 * kW>(gb) * ub;
+    esimd::simd<bf16, 8 * kW> hv = w8sw::swiglu<8 * kW>(gb, ub);  // the decode W8 gate_up's product order (w8_swiglu.hpp)
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
       if (rb * 8 + r >= n) break;
