@@ -84,7 +84,8 @@ case $repo in
     # download: bad (a changed weight), extra (a file not in the list), link (a symlink), sums (another SHA256SUMS), format.
     mode=; [ -n "${FAKE_HF_BAD:-}" ] && [ -e "$FAKE_HF_BAD" ] && mode=$(cat "$FAKE_HF_BAD")
     fmt=rtn; [ "$mode" = format ] && fmt=other
-    printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2},"ple_embedding_dtype":"int8","quantization_config":{"quant_method":"auto-round","bits":4,"xenithium_bake":"%s"}}' "$fmt" > "$dir/config.json"
+    # (ple_embedding_dtype inside text_config, where xenithium-bake assemble writes it, as in the real repo's config)
+    printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2,"ple_embedding_dtype":"int8"},"quantization_config":{"quant_method":"auto-round","bits":4,"xenithium_bake":"%s"}}' "$fmt" > "$dir/config.json"
     for f in experts-L00 experts-L01 trunk-00 ple-int8-00; do { echo "$f"; head -c 4096 /dev/zero; } > "$dir/$f.safetensors"; done
     mkdir -p "$dir/runtime/mtp-int4-vhead" "$dir/.cache/huggingface"; echo mtp > "$dir/runtime/mtp-int4-vhead/mtp-dense.safetensors"; echo card > "$dir/README.md"
     echo '* filter=lfs' > "$dir/.gitattributes"; echo meta > "$dir/.cache/huggingface/x"

@@ -756,7 +756,9 @@ try:
 except OSError: print("SHA256SUMS missing in the download"); sys.exit(1)
 c = json.load(open(os.path.join(d, "config.json")))
 q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
-if q.get("xenithium_bake") != "rtn" or c.get("ple_embedding_dtype") != "int8":
+# the bake (xenithium-bake assemble) writes ple_embedding_dtype into text_config
+ple_dt = (c.get("text_config") or {}).get("ple_embedding_dtype") or c.get("ple_embedding_dtype")
+if q.get("xenithium_bake") != "rtn" or ple_dt != "int8":
     print("format: config.json is not this installer's 4-bit format (quantization_config.xenithium_bake rtn, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
 PY
 }
