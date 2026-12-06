@@ -208,6 +208,8 @@ class Engine {
   virtual void cancel(uint64_t id) = 0;
   virtual Stats stats() const = 0;
   virtual const ModelInfo& model() const = 0;
+  // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
+  virtual bool ready() const { return true; }
 };
 
 }  // namespace xenithium::core

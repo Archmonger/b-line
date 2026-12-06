@@ -142,6 +142,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (pc_on_ && (cfg_.prefix_mark_last || cfg_.prefix_slot_reserve || cfg_.prefix_fork_unshared) && util::env_flag("XEN_PF_LOG"))
     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
+  ready_.store(!pc_on_ || m_.snap_prepin_done(), std::memory_order_relaxed);
   tiers_ = std::max(1, m_.rope_tiers());
   // Tier-2 spill: only with a directory named and a model that has the store open. Off, nothing below runs.
   spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
@@ -2228,6 +2229,18 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
 }
 
 void BatchEngine::loop() {
+  // Finish pinning every prefix-cache snapshot host buffer before advertising readiness (/health -> 200) or admitting
+  // requests, so on-demand host pinning never races with early GPU copy-engine (bcs) transfers.
+  if (pc_on_ && !ready_.load(std::memory_order_relaxed)) {
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return;
+      }
+      if (m_.snap_prepin(1) <= 0) break;
+    }
+    ready_.store(true, std::memory_order_release);
+  }
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
   log_at_ = clock::now();

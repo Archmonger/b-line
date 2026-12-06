@@ -186,7 +186,7 @@ without them.
 CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-1card.sh
 ```
 
-The server runs in the foreground and is ready when it logs `serving on` (about 20-30 s on 2 cards). Use a second
+The server runs in the foreground and is ready when it logs `serving on` and `/health` answers `200` (about 20-30 s on 2 cards; `/health` and `/ping` return `503` until all prefix-cache snapshot host buffers are pinned, and any early request waits for pinning to finish). Use a second
 terminal for everything after this. The scripts write `models/qwen4-35b-a3b.env`, a copy of the shipped preset that
 names your `MODEL` folder. Any `XEN_*` setting in the table below can be overridden from the environment
 (e.g. `XEN_VISION=0`), and extra arguments go to the server (e.g. `--api-key-file FILE`).
