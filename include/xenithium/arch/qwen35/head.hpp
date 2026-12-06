@@ -99,7 +99,7 @@ class Head {
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
   // Image input: ids >= base read rows (id - base) of the card's pool (arch::VisionStore's image rows) in every
   // embedding gather (embed, gather, gather_on); empty pools = text only.
-  void set_ext(const std::vector<const bf16 *> &pools, int32_t base) { ext_ = pools, ext_base_ = base; }
+  void set_ext(const std::vector<const bf16 *> &pools, int32_t base, int32_t rows = 0) { ext_ = pools, ext_base_ = base, ext_rows_ = rows; }
   // the embedding of `rows` ids (device or pinned host) on queue q from card c's table
   sycl::event gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const;
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
@@ -117,7 +117,7 @@ class Head {
   std::vector<Events> ev_;
   std::vector<const bf16 *> embed_, norm_;
   std::vector<const bf16 *> ext_;  // the image rows per card (set_ext)
-  int32_t ext_base_ = 0;
+  int32_t ext_base_ = 0, ext_rows_ = 0;
   // arch flint: the 8-bit affine embedding (kernels::embed_aff8) per card: codes, bf16 scales, biases
   bool embed8_ = false;
   int64_t vocab_ = 0;

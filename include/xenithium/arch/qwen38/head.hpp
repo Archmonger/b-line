@@ -92,6 +92,7 @@ class Head {
   Fabric &fab_;
   kernels::HcShape hc_;
   int vpc_ = 0, lora_ld_ = 0;
+  int32_t vocab_ = 0;
   std::vector<Card> cards_;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
   std::vector<Events> ev_;

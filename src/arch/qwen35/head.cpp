@@ -17,6 +17,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
   if (cfg.vocab % (16 * C)) throw std::runtime_error("qwen35 head: vocab does not split into 16-row tiles per card");
   hidden_ = cfg.hidden;
   vpc_ = static_cast<int>(cfg.vocab / C);
+  vocab_ = cfg.vocab;
   eps_ = static_cast<float>(cfg.rms_eps);
   plain_ = cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // arch llama: bf16(w x bf16(norm(x))); arch flint: bf16(w x norm(x))
   const std::string P = cfg.prefix;
@@ -74,7 +75,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     if (C > 1) {
       k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
       std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), 4096);
+      q.memcpy(k.wire.inbox, empty.data(), 4096).wait();  // empty is stack-local: finish copy before scope exit
       q.memset(k.wire.step, 0, 4);
       q.memset(k.wire.error, 0, 4);
     }
@@ -106,8 +107,9 @@ sycl::event Head::gather(int c, const int32_t *ids, int rows, bf16 *out) { retur
 sycl::event Head::gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const {
   const size_t k = static_cast<size_t>(c);
   if (embed8_) return kernels::embed_aff8(q, rows, ids, e8_[k], e8s_[k], e8b_[k], vocab_, hidden_, out, hidden_);
-  if (!ext_.empty()) return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_);  // the image rows (set_ext)
-  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out);
+  if (!ext_.empty())
+    return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_, static_cast<int32_t>(vocab_), ext_rows_);  // the image rows (set_ext)
+  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out, static_cast<int32_t>(vocab_));
 }
 
 void Head::final_norm(int rows) {

@@ -1656,6 +1656,7 @@ void Model::pf_finish() {
     if (s == slices - 1 && next_after < 0) last_picks = head_->tokens(0, rows);
     if (draft_slices) {
       Mtp &M = *mtp_;
+      for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // do not overwrite pinned M.ids_host while a prior copy reads it
       std::vector<int32_t> picks;
       for (int r = 0; r < rows; ++r) {
         const int i = 4 * s + r;
@@ -2017,7 +2018,25 @@ void Model::pf_head_rows() {
   const int G = std::min(cards_[0]->pf.lp_rows, cards_[static_cast<size_t>(nc_ - 1)]->pf.lp_rows);
   std::vector<int32_t> tg(static_cast<size_t>(m));
   std::vector<std::vector<float>> own(static_cast<size_t>(nc_), std::vector<float>(static_cast<size_t>(m)));
-  for (int i = 0; i < m; ++i) tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
+  for (int i = 0; i < m; ++i) {
+    tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
+    if (tg[static_cast<size_t>(i)] >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+  }
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    int nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (int c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, nc_, drained};
   for (int g0 = 0; g0 < m; g0 += G) {
     const int gr = std::min(G, m - g0);
     for (int c = 0; c < nc_; ++c) {
@@ -2035,7 +2054,6 @@ void Model::pf_head_rows() {
     float *xt = L.xt + R.row_base + g0;
     for (int i = 0; i < gr; ++i) {
       const int32_t t = tg[static_cast<size_t>(g0 + i)];
-      if (t >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
       xt[i] = t < 0 ? std::numeric_limits<float>::infinity() : own[t / V][static_cast<size_t>(g0 + i)];
     }
     for (int c = 0; c < nc_; ++c) {
@@ -2049,6 +2067,7 @@ void Model::pf_head_rows() {
                              static_cast<size_t>(gr) * k::kLpRec * 4);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+  drained = true;
 }
 
 // ---- calibration (the drafter's) --------------------------------------------------
@@ -2344,10 +2363,11 @@ const int32_t *Model::vis_map(const int32_t *tokens, int m, std::vector<int32_t>
 
 void Model::embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, bf16 *out) {
   if (!vis_) {
-    k::embed_gather(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out);
+    k::embed_gather(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<int32_t>(cfg_.vocab));
     return;
   }
-  k::embed_gather_ext(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<const bf16 *>(vis_->pool(c)), static_cast<int32_t>(vis_->vocab()));
+  k::embed_gather_ext(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<const bf16 *>(vis_->pool(c)), static_cast<int32_t>(vis_->vocab()),
+                      static_cast<int32_t>(cfg_.vocab), static_cast<int32_t>(vis_->rows()));
 }
 
 }  // namespace xenithium::arch::qwen38

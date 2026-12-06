@@ -1705,6 +1705,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
       std::copy_n(path_ids.data() + static_cast<size_t>(n - 1) * heads, heads, ple_ids.data() + static_cast<size_t>(r0 + r) * heads);
     }
   }
+  // Wait for any prior async GPU work before mutating pinned ple_words_[0], seg_pin_, or ids_host_.
+  head_->set_ids(tokens, rows);
   const uint32_t ple_n = ++ple_seq_;
   __atomic_store_n(&ple_words_[0], ple_n, __ATOMIC_RELEASE);  // the step's number, before the submission
   const auto t1 = std::chrono::steady_clock::now();
@@ -1737,7 +1739,6 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // The records go to pinned memory; the step's first command (inside the graph) copies them
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
-  head_->set_ids(tokens, rows);
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept
@@ -2675,17 +2676,37 @@ int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<
 void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt) {
   if (rows < 1 || rows > k::kLpMaxRows) throw std::invalid_argument("qwen38 model: logprob rows 1..8");
   const int V = head_->vocab_per_card();
+  // Validate every target BEFORE queuing any async copy into stack-local raw[].
+  for (int r = 0; r < rows; ++r)
+    if (targets[r] >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
   head_->wait();
   // the targets' logits from their owning cards, rounded to bf16 as the logits are reported
   float raw[k::kLpMaxRows];
-  for (int r = 0; r < rows; ++r) {
-    const int32_t t = targets[r];
-    if (t < 0) continue;
-    if (t >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
-    const int c = t / V;
-    fab_.compute(c).memcpy(&raw[r], head_->card(c).logits + static_cast<size_t>(r) * V + (t - c * V), 4);
+  {
+    bool drained = false;
+    struct DrainGuard {
+      Fabric &fab;
+      int nc;
+      bool &done;
+      ~DrainGuard() {
+        if (done) return;
+        for (int c = 0; c < nc; ++c) {
+          try {
+            fab.compute(c).wait();
+          } catch (...) {
+          }
+        }
+      }
+    } guard{fab_, nc_, drained};
+    for (int r = 0; r < rows; ++r) {
+      const int32_t t = targets[r];
+      if (t < 0) continue;
+      const int c = t / V;
+      fab_.compute(c).memcpy(&raw[r], head_->card(c).logits + static_cast<size_t>(r) * V + (t - c * V), 4);
+    }
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+    drained = true;
   }
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
   k::LpArgs a;
   xt.assign(static_cast<size_t>(rows), std::numeric_limits<float>::infinity());
   for (int r = 0; r < rows; ++r)

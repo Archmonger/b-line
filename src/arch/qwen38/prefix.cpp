@@ -193,6 +193,7 @@ void Model::snap_restore(int slot, int id) {
 void Model::snap_fork(int dst, int src, int id) {
   if (dst == src || dst < 0 || src < 0 || dst >= slots() || src >= slots()) throw std::invalid_argument("qwen38 model: a fork takes two slots");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
+  if (pf_run_slot() == dst) throw std::logic_error("qwen38 model: a fork with the destination slot's prefill call pending");
   drafter_ctx_flush();
   const int n = model::KvPages::pages_for(snaps_[static_cast<size_t>(id)].pos);
   if (kvp_.held_pages(src) < n || kvp_.held_pages(dst) < n) throw std::logic_error("qwen38 model: a fork needs the snapshot's pages on both slots");
@@ -201,6 +202,21 @@ void Model::snap_fork(int dst, int src, int id) {
     pairs[static_cast<size_t>(i)] = kvp_.page(src, i);
     pairs[static_cast<size_t>(n + i)] = kvp_.page(dst, i);
   }
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    int nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (int c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, nc_, drained};
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4);
@@ -225,6 +241,7 @@ void Model::snap_fork(int dst, int src, int id) {
   }
   snap_restore(dst, id);
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // the pairs live in pageable host memory here
+  drained = true;
 }
 
 bool Model::live_ok(int slot) const {

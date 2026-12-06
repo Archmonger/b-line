@@ -19,6 +19,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("qwen38 head: the pick wire runs on 1, 2 or 4 cards");  // 4 cards: two hops
   if (cfg.vocab % (16 * C)) throw std::runtime_error("qwen38 head: vocab does not split into 16-row tiles per card");
   vpc_ = static_cast<int>(cfg.vocab / C);
+  vocab_ = static_cast<int32_t>(cfg.vocab);
   const int W = hc_.width(), R = hc_.lowrank, H = hc_.hidden;
   lora_ld_ = std::max(R, (R + hc_.streams + 15) / 16 * 16);  // room for a layer mixer's down|inject output
   cards_.resize(static_cast<size_t>(C));
@@ -73,7 +74,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
       if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
       static_assert(kernels::kPickWireWords4 * 4 <= 4096, "the pick inbox holds both hops' regions");
       std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), 4096);
+      q.memcpy(k.wire.inbox, empty.data(), 4096).wait();  // empty is stack-local: finish copy before scope exit
       q.memset(k.wire.step, 0, 4);
       q.memset(k.wire.error, 0, 4);
     }
@@ -100,7 +101,7 @@ void Head::set_ids(const int32_t *ids, int rows) {
 
 void Head::embed(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].embed = kernels::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hc_.hidden, hc_.streams, cards_[c].st.residual());
+    ev_[c].embed = kernels::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hc_.hidden, hc_.streams, cards_[c].st.residual(), vocab_);
 }
 
 void Head::final_mix(int rows, const std::vector<bf16 *> &block, kernels::HcPath path) {
