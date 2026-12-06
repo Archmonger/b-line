@@ -10,7 +10,7 @@ RadixArk (not included; see [drafting.md](drafting.md)). Qwen4 by Qwen.
 This is an unofficial port. It is not made or endorsed by Niluthon and is not part of upstream Xenithium
 (<https://github.com/Niluthon/Xenithium>). Upstream is adding its own Qwen4 support; when that ships, prefer it.
 
-**One command instead:** `scripts/install.sh` runs steps 1-6 below for you (see [install.md](install.md)). This page is the manual path and keeps every detail.
+**One command instead:** `scripts/install.sh` runs steps 1-6 below for you (see [install.md](install.md)). By default it downloads our pre-baked 4-bit model (about 45 GB) instead of steps 4 and 5; `--from-source` does steps 4 and 5 as written here. This page is the manual path and keeps every detail.
 
 ## What you get
 
@@ -119,6 +119,8 @@ gates (`ctest -L host`). Expected: all pass except `thinking-budget-host` (fails
 before the port) and sometimes `launch-host` on a fresh tree ("MoE ranking none yet").
 
 ### 4. Weights
+
+(`scripts/install.sh` downloads our pre-baked 4-bit model, `nxtlvltech/Qwen4-35B-A3B-B-Line-int4`, instead of the BF16 download here and the bake in step 5; this section and step 5 are what `--from-source` runs, and how those files are built.)
 
 ```bash
 pipx install huggingface_hub && pipx ensurepath     # the `hf` command; open a new shell after ensurepath

@@ -179,5 +179,12 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   and a masked probe that lists more cards than the mask is not taken as a check; `--share-host` stops when a card in
   use has no render node; a download or bake never writes into a `--model-dir` folder; `--uninstall` and a rerun stop
   and remove nothing when a server does not stop; the installer prints the measured 2 x 1-card total.
+  Pre-baked download (5 Dec 2026): by default step 4 downloads the 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about
+  45 GB, built from Qwen's originals with `scripts/b70/bake.sh`) at a pinned revision into a `.part` folder, checks it (only the
+  listed plain files, our `SHA256SUMS` identical to `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, the format in
+  `config.json`, the commit that added the format, every file's sha256), renames it into place and skips the bake;
+  `--from-source` keeps the earlier path (Qwen's BF16 originals + `bake.sh`). While `install.sh` has no pinned revision it
+  says so and does `--from-source`. The disk check wants about 60 GB (+1 GB drafter) instead of about 190 GB. The drafter
+  still comes from RadixArk's page. Tests: `tests/install/` (fake hf serving fake baked files).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.
