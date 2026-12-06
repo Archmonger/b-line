@@ -635,7 +635,6 @@ inline esimd::simd<uint8_t, kW4BlockBytes> wload_block(const uint8_t *p) SYCL_ES
 // parts are summed in part order, then the row scale is applied once (gate_up / down epilogues): dense_gemm's int8 path,
 // so a routed expert's sums are dense_gemm's on the same matrix at the same k split, bit for bit.
 constexpr int kW8Block = kW8BlockBytes;  // 2048 (pack.hpp)
-constexpr int kGateUpKSplitW8 = 16;      // one 128-k group per item: the bytes of a W4 item at k split 8
 template <int N>
 inline esimd::simd<int8_t, N> wload_i8(const uint8_t *p) SYCL_ESIMD_FUNCTION {
   constexpr auto kStream = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
@@ -1940,10 +1939,12 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
   e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link);
   if (sc.stamps) stamp(q, sc.stamps + 1);
-  // W8: one 128-k group per gate_up item at 1-8 rows (the bytes of a W4 item at k split 8); two at 16-32 rows (k split 16
-  // there takes 32-64 KiB of SLM per work-group). Tuned on the cards by probe moe.
-  const bool w8 = s.wfmt == MoeWFmt::w8r1;
-  const int ks = gu_ksplit > 0 ? gu_ksplit : w8 ? (kM <= 8 ? kGateUpKSplitW8 : kGateUpKSplit) : kGateUpKSplit;
+  // One gate_up k split for every row shape, W4 and W8 alike: the k split sets the order of a row's fp32 sums (the parts
+  // summed in part order), so a row keeps its bits only if the 4-, 8-, 16- and 32-row steps split k the same way (a
+  // 16-row step == its rows as two 8-row steps; the W8 card window W1 failed that with k split 16 at 1-8 rows and 8 at
+  // 16-32). A faster W8 split (ModelOptions::moe_gu_ksplit, probe --moe-gu-ks: every shape at once) has to change every
+  // shape together; 16 at 32 rows takes 64 KiB of SLM per work-group.
+  const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
   const int HW = std::max(s.inter, s.shared_inter), hrows = kM * s.topk * kM;  // the routed slots x kM rows
