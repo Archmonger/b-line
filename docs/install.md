@@ -67,7 +67,7 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 | `--dry-run` | print every action, change nothing (it still reads the machine) |
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
-| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit (2 cards per copy; see "8-bit experts" below) |
+| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 142 tok/s; see "8-bit experts" below) |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
 | `--copies-of 1\|2` | with 2 or more cards: copies of 2 cards (default) or of 1 card |
@@ -99,9 +99,20 @@ scripts/install.sh --bits 8 --from-source  # Qwen's BF16 originals + BITS=8 scri
   activations (W8A16). Everything else is the 4-bit build's: trunk BF16 on disk (int8 per row at load), engram table
   int8 rows in host RAM, router and norms BF16. Round-to-nearest, no calibration data. Answers are closer to the BF16
   model; it costs some speed and half the KV room. Details: [qwen4-quant.md](qwen4-quant.md#q8-experts-option).
-- **Cards.** 2 cards per copy (Arc Pro B70 / B65, 32 GB). Fewer than 2 cards is refused with a plain message,
-  `--copies-of 1` is refused, and with an odd number of cards the last one stays unused. One card cannot hold the int8
-  experts (tried by hand: 4,643 of 10,240 fit, 142 tok/s for 1 user).
+- **Cards.** 2 cards per copy recommended (Arc Pro B70 / B65, 32 GB): 364 tok/s for one user. One card works too
+  (1 card, `--copies-of 1`, or the odd last card of a 3-card machine becomes a 1-card copy, as with 4-bit): the int8
+  experts (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps 4,643 of the 10,240 on the card (plus 2,780
+  lent into free KV pages; KV pool 1,048,576 tokens) and reads the rest from host RAM over PCIe. Measured on one
+  Arc Pro B70: 142 tok/s for 1 user, 183 tok/s together for 4 users; 16 users not measured. That is below 4-bit on one
+  card (334 for 1 user) and above other engines' 4-bit on one B70. The installer prints one warning with these
+  speeds; the 1-card copy runs with `XEN_W8_ONE_CARD=1` (set by `serve-1card.sh`) and vision off, as measured.
+  With 2 or more cards the default stays 2-card copies. Not run end to end through the installer on real cards
+  (the card numbers come from hand-started servers: `XEN_Q38_TP=1 XEN_W8_ONE_CARD=1 XEN_RESERVE=1.6
+  XEN_PREFILL_CHUNK=4096`).
+- **RAM.** A 2-card copy needs what a 4-bit copy needs (the 21 GB engram table plus 8 GiB spare). A 1-card 8-bit copy
+  also keeps the experts that are not on the card in host RAM: about 30 GB of experts + the 21 GB table + 8 GiB spare,
+  so the installer wants 59 GiB free for the first 1-card copy and 51 GiB more for each further one, and says so in
+  plain words when it is short. Copies that do not fit are left out (the 2-card ones are placed first).
 - **Download and disk.** Step 4 downloads `nxtlvltech/Qwen4-35B-A3B-B-Line-int8` at a pinned revision into
   `~/models/qwen4-35b-a3b-w8` (about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter) and checks it as it checks
   the 4-bit one: only the listed files, its `SHA256SUMS` identical to `scripts/data/qwen4-35b-a3b-bline-int8.sha256`, the
@@ -109,11 +120,11 @@ scripts/install.sh --bits 8 --from-source  # Qwen's BF16 originals + BITS=8 scri
   commit `7cf0ed9`, every file's sha256. The download has no two-card expert packs, so the server packs the experts at
   each load. With `--from-source`: Qwen's originals (106 GB), then `BITS=8 scripts/b70/bake.sh` (about 2 minutes on the
   CPU, 92.6 GB written with the packs); about 215 GB of disk when starting from nothing (the 21 GB work folder can be
-  deleted afterwards). RAM: as the 4-bit model.
+  deleted afterwards). RAM: as the 4-bit model for 2-card copies (see RAM above for 1 card).
 - **Model name.** The copies answer to `qwen4-35b-a3b-w8` (the 4-bit model: `qwen4-35b-a3b`); the smoke test and the
   summary at the end use it.
 - **Status.** `--bits 8` is tested on the fake machines (`tests/install/`), not yet run end to end on real cards. The
-  numbers below are from our hand-started servers.
+  numbers below are from our hand-started servers (the one-card numbers are in Cards above).
 
 Measured on our box, 2 x Arc Pro B70, 5 Dec 2026, 4-bit and 8-bit in the same session. Other servers were busy on the
 box's other cards, so the 4-bit numbers here are lower than the quiet-box ones above (443 / 1,122): compare the two
@@ -288,6 +299,6 @@ Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more tha
 restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
 `--pci`, busy cards and other programs with and without `--share-host`, card numbers never guessed with `--pci` /
 `--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI, and
-`--bits 8`: card refusals, download checks, fallback, disk, the served name, `--bits 4` the same as no flag) and
+`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag) and
 `python3 -I tests/install/test-router.py` (the router against fake backends).
 They run on any Linux host: no GPU, no downloads, no sudo.

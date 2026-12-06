@@ -157,7 +157,7 @@ load-time rule, `quantize_i8_rows`), bf16 activations. Off unless you bake or do
   Refused with int8 experts: W4A8, rotation, the CPU expert path, 64-row steps, segment kernels.
 - Server: `--decode-moe` / `--prefill-moe` take `w8a16` (on an int8 bake `auto` and `w4a16` mean it); one card refused
   unless `XEN_W8_ONE_CARD=1`; four cards, `--moe-cpu`, the MTP drafter refused. Presets `qwen4-35b-a3b-w8.env` /
-  `.tp2.env`; `serve-2card.sh` takes an int8 bake, `serve-1card.sh` refuses it.
+  `.tp2.env`; `serve-2card.sh` takes an int8 bake (since 6 Dec, `serve-1card.sh` takes it too: see below).
 - Tests: host `moe-w8-host` (new), `qwen4-host` and `quant-host` extended; GPU `moe` W8 sections (bit-exact against
   `dense_gemm` int8 and exact sums, prefill against decode). First card run (5 Dec): 468 checks passed, 14 failed;
   fixed since: the decode gate_up k split (16 at 1-8 rows, 8 at 16-32 broke "16 rows == 8 + 8"), the
@@ -231,8 +231,15 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   at the top level).
   `--bits 8` (6 Dec 2026): the 8-bit experts instead: the pre-baked `nxtlvltech/Qwen4-35B-A3B-B-Line-int8` (about 60 GB)
   at a pinned revision, checked the same way against `scripts/data/qwen4-35b-a3b-bline-int8.sha256` (format `rtn8` /
-  `w8r1`, commit `7cf0ed9`), or `--from-source` with `BITS=8 bake.sh`; 2-card copies only (fewer than 2 cards and
-  `--copies-of 1` are refused, an odd last card stays unused); the smoke test and summary use its served name
-  `qwen4-35b-a3b-w8`. Without the flag nothing changes.
+  `w8r1`, commit `7cf0ed9`), or `--from-source` with `BITS=8 bake.sh`; 2-card copies by default; the smoke test and
+  summary use its served name `qwen4-35b-a3b-w8`. Without the flag nothing changes.
+  8-bit on one card (6 Dec 2026, owner decision; no engine change): `--bits 8` is allowed with 1 card and with
+  `--copies-of 1` (an odd last card becomes a 1-card copy, as with 4-bit), with one warning giving the measured speeds
+  (142 tok/s for 1 user, 183 tok/s together for 4 users, on one Arc Pro B70). The RAM check wants the experts that do
+  not fit the card in host RAM: 59 GiB free for the first 1-card 8-bit copy (30 + 21 + 8), 51 more for each further one;
+  2-card copies need what 4-bit copies need. `scripts/b70/serve-1card.sh` serves a `w8r1` model with
+  `XEN_W8_ONE_CARD=1` and the `qwen4-35b-a3b-w8` preset (vision off by default, as measured) instead of refusing it,
+  and prints one speed note. Before this, both refused. The 4-bit paths are unchanged (the installer's dry-run output
+  for 1-8 cards is byte-identical to before).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.

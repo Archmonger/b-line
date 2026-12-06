@@ -17,6 +17,24 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-06: 8-bit experts allowed on one card
+
+- What changed: the 8-bit experts model is a supported option on one Arc Pro B70, no longer a refusal. The engine is
+  unchanged (it needs `XEN_W8_ONE_CARD=1`, which `scripts/b70/serve-1card.sh` now sets for a `w8r1` model, with the
+  `qwen4-35b-a3b-w8` preset and one plain speed note). `scripts/install.sh --bits 8` now accepts 1 card and
+  `--copies-of 1`, an odd last card becomes a 1-card 8-bit copy, one warning prints the speeds below, and the RAM
+  check wants the experts that do not fit the card in host RAM (59 GiB free for the first 1-card copy: about 30 GB of
+  experts + the 21 GB table + 8 GiB spare). Two cards per copy stay the default and the recommendation.
+- Measured on: our box, one Arc Pro B70, 6 Dec 2026 (night), `XEN_Q38_TP=1 XEN_W8_ONE_CARD=1 XEN_RESERVE=1.6
+  XEN_PREFILL_CHUNK=4096` with the 8-bit preset, DFlash2 drafter. 4,643 of the 10,240 experts hot on the card plus
+  2,780 lent into KV pages; KV pool 1,048,576 tokens. The installer path itself: fake-machine tests only.
+- Result: 142 tok/s for 1 user, 183 tok/s together for 4 users; 16 users not measured. For comparison: 8-bit on two
+  cards 364 for 1 user; 4-bit on one card 334 (our own 4-bit; other engines' 4-bit on one B70 are below the 8-bit
+  number).
+- Raw logs: not published.
+- Replaces: "8-bit needs 2 cards" (the 6 Dec entry below, and "one card does not fit" in docs/qwen4-quant.md). The speed
+  numbers there stand.
+
 ## 2026-12-06: 8-bit experts (Q8) measured on cards; pre-baked download and `install.sh --bits 8`
 
 - What changed: the 8-bit experts option from 5 Dec (int8, one fp32 scale per output row, bf16 activations;
@@ -35,7 +53,7 @@ Template for a new entry:
     against 3.84 (BF16 3.80).
   - Question bank 253 / 315 for both; coding set 86 / 108 against 87; 0 errors.
   - KV pool on 2 cards: 1,853,568 tokens against 3,406,656. One card: 4,643 of the 10,240 experts fit, 1 user 142
-    tok/s, so it needs 2 cards.
+    tok/s, so it needs 2 cards (since the entry above, one card is allowed at that speed).
   - Exactness: the GPU kernel gates' 8-bit sections pass 628 / 628; the KL check is bit-identical at 1 and at 4 rows
     per step.
 - Raw logs: not published.

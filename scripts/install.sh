@@ -12,7 +12,7 @@
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
 #   1 checks   2 runtime   3 build   4 model   5 bake   6 serve   7 router + smoke test
 # Step 4 downloads our pre-baked 4-bit model (about 45 GB, every file checked against scripts/data/*.sha256), so step 5
-# (the bake) is skipped; --bits 8 takes the 8-bit one (about 60 GB, 2 cards per copy). --from-source downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
+# (the bake) is skipped; --bits 8 takes the 8-bit one (about 60 GB, 2 cards per copy recommended; 1 card works). --from-source downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
 # See docs/install.md. --help lists every flag.
 set -euo pipefail
 
@@ -42,7 +42,7 @@ BAKED_REV=${BLINE_BAKED_REV:-52ea655bf0210a328e9f3c46fddcbbf1123c04f8}
 BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
 BAKED_MIN_COMMIT=8c9e28b                         # first B-Line commit that loads this format (the Qwen4 port, 4 Dec 2026)
 BAKED_DL_GIB=45 BAKED_NEED_GIB=60 BAKE_NEED_GIB=80   # download size; disk wanted for it (a part folder, then a rename); bake disk
-# the pre-baked 8-bit model (--bits 8; built with BITS=8 scripts/b70/bake.sh; needs 2 cards). Pinned revision of that
+# the pre-baked 8-bit model (--bits 8; built with BITS=8 scripts/b70/bake.sh; 2 cards per copy, 1 card works but slower). Pinned revision of that
 # repo (6 Dec 2026 upload); a value that is not a 40-hex commit falls back to --from-source with BITS=8, as above.
 # (BLINE_BAKED8_REV is for the tests only.)
 BAKED8_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int8
@@ -51,6 +51,7 @@ BAKED8_MANIFEST=qwen4-35b-a3b-bline-int8.sha256
 BAKED8_MIN_COMMIT=7cf0ed9                        # the int8 experts with every W8 kernel fix (gates 628 / 628, 5 Dec 2026)
 BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65 BAKE8_NEED_GIB=107   # 56 GiB download + spare; bake: 86 output + 21 work
 SERVED_NAME=qwen4-35b-a3b                        # the name the copies answer to (the -w8 preset serves qwen4-35b-a3b-w8)
+W8_ONE_CARD_EXPERTS_GIB=30  # an 8-bit copy on ONE card: its int8 experts (30.1 GiB) do not fit the card; those not on it are read from host RAM
 ENGRAM_GIB=21          # the server copies this table into RAM at load, once per copy
 RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
@@ -69,7 +70,8 @@ Flags:
   --dry-run          print every action, change nothing (reads the machine only)
   --yes              answer yes to downloads and disk questions (it never covers sudo; see --sudo)
   --sudo             allow the steps that need root (apt for oneAPI, card clocks) without asking each time
-  --bits 4|8         the experts: 4-bit (default, 1 or more cards) or 8-bit (2 cards per copy; downloads
+  --bits 4|8         the experts: 4-bit (default, 1 or more cards) or
+                     8-bit experts (2 cards per copy recommended; 1 card works at about 142 tok/s; downloads
                      nxtlvltech/Qwen4-35B-A3B-B-Line-int8, about 60 GB; with --from-source BITS=8 bake.sh)
   --cards N          use the first N cards found (default: all, at most 8)
   --pci LIST         use exactly these cards, by PCI address, in this order (comma list: c3:00.0,cf:00.0 or
@@ -118,9 +120,6 @@ while [ $# -gt 0 ]; do
 done
 [[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
 [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
-if [ "$BITS" = 8 ] && [ $COPIES_OF_SET = 1 ] && [ "$COPIES_OF" = 1 ]; then
-  echo "install.sh: --bits 8 needs 2 cards per copy (cannot combine with --copies-of 1)" >&2; exit 2
-fi
 if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
 else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
 if [ "$BITS" = 8 ]; then
@@ -346,7 +345,16 @@ compute_layout() {  # from USE_CARDS, COPIES_OF, PORT, and the RAM limit in MAX_
     [ $i -lt $n ] && lists+=("$i")
   fi
   WANT_COPIES=${#lists[@]}
-  if [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
+  if [ "$BITS" = 8 ] && [ -n "${RAM_AV:-}" ]; then
+    # 8-bit: a 1-card copy also keeps the experts that do not fit its card in host RAM (about 30 GiB), a 2-card copy does not
+    local budget=$((RAM_AV - RAM_MARGIN_GIB)) kept=()
+    for c in "${lists[@]}"; do
+      case $c in *,*) i=$ENGRAM_GIB ;; *) i=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB)) ;; esac
+      [ "$budget" -ge "$i" ] || break
+      budget=$((budget - i)); kept+=("$c")
+    done
+    lists=(${kept[@]+"${kept[@]}"})
+  elif [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
   LAY_NAME=() LAY_CARDS=() LAY_PORT=() ROUTER_PORT=
   if [ "${#lists[@]}" = 1 ]; then LAY_NAME=(copy1); LAY_CARDS=("${lists[0]}"); LAY_PORT=("$PORT")
   else
@@ -362,12 +370,17 @@ layout_summary() {
   done
   [ -z "$ROUTER_PORT" ] || info "router: port $ROUTER_PORT (the one you use) -> least-busy copy, same conversation to the same copy"
   if [ "$BITS" = 8 ]; then
-    if [ -z "$ROUTER_PORT" ]; then
-      info "speed (measured, 2 cards, 8-bit on a shared host): 1 user 364 tok/s (4-bit same session: 424); 16 users together 801 tok/s (4-bit: 839)"
+    if [ $t1 = 0 ]; then
+      if [ -z "$ROUTER_PORT" ]; then
+        info "speed (measured, 2 cards, 8-bit on a shared host): 1 user 364 tok/s (4-bit same session: 424); 16 users together 801 tok/s (4-bit: 839)"
+      else
+        info "speed: one user 364 tok/s on a 2-card 8-bit copy (measured on a shared host; 4-bit same session: 424)."
+        info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t2*801)) tok/s at 16 users per copy"
+        info "(per 2-card 8-bit copy measured on a shared host: 801 tok/s; the router and the copies sharing one host are not measured)"
+      fi
     else
-      info "speed: one user 364 tok/s on a 2-card 8-bit copy (measured on a shared host; 4-bit same session: 424)."
-      info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t2*801)) tok/s at 16 users per copy"
-      info "(per 2-card 8-bit copy measured on a shared host: 801 tok/s; the router and the copies sharing one host are not measured)"
+      [ $t2 = 0 ] || info "speed: one user 364 tok/s on a 2-card 8-bit copy, 801 tok/s together at 16 users (measured on a shared host; 4-bit same session: 424 / 839)."
+      info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
     fi
   elif [ -z "$ROUTER_PORT" ]; then
     if [ $t2 = 1 ]; then info "speed (measured, 2 cards): 1 user 443 tok/s; 16 users together 1,122 tok/s"
@@ -505,23 +518,24 @@ elif [ "$NC" -gt 8 ]; then
   USE_CARDS=8; warn "$NC cards found; using the first 8 (the layout is only thought through up to 8). Use --cards N to use more; not measured."
 fi
 [ "$USE_CARDS" -le 16 ] || die "--cards up to 16 only."
-if [ "$BITS" = 8 ]; then
-  [ "$USE_CARDS" -ge 2 ] || die "8-bit (--bits 8) needs 2 cards (Arc Pro B70 / B65 32 GB; one card cannot hold all 8-bit experts), only $USE_CARDS selected. Add a second card, or leave out --bits 8 for the 4-bit model."
-  if [ $((USE_CARDS % 2)) = 1 ]; then
-    warn "$USE_CARDS cards selected: 8-bit copies need 2 cards each, so card ${CARD_ADDR[$((USE_CARDS-1))]} stays unused."
-    USE_CARDS=$((USE_CARDS - 1))
-    [ "${#PCI_LIST[@]}" = 0 ] || POS=("${POS[@]:0:$USE_CARDS}")
-  fi
+if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ] || [ $((USE_CARDS % 2)) = 1 ]; }; then
+  warn "8-bit on one card per copy: about 142 tok/s for one user and 183 tok/s together for 4 users (measured on one Arc Pro B70; 16 users not measured). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
 fi
 # RAM
 RAM_TOT=$(meminfo_gib MemTotal); RAM_AV=$(meminfo_gib MemAvailable)
 [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { RAM_TOT=$BLINE_FAKE_RAM_GB; RAM_AV=$BLINE_FAKE_RAM_GB; }
 if sup_running; then RAM_AV=$RAM_TOT; fi   # our copies hold RAM now; they are restarted below
 MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_GIB ))
-if [ "$MAX_COPIES" -lt 1 ]; then
+if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ]; }; then
+  # the first copy is a 1-card copy: the table plus the experts that do not fit its card
+  W8_NEED=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB + RAM_MARGIN_GIB))
+  [ "$RAM_AV" -ge "$W8_NEED" ] || die "RAM: $RAM_AV GiB available. An 8-bit copy on one card keeps about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM (they do not fit the card) plus a ${ENGRAM_GIB} GB table, and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $W8_NEED GiB free. Close programs, add memory, or use 2 cards per copy (needs only $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB)."
+  ok "RAM: $RAM_TOT GiB ($RAM_AV available): enough for a 1-card 8-bit copy (about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM + a ${ENGRAM_GIB} GB table, plus ${RAM_MARGIN_GIB} GiB spare; each further 1-card copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB more)"
+elif [ "$MAX_COPIES" -lt 1 ]; then
   die "RAM: $RAM_AV GiB available. One server copy copies a ${ENGRAM_GIB} GB table into RAM and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory."
+else
+  ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
 fi
-ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
 # docker / host
 if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
   # shellcheck disable=SC1091
@@ -637,7 +651,8 @@ if [ -n "$DRAFTER_DIR" ]; then ok "drafter: found $DRAFTER_DIR"; else info "draf
 compute_layout
 NCOP=${#LAY_NAME[@]}
 if [ "$NCOP" -lt "$WANT_COPIES" ]; then
-  warn "RAM allows only $MAX_COPIES copies, so the last cards stay unused. More RAM lets them all run."
+  if [ "$BITS" = 8 ]; then warn "RAM allows only $NCOP of $WANT_COPIES copies (a 1-card 8-bit copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB, a 2-card copy $ENGRAM_GIB GiB), so the last cards stay unused. More RAM lets them all run."
+  else warn "RAM allows only $MAX_COPIES copies, so the last cards stay unused. More RAM lets them all run."; fi
 fi
 say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")"
 layout_summary
