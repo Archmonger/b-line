@@ -8,9 +8,13 @@
 //     clean, the dense plan at TP2, the TP2 budget's expert bytes / experts per card / KV bytes per token;
 //   * the engram (PLE) layout derived from the config == the checkpoint's 128 x 1,250,028 rows;
 //   * the QAT NVFP4 K / V quantiser (qsa_ref_nvfp4) on vLLM's tie vector and its round-trip identities;
+//   * the int8-row expert bake (rtn --bits 8, format w8r1): its config, validate() clean, the blob strides (TP1 3,158,016,
+//     TP2 1,583,104), the TP2 budget, and every refusal: int8 config on int4 files and back, an unknown format version,
+//     8 bits without the version, one layer's file from another bake, native/ holding the other format's packs;
 //   * the resident PLE table (RowReader::make_resident) == the pread gathers;
 //   * the shared KV pool's auto size at Qwen4's 1M trained positions.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -79,8 +83,8 @@ size_t dtype_bytes(const std::string &d) {
 }
 // A safetensors file of `ts` whose data is never written: the header, then the file sized past the last tensor (a sparse
 // file: the checkpoint reader only reads headers and checks the offsets against the size).
-void sparse_shard(const fs::path &p, const std::vector<T> &ts) {
-  std::string h = R"({"__metadata__":{"format":"pt"})";
+void sparse_shard(const fs::path &p, const std::vector<T> &ts, const std::string &meta = "") {
+  std::string h = R"({"__metadata__":{"format":"pt")" + meta + "}";
   uint64_t off = 0;
   for (const T &t : ts) {
     uint64_t n = dtype_bytes(t.dtype);
@@ -291,6 +295,249 @@ void baked() {
   fs::remove_all(d);
 }
 
+// ---- the int8-row expert bake (rtn --bits 8 + assemble --expert-bits 8) -----------------------------------------------------
+// The trunk and the PLE rows as the int4 bake's; experts-LNN with per-expert weight I8 [n][k] + weight_scale F32 [n] and
+// the metadata xenithium_expert_format w8r1; the quantization_config of assemble --expert-bits 8.
+namespace w8 {
+const char *kQc8 =
+    ",\n  \"quantization_config\": {\"quant_method\": \"xenithium\", \"bits\": 8, \"group_size\": -1, \"sym\": true, \"data_type\": \"int\", "
+    "\"packing_format\": \"xenithium:w8-row\", \"xenithium_expert_format\": \"w8r1\", \"act_bits\": 16, \"xenithium_bake\": \"rtn8\"}\n}\n";
+const char *kQc4 =
+    ",\n  \"quantization_config\": {\"quant_method\": \"auto-round\", \"bits\": 4, \"group_size\": 128, \"sym\": true, \"data_type\": \"int\", "
+    "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 16, \"xenithium_bake\": \"rtn\"}\n}\n";
+void write_config(const fs::path &d, const std::string &qc) {
+  std::string cfg = read_all(data_dir() + "/config.json");
+  const size_t tc = cfg.find("\"text_config\"");
+  cfg.insert(cfg.find('{', tc) + 1, "\n    \"ple_embedding_dtype\": \"int8\",");
+  size_t end = cfg.rfind('}');
+  while (end > 0 && (cfg[end - 1] == '\n' || cfg[end - 1] == ' ')) --end;
+  std::ofstream(d / "config.json") << cfg.substr(0, end) + qc;
+}
+// The trunk + PLE files, and every layer's experts in int8 rows (w8 true) or int4 GPTQ; `odd` (>= 0): that layer's file
+// carries `odd_meta` as its metadata instead (default none: a file from another bake). split_e > 0: layer `odd`'s experts
+// [split_e, E) go to a second file experts-LNNb (an export that spreads a layer over shards), which carries odd_meta; the
+// first keeps the bake's metadata.
+void write_files(const fs::path &d, bool int8, int odd = -1, const std::string &odd_meta = "", int split_e = 0) {
+  const int L = 40, E = 256, H = 2048, I = 512;
+  std::vector<T> trunk, ple;
+  for (const auto &t : official_tensors()) {
+    if (t.name.find(".mlp.experts.") != std::string::npos) continue;
+    if (t.name.find("ngram_embedding.shard_") != std::string::npos) ple.push_back({t.name, "U8", {t.shape[0], t.shape[1] + 4}});
+    else if (t.name.find("ple.ple_embedding.") != std::string::npos) ple.push_back(t);
+    else trunk.push_back(t);
+  }
+  sparse_shard(d / "trunk-00.safetensors", trunk);
+  sparse_shard(d / "ple-int8-00.safetensors", ple);
+  for (int l = 0; l < L; ++l) {
+    std::vector<T> ex, ex2;
+    const std::string P = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
+    for (int e = 0; e < E; ++e) {
+      const std::string p = P + std::to_string(e) + ".";
+      if (l == odd && split_e > 0 && e == split_e) std::swap(ex, ex2);  // experts [split_e, E) into the second file
+      if (int8) {
+        for (const char *proj : {"gate_proj.", "up_proj."}) {
+          ex.push_back({p + proj + "weight", "I8", {I, H}});
+          ex.push_back({p + proj + "weight_scale", "F32", {I}});
+        }
+        ex.push_back({p + "down_proj.weight", "I8", {H, I}});
+        ex.push_back({p + "down_proj.weight_scale", "F32", {H}});
+      } else {
+        for (const char *proj : {"gate_proj.", "up_proj."}) {
+          ex.push_back({p + proj + "qweight", "I32", {H / 8, I}});
+          ex.push_back({p + proj + "qzeros", "I32", {H / 128, I / 8}});
+          ex.push_back({p + proj + "scales", "F16", {H / 128, I}});
+        }
+        ex.push_back({p + "down_proj.qweight", "I32", {I / 8, H}});
+        ex.push_back({p + "down_proj.qzeros", "I32", {I / 128, H / 8}});
+        ex.push_back({p + "down_proj.scales", "F16", {I / 128, H}});
+      }
+    }
+    char n[48];
+    std::snprintf(n, sizeof n, "experts-L%02d.safetensors", l);
+    const std::string own = int8 ? R"(,"xenithium_scheme":"w8row-sym-rtn","xenithium_expert_format":"w8r1")" : R"(,"xenithium_scheme":"w4g128-sym-rtn")";
+    if (l == odd && split_e > 0) {  // (ex holds experts [split_e, E) after the swap, ex2 the first ones)
+      sparse_shard(d / n, ex2, own);
+      std::snprintf(n, sizeof n, "experts-L%02db.safetensors", l);
+      sparse_shard(d / n, ex, odd_meta);
+    } else {
+      sparse_shard(d / n, ex, l == odd ? odd_meta : own);
+    }
+  }
+}
+std::vector<std::string> problems(const fs::path &d) {
+  const auto ck = m::Checkpoint::open(d.string());
+  const auto arch = m::open_arch(m::ModelConfig::load(d.string()));
+  return arch->validate(ck, nullptr);
+}
+bool parse_throws(const fs::path &d, const std::string &needle) {
+  try {
+    (void)q38::Config::parse(m::ModelConfig::load(d.string()));
+  } catch (const std::exception &e) {
+    return std::string(e.what()).find(needle) != std::string::npos;
+  }
+  return false;
+}
+}  // namespace w8
+
+void baked_w8() {
+  const fs::path d = temp_dir("w8");
+  w8::write_config(d, w8::kQc8);
+  w8::write_files(d, true);
+  const auto mc = m::ModelConfig::load(d.string());
+  const q38::Config c = q38::Config::parse(mc);
+  expect(c.wfmt == q38::ExpertFormat::w8r1 && c.w_bits == 8 && c.w_group == -1 && c.w_sym && c.act_bits == 16 && !c.w_unquantized &&
+             std::string(q38::expert_format_name(c.wfmt)) == "w8r1",
+         "w8: quantization_config -> int8 per-row experts (w8r1), bf16 activations");
+  const auto arch = m::open_arch(mc);
+  expect(arch->describe().find("w8r1") != std::string::npos, "w8: describe() names the format");
+  const auto ck = m::Checkpoint::open(d.string());
+  std::vector<std::string> warn;
+  const auto bad = arch->validate(ck, &warn);
+  if (!expect(bad.empty(), "w8: validate() clean (per-expert weight I8 + weight_scale F32, int8 PLE rows, files' metadata w8r1)"))
+    std::printf("    %s\n", joined(bad).c_str());
+  const auto lay = q38::ExpertLayout::of(c);
+  expect(lay.fmt == q38::ExpertFormat::w8r1 && lay.bytes == 3158016 && lay.stride == 3158016,
+         "w8: one TP1 blob = 3,158,016 bytes (int8 codes + fp32 row scales), 4 KiB aligned");
+  expect(k::moe_w8_layout(c.hidden, c.moe_inter / 2).bytes == 1583104, "w8: a TP2 card's blob = 1,583,104 bytes (1.952 x int4's 811,008)");
+  expect(q38::expert_tensors(ck, 7, 255, c.wfmt).size() == 6 && q38::native_expert_file(3, c.wfmt) == "/experts-L03.w8r1.tp2" &&
+             q38::native_expert_file(3) == "/experts-L03.s4.tp2",
+         "w8: 6 tensors per expert; native packs experts-LNN.w8r1.tp2 (int4: .s4.tp2)");
+  m::DeployParams p;
+  p.cards = 2, p.context = 1048576, p.seqs = 1, p.kv_bytes = 1, p.kv_v4 = true, p.dense_bytes = 1;
+  const m::Budget b = arch->budget(ck, p);
+  const double gib = b.expert_bytes * static_cast<double>(b.experts_per_card) / (1ull << 30);
+  expect(b.expert_bytes == 3158016.0 && b.experts_per_card == 5120 && gib > 15.0 && gib < 15.1 && b.kv_bytes_per_token == 4680.0,
+         "w8: TP2 budget: 3,158,016 bytes per expert, 5,120 per card = " + std::to_string(gib) + " GiB; KV 4,680 B / token as int4");
+  p.cards = 1;
+  const m::Budget b1 = arch->budget(ck, p);
+  expect(b1.hot_experts_fit < b1.experts_per_card, "w8: one card does not hold every int8 expert at 1M context (" + std::to_string(b1.hot_experts_fit) + " of " +
+                                                         std::to_string(b1.experts_per_card) + ")");
+  {  // the packer on the bake's tensors (zero data in these sparse files): the whole stride written; a wrong shape refused
+    const auto buf = m::bulk_read(ck, q38::expert_tensors(ck, 3, 7, c.wfmt));
+    std::vector<uint8_t> blob(lay.stride, 0xA5);
+    bool packed = true;
+    try {
+      q38::pack_expert(lay, ck, buf, 3, 7, blob.data());
+    } catch (const std::exception &e) {
+      packed = false;
+      std::printf("    %s\n", e.what());
+    }
+    expect(packed && std::all_of(blob.begin(), blob.end(), [](uint8_t v) { return v == 0; }), "w8: pack_expert packs the bake's tensors (zero data -> a zero blob, every byte written)");
+    const fs::path d5 = temp_dir("w8shape");
+    const std::string p = "model.language_model.layers.0.mlp.experts.0.";
+    w8::write_config(d5, w8::kQc8);
+    sparse_shard(d5 / "experts-L00.safetensors",
+                 {{p + "gate_proj.weight", "I8", {512, 2048}}, {p + "gate_proj.weight_scale", "F32", {512}}, {p + "up_proj.weight", "I8", {512, 2048}},
+                  {p + "up_proj.weight_scale", "F32", {512}}, {p + "down_proj.weight", "I8", {2048, 256}}, {p + "down_proj.weight_scale", "F32", {2048}}},
+                 R"(,"xenithium_expert_format":"w8r1")");
+    const auto ck5 = m::Checkpoint::open(d5.string());
+    const auto buf5 = m::bulk_read(ck5, q38::expert_tensors(ck5, 0, 0, c.wfmt));
+    bool refused = false;
+    try {
+      q38::pack_expert(lay, ck5, buf5, 0, 0, blob.data());
+    } catch (const std::exception &e) {
+      refused = std::string(e.what()).find("not int8 rows of this model's shape") != std::string::npos;
+    }
+    expect(refused, "w8 refusal: pack_expert refuses a tensor of the wrong shape (down_proj.weight [2048][256]) before reading it");
+    fs::remove_all(d5);
+  }
+  // ---- refusals ----
+  // native/: the other format's packs only -> refused; the own format's -> taken
+  fs::create_directories(d / "native");
+  std::ofstream(d / "native" / "experts-L00.s4.tp2") << "x";
+  bool threw = false;
+  try {
+    (void)q38::native_blob_dir(d.string(), q38::ExpertFormat::w8r1);
+  } catch (const std::exception &e) {
+    threw = std::string(e.what()).find("int4 (w4g128) expert packs but this model's experts are int8") != std::string::npos;
+  }
+  expect(threw, "w8 refusal: native/ holding only int4 packs is refused for int8 experts (run pack-native again or remove native/)");
+  std::ofstream(d / "native" / "experts-L00.w8r1.tp2") << "x";
+  expect(q38::native_blob_dir(d.string(), q38::ExpertFormat::w8r1).value_or("") == (d / "native").string(), "w8: native/ with experts-L00.w8r1.tp2 is taken");
+  fs::remove(d / "native" / "experts-L00.s4.tp2");
+  threw = false;
+  try {
+    (void)q38::native_blob_dir(d.string(), q38::ExpertFormat::w4g128);
+  } catch (const std::exception &e) {
+    threw = std::string(e.what()).find("int8 (w8r1) expert packs but this model's experts are int4") != std::string::npos;
+  }
+  expect(threw, "w8 refusal: native/ holding only int8 packs is refused for int4 experts");
+  fs::remove_all(d / "native");
+  // a format version this build does not know, and 8 bits without the version
+  {
+    const fs::path d2 = temp_dir("w8v");
+    std::string qc = w8::kQc8;
+    qc.replace(qc.find("\"w8r1\""), 6, "\"w8r2\"");
+    w8::write_config(d2, qc);
+    expect(w8::parse_throws(d2, "made by a newer bake"), "w8 refusal: xenithium_expert_format w8r2 (a newer bake) is refused by name");
+    std::string qn = w8::kQc8;
+    const std::string key = "\"xenithium_expert_format\": \"w8r1\", ";
+    qn.erase(qn.find(key), key.size());
+    w8::write_config(d2, qn);
+    expect(w8::parse_throws(d2, "8-bit experts without xenithium_expert_format"), "w8 refusal: bits 8 without the format version is refused");
+    std::string qg = w8::kQc8;
+    const std::string g1 = "\"group_size\": -1";
+    qg.replace(qg.find(g1), g1.size(), "\"group_size\": 128");
+    w8::write_config(d2, qg);
+    expect(w8::parse_throws(d2, "group_size -1"), "w8 refusal: w8r1 with a group size is refused");
+    fs::remove_all(d2);
+  }
+  // one layer's expert file from another bake (no w8r1 in its metadata)
+  {
+    const fs::path d3 = temp_dir("w8mixed");
+    w8::write_config(d3, w8::kQc8);
+    w8::write_files(d3, true, 17);
+    const auto pr = w8::problems(d3);
+    expect(has(pr, "experts-L17.safetensors: its metadata names expert format 'none'"), "w8 refusal: a layer's file without the w8r1 metadata (" + joined(pr, 2) + ")");
+    fs::remove_all(d3);
+  }
+  // a layer spread over two shards: the check reads every shard that holds experts, not only expert 0's
+  {
+    const fs::path d6 = temp_dir("w8split");
+    w8::write_config(d6, w8::kQc8);
+    w8::write_files(d6, true, 9, "", 200);
+    const auto pr = w8::problems(d6);
+    expect(has(pr, "experts-L09b.safetensors: its metadata names expert format 'none'"),
+           "w8 refusal: a second shard of layer 9 (experts 200-255) without the w8r1 metadata (" + joined(pr, 2) + ")");
+    w8::write_files(d6, true, 9, R"(,"xenithium_expert_format":"w8r1")", 200);
+    expect(w8::problems(d6).empty(), "w8: the same split with w8r1 on both shards is clean");
+    fs::remove_all(d6);
+  }
+  // the int8 config on int4 files, and the int4 config on int8 files
+  {
+    const fs::path d4 = temp_dir("w8cross");
+    w8::write_config(d4, w8::kQc8);
+    w8::write_files(d4, false);
+    auto pr = w8::problems(d4);
+    expect(pr.size() == 1 && has(pr, "the config says int8 experts (w8r1) but the expert tensors are int4"), "w8 refusal: an int8 config on int4 files (" + joined(pr, 2) + ")");
+    // the expert store's own check (the server runs no validate()): the same mix-up named before any read or pack
+    {
+      const auto ck4 = m::Checkpoint::open(d4.string());
+      const std::string why = q38::check_expert_files(ck4, q38::ExpertFormat::w8r1);
+      expect(why.find("the config says int8 experts (w8r1) but the expert tensors are int4") != std::string::npos,
+             "w8 refusal: the expert store's file check names an int8 config on int4 files (" + why + ")");
+      expect(q38::check_expert_files(ck4, q38::ExpertFormat::w4g128).empty(), "w8: the file check passes int4 files under an int4 config");
+    }
+    w8::write_config(d4, w8::kQc4);
+    w8::write_files(d4, true);
+    pr = w8::problems(d4);
+    expect(pr.size() == 1 && has(pr, "the config says int4 experts (w4g128) but the expert tensors are int8"), "w8 refusal: an int4 config on int8 files (" + joined(pr, 2) + ")");
+    {
+      const auto ck8 = m::Checkpoint::open(d4.string());
+      const std::string why = q38::check_expert_files(ck8, q38::ExpertFormat::w4g128);
+      expect(why.find("the config says int4 experts (w4g128) but the expert tensors are int8") != std::string::npos,
+             "w8 refusal: the expert store's file check names an int4 config on int8 files (" + why + ")");
+    }
+    // an int4 bake with one layer's file claiming int8 rows in its metadata
+    w8::write_files(d4, false, 5, R"(,"xenithium_expert_format":"w8r1")");
+    pr = w8::problems(d4);
+    expect(has(pr, "experts-L05.safetensors: its metadata names expert format 'w8r1', the config int4"),
+           "w8 refusal: an int4 bake with a layer file naming w8r1 (" + joined(pr, 2) + ")");
+    fs::remove_all(d4);
+  }
+  fs::remove_all(d);
+}
+
 // ---- the engram (PLE) layout ----------------------------------------------------------------------------------------------
 void ple_layout() {
   const q38::Config c = q38::Config::parse(m::ModelConfig::load(data_dir()));
@@ -435,6 +682,7 @@ int main() {
     config();
     bf16_source();
     baked();
+    baked_w8();
     ple_layout();
     nvfp4();
     resident_rows();

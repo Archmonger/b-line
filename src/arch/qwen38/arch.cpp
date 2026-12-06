@@ -1,5 +1,6 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/experts.hpp"  // check_expert_files
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 
 #include <algorithm>
@@ -16,6 +17,7 @@ using model::DType;
 using model::ModelConfig;
 
 const char *family_name(Family f) { return f == Family::qwen4_moe ? "qwen4_moe" : "qwen4_exp"; }
+const char *expert_format_name(ExpertFormat f) { return f == ExpertFormat::w8r1 ? "w8r1" : "w4g128"; }
 
 bool family_of(const ModelConfig &mc, Family *out) {
   auto set = [&](Family f) {
@@ -113,9 +115,19 @@ Config Config::parse(const ModelConfig &mc) {
   // assumed; validate() checks the fused tensors instead of the per-expert ones.
   if (const json::Value *q = mc.root().get("quantization_config")) {
     c.w_bits = as_int(ModelConfig::need_int(*q, "bits"), "quantization_config.bits");
-    c.w_group = as_int(ModelConfig::need_int(*q, "group_size"), "quantization_config.group_size");
+    const int64_t group = ModelConfig::need_int(*q, "group_size");  // -1: per output row (w8r1)
+    c.w_group = group == -1 ? -1 : as_int(group, "quantization_config.group_size");
     c.w_sym = ModelConfig::need_bool(*q, "sym");
     c.w_packing = ModelConfig::str_or(*q, "packing_format", "");
+    // The expert format's version (ExpertFormat): absent = int4 g128 (every bake before the int8 one wrote none)
+    const std::string xf = ModelConfig::str_or(*q, "xenithium_expert_format", "");
+    if (xf == "w8r1") c.wfmt = ExpertFormat::w8r1;
+    else if (!xf.empty() && xf != "w4g128")
+      invariant("quantization_config.xenithium_expert_format '" + xf +
+                "': this build reads the experts as w4g128 (int4, group 128) or w8r1 (int8 per row); a format it does not name was made by a newer bake");
+    else if (c.w_bits == 8 || c.w_packing == "xenithium:w8-row")
+      invariant("quantization_config: 8-bit experts without xenithium_expert_format 'w8r1' (bits " + std::to_string(c.w_bits) + ", packing '" + c.w_packing +
+                "'): not a format this build reads");
     const std::string rot = ModelConfig::str_or(*q, "xenithium_rotation", "");
     if (!rot.empty() && rot != "hadamard-x128-h64") invariant("quantization_config.xenithium_rotation (only hadamard-x128-h64)");
     c.w_rotate = !rot.empty();
@@ -140,9 +152,17 @@ Config Config::parse(const ModelConfig &mc) {
   if (c.q_heads % c.kv_heads) invariant("num_attention_heads not a multiple of num_key_value_heads");
   if (c.lin_v_heads % c.lin_k_heads) invariant("linear value heads not a multiple of key heads");
   if (c.output_gate != "sigmoid") invariant("output_gate_type '" + c.output_gate + "' (only sigmoid is implemented)");
-  if (c.w_bits != 4 || c.w_group != 128 || !c.w_sym) invariant("experts must be symmetric int4, group 128");
-  if (c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
-  if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
+  if (c.wfmt == ExpertFormat::w8r1) {  // int8 per output row (xenithium-bake rtn --bits 8)
+    if (c.w_bits != 8 || c.w_group != -1 || !c.w_sym) invariant("w8r1 experts must be symmetric int8, group_size -1 (one scale per output row)");
+    if (c.w_packing != "xenithium:w8-row") invariant("packing_format '" + c.w_packing + "' (w8r1 wants xenithium:w8-row)");
+    if (c.act_bits != 16) invariant("w8r1 experts run bf16 activations (act_bits 16)");
+    if (c.w_rotate) invariant("w8r1 experts are not baked in a rotated basis (xenithium_rotation)");
+    if (c.hidden % 128 || c.moe_inter % 128) invariant("w8r1: hidden / moe_intermediate_size not multiples of 128 (the int8 blocks)");
+  } else {
+    if (c.w_bits != 4 || c.w_group != 128 || !c.w_sym) invariant("experts must be symmetric int4, group 128");
+    if (c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
+    if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
+  }
   if (c.ngram < 2 || c.ple_heads() * c.ple_head_dim() != c.ple_dim) invariant("ple_embed_dim is not heads x head_dim");
   if (c.ple_layer_ids.size() != 1) invariant("exactly one PLE layer is supported");
   if (c.idx_budget % c.idx_compress) invariant("indexer_budget not a multiple of indexer_compress_ratio");
@@ -205,7 +225,9 @@ class Qwen38 final : public model::Arch {
       << "  GDN: " << c_.lin_k_heads << " k / " << c_.lin_v_heads << " v heads x " << c_.lin_k_dim << "/" << c_.lin_v_dim
       << ", conv " << c_.conv_kernel << "\n"
       << "  MoE: " << c_.experts << " experts top-" << c_.topk << ", inter " << c_.moe_inter << ", shared " << c_.shared_inter
-      << "; int" << c_.w_bits << " group " << c_.w_group << (c_.w_sym ? " sym" : " asym") << " (" << c_.w_packing << ")\n"
+      << (c_.wfmt == ExpertFormat::w8r1 ? std::string("; int8 per output row, fp32 row scales (w8r1, W8A16; ") + c_.w_packing + ")"
+                                        : "; int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" +
+                                              c_.w_packing + ")") << "\n"
       << "  hyper-connections: " << c_.hc << " streams, low rank " << c_.hc_lowrank << "\n"
       << "  PLE: config ple_layer_ids [" << c_.ple_layer_ids[0] << "] -> decoder layer " << c_.ple_layer << "; " << c_.ngram
       << "-gram, " << c_.ple_heads() << " heads x " << c_.ple_head_dim() << " = " << c_.ple_dim << ", conv " << c_.ple_conv_kernel
@@ -269,6 +291,24 @@ class Qwen38 final : public model::Arch {
     want(T("hyper_connection_mixer.input_mix_weight_down.weight"), bf, {c_.hc_lowrank, HC});
     want(T("hyper_connection_mixer.input_mix_weight_up.weight"), bf, {HC, c_.hc_lowrank});
     const int64_t G = c_.w_group, I = c_.moe_inter, pack = 32 / c_.w_bits;
+    // The expert files against the config's format: the other format's tensors (a config copied onto the wrong files)
+    // are named once instead of every expert's missing tensors (experts.hpp check_expert_files: the files' metadata).
+    const bool w8 = c_.wfmt == ExpertFormat::w8r1;
+    bool experts_ok = c_.w_unquantized;
+    if (!c_.w_unquantized) {
+      const std::string e0 = L(0, "mlp.experts.0.gate_proj.");
+      const bool has_w8 = ck.find(e0 + "weight") && ck.find(e0 + "weight_scale"), has_w4 = ck.find(e0 + "qweight") && ck.find(e0 + "scales");
+      if (w8 && !has_w8 && has_w4)
+        bad.push_back("the config says int8 experts (w8r1) but the expert tensors are int4 (qweight / qzeros / scales): a config copied onto other files");
+      else if (!w8 && !has_w4 && has_w8)
+        bad.push_back("the config says int4 experts (w4g128) but the expert tensors are int8 rows (weight / weight_scale): a config copied onto other files");
+      else
+        experts_ok = true;
+      if (experts_ok) {
+        const std::string why = check_expert_files(ck, c_.wfmt);
+        if (!why.empty()) bad.push_back(why), experts_ok = false;
+      }
+    }
     for (int l = 0; l < c_.layers; ++l) {
       for (const char *mix : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
         const std::string m = mix;
@@ -310,7 +350,16 @@ class Qwen38 final : public model::Arch {
         want(L(l, "mlp.experts.gate_up_proj"), bf, {c_.experts, 2 * I, H});
         want(L(l, "mlp.experts.down_proj"), bf, {c_.experts, H, I});
       }
-      for (int e = 0; !c_.w_unquantized && e < c_.experts; ++e) {
+      for (int e = 0; w8 && experts_ok && !c_.w_unquantized && e < c_.experts; ++e) {  // int8 rows: codes [n][k], fp32 row scales [n]
+        const std::string p = "mlp.experts." + std::to_string(e) + ".";
+        for (const char *proj : {"gate_proj.", "up_proj."}) {
+          want(L(l, p + proj + "weight"), DType::i8, {I, H});
+          want(L(l, p + proj + "weight_scale"), DType::f32, {I});
+        }
+        want(L(l, p + "down_proj.weight"), DType::i8, {H, I});
+        want(L(l, p + "down_proj.weight_scale"), DType::f32, {H});
+      }
+      for (int e = 0; !w8 && experts_ok && !c_.w_unquantized && e < c_.experts; ++e) {
         const std::string p = "mlp.experts." + std::to_string(e) + ".";
         for (const char *proj : {"gate_proj.", "up_proj."}) {
           want(L(l, p + proj + "qweight"), DType::i32, {H / pack, I});
@@ -605,14 +654,17 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
     b.notes.push_back("KV split by tokens: one cross-card exchange per attention layer per step (the pair's softmax merge)");
   }
 
-  // Routed experts as the card stores them: int4 codes + fp16 group scales. The checkpoint's
-  // qzeros are not stored (symmetric, zero fixed by the format) - the loader checks them.
+  // Routed experts as the card stores them: int4 codes + fp16 group scales (the checkpoint's qzeros are not stored:
+  // symmetric, zero fixed by the format - the loader checks them), or int8 codes + fp32 row scales (w8r1).
   {
     const std::string e0 = L(0, "mlp.experts.0.");
+    const bool w8 = c_.wfmt == ExpertFormat::w8r1;
     double eb = 0;
     for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
-      eb += static_cast<double>(ck.at(e0 + proj + "qweight").bytes + ck.at(e0 + proj + "scales").bytes);
+      eb += w8 ? static_cast<double>(ck.at(e0 + proj + "weight").bytes + ck.at(e0 + proj + "weight_scale").bytes)
+               : static_cast<double>(ck.at(e0 + proj + "qweight").bytes + ck.at(e0 + proj + "scales").bytes);
     b.expert_bytes = eb;
+    if (w8) b.notes.push_back("routed experts int8 per output row (w8r1): 2 bytes per int4 byte, W8A16 decode");
   }
   b.experts_per_card = static_cast<int64_t>(c_.layers) * c_.experts / p.cards;
   b.unique_experts = p.unique_experts > 0

@@ -44,9 +44,31 @@ int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kD
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
 // cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
 // change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks.
-std::string_view prefill_moe_of(const serve::Options &o) {
+// int8-row experts (Config::wfmt w8r1) have one form, W8A16: auto, w8a16 and w4a16 (bf16 activations) all name it.
+std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
+  if (c.wfmt == ExpertFormat::w8r1) return "w8a16";
   if (o.prefill_moe != "auto") return o.prefill_moe;
   return o.tp == 4 ? "w4a8" : "w4a16";
+}
+
+// The expert-form flags against the checkpoint's expert format: int8 rows (w8r1) run W8A16 only, on two cards (one card
+// holds 30.1 GiB of int8 experts in its 31.3 GiB: refused unless XEN_W8_ONE_CARD=1, which leaves most of them in host
+// RAM, read over PCIe every step); w8a16 asks for int8 experts. --decode-moe w4a16 (the default) names bf16 activations,
+// so it stands for W8A16 on an int8 checkpoint.
+void check_expert_forms(const serve::Options &o, const Config &c) {
+  if (c.wfmt != ExpertFormat::w8r1) {
+    if (o.decode_moe == "w8a16" || o.prefill_moe == "w8a16")
+      throw serve::OptionError("--decode-moe / --prefill-moe w8a16: this checkpoint's experts are int4 (w4g128); w8a16 needs the int8 bake (xenithium-bake rtn --bits 8, scripts/b70/bake.sh BITS=8)");
+    return;
+  }
+  if (o.decode_moe == "w4a8") throw serve::OptionError("--decode-moe w4a8: this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--decode-moe auto|w8a16|w4a16)");
+  if (o.prefill_moe == "w4a8" || o.prefill_moe == "w4a16-fast")
+    throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16|w4a16)");
+  if (o.moe_cpu != "off") throw serve::OptionError("--moe-cpu " + o.moe_cpu + ": the CPU path reads int4 experts; with int8 experts (w8r1) every expert stays on the two cards (--moe-cpu off)");
+  if (o.tp == 4) throw serve::OptionError("int8 experts (w8r1) run on two cards (--tp 2)");
+  if (o.tp == 1 && !util::env_flag("XEN_W8_ONE_CARD"))
+    throw serve::OptionError("int8 experts (w8r1) need two 32 GB cards (--tp 2): on one card the experts alone take 30.1 GiB of its 31.3 GiB, so most of them "
+                             "would be read over PCIe every step. XEN_W8_ONE_CARD=1 tries it anyway (slow); the int4 bake fits one card");
 }
 
 // --vision 1 (serve::vision_plan): the tower's VRAM kept free through the reserve while the hot experts fill the cards;
@@ -56,6 +78,8 @@ serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
+  const Config tc0 = Config::parse(cfg);
+  check_expert_forms(o, tc0);
   ModelOptions mo;
   mo.slots = o.slots;
   mo.step_rows_cap = step_rows_of(o) > kernels::kStepRows32 ? kernels::kMaxRows : 0;  // 64-row steps (four cards)
@@ -74,7 +98,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  mo.prefill_moe_a8 = prefill_moe_of(o) == "w4a8";
+  mo.prefill_moe_a8 = prefill_moe_of(o, tc0) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
@@ -84,7 +108,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
-  mo.decode_moe_a8 = o.decode_moe == "auto" ? -1 : o.decode_moe == "w4a8" ? 1 : 0;
+  mo.decode_moe_a8 = o.decode_moe == "auto" ? -1 : o.decode_moe == "w4a8" ? 1 : 0;  // (w8a16 = 0: bf16 activations)
   mo.prefill_cold_stage = o.prefill_cold_stage;
   mo.prefill_fetch = o.prefill_fetch;
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
@@ -185,7 +209,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     m.scratch_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
   size_t stride = ExpertLayout::of(c).stride;
-  kernels::moe_tp_layout(c.hidden, c.moe_inter, cards, &stride);  // TP2: each card holds its half of every expert; TP1 whole
+  expert_tp_layout(c, cards, &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or int8 rows: Config::wfmt)
   m.moe_layers = c.layers, m.experts_total = static_cast<int64_t>(c.layers) * c.experts;
   // the KV pool in 64-token pages (Model::kv_pool_pages_for)
   constexpr int64_t kPage = 64;
@@ -262,8 +286,10 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());  // --moe-cpu
     std::fprintf(stderr, "server: KV lending %s\n", ls.kv_lend.c_str());  // --kv-lend
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());  // --expert-exchange
-    std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(prefill_moe_of(o_).size()),
-                 prefill_moe_of(o_).data(), o_.prefill_moe.c_str());
+    if (m.config().wfmt == ExpertFormat::w8r1)
+      std::fprintf(stderr, "server: routed experts int8 per output row (w8r1), W8A16 in decode and prompt reads\n");
+    std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(prefill_moe_of(o_, m.config()).size()),
+                 prefill_moe_of(o_, m.config()).data(), o_.prefill_moe.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
       std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card\n", ls.prefill_fetch, kPfFetchBufs);
     else

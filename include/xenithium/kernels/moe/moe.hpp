@@ -56,6 +56,16 @@ inline constexpr int kMoeMaxTopk = 16;
 inline constexpr int kMoeMaxExperts = 1024;
 inline constexpr int kMoeMaxSlots = kMoeRows * kMoeMaxTopk;  // unique experts a card can get
 
+// The routed experts' weight format (the checkpoint's quantization_config; qwen38 Config::wfmt):
+//   w4g128  int4, group 128, symmetric, fp16 group scales: the blob of moe_tp_layout / qwen38 pack_expert
+//   w8r1    int8 per output row, symmetric, fp32 row scale (pack.hpp moe_w8_layout). bf16 activations only (W8A16):
+//           per expert and output column one fp32 DPAS chain over the k part (the codes widened to bf16 exactly), the
+//           parts summed in part order, then the row scale once - dense_gemm's int8 path, so a routed expert's sums equal
+//           dense_gemm on the same matrix at the same k split, bit for bit. Not with a8, rot, the CPU path, steps above
+//           32 rows (moe_decode refuses them); moe_rows runs its block kernels (MoeRowsScratch::blk) only.
+enum class MoeWFmt : uint8_t { w4g128, w8r1 };
+inline const char *moe_wfmt_name(MoeWFmt f) { return f == MoeWFmt::w8r1 ? "w8r1" : "w4g128"; }
+
 struct MoeShape {
   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
   int cards = 1, card = 0;
@@ -95,6 +105,8 @@ struct MoeShape {
   // the 32-row shape's blocks); moe_decode refuses more rows.
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
+  // The routed experts' format (MoeWFmt): which blob layout gate_up / down read (w8r1: pack.hpp moe_w8_layout).
+  MoeWFmt wfmt = MoeWFmt::w4g128;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
@@ -241,7 +253,10 @@ sycl::event moe_cpu_state_init(sycl::queue &q, uint32_t *state);
 // gate|up scales fp16 [hidden/128][2 inter_c]
 // down scales fp16 [moe_tp_scale_rows][hidden] (the 128-k groups the card's pieces touch)
 // inter_c = inter / cards must be a multiple of 32. stride: bytes rounded up to 1 KiB (every block stays 1024-aligned).
-MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride);
+// fmt w8r1: pack.hpp moe_w8_layout(hidden, inter_c) (inter_c a multiple of 128: whole 128-k down groups per card).
+MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride, MoeWFmt fmt = MoeWFmt::w4g128);
+// The bytes moe_split_tp writes from the blob's start (the rest of the stride is the caller's to zero).
+size_t moe_tp_content(int hidden, int inter, int cards, MoeWFmt fmt = MoeWFmt::w4g128);
 // The down codes' k piece: 64-k half blocks while inter_c is a multiple of 64 (TP1 / TP2), 32-k quarter blocks
 // otherwise (TP4's 640 / 4 = 160 columns per card).
 inline constexpr int moe_tp_piece(int inter_c) { return inter_c % 64 == 0 ? 64 : 32; }
@@ -252,12 +267,18 @@ inline int moe_tp_scale_rows(int inter, int cards) {
   for (int c = 0; c < cards; ++c) rows = std::max(rows, (c * np + np - 1) / pg - c * np / pg + 1);
   return rows;
 }
-// Card c's per-card blob from a full blob (`full` in `full_lay, the qwen38 / pack_w4_gptq layout).
+// Card c's per-card blob from a full blob (`full` in `full_lay, the qwen38 / pack_w4_gptq layout). fmt w8r1: the blobs
+// of pack.hpp moe_w8_pack / moe_w8_split_tp (the layouts are those of moe_tp_layout with that format).
 void moe_split_tp(const MoeBlobLayout &full_lay, int hidden, int inter, int cards, int card, const uint8_t *full, const MoeBlobLayout &tp_lay,
-                  uint8_t *out);
+                  uint8_t *out, MoeWFmt fmt = MoeWFmt::w4g128);
 
 // Launch 2 alone (tests): logits fp32 [4][ld] (column E = the shared gate logit).
 sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt);
+
+// Test helper (the W8 gates' bit-exact reference): h[i] = bf16((bf16(g[i]) x bf16(u[i])) x sigmoid(bf16(g[i]))) with the
+// W8 epilogue's own device sigmoid (exp, inv) and product order (src/kernels/moe/w8_swiglu.hpp) on the fp32 sums g, u;
+// n % 16 == 0 (device USM pointers).
+sycl::event moe_swiglu_rows(sycl::queue &q, size_t n, const float *g, const float *u, moe_bf16 *h);
 
 // ---- host reference ----------------------------------------------------------------------------
 // One expert as the checkpoint stores it, dequantised: w[k][n] = (q - 8) * scale (float).

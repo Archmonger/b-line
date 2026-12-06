@@ -1,4 +1,4 @@
-// Gate for the MoE decode block (kernels/moe/moe.hpp): router, top-k, routed int4 experts, int8
+// Gate for the MoE decode block (kernels/moe/moe.hpp): router, top-k, routed int4 (or int8-row: test_w8_exact) experts, int8
 // shared expert, weighted combine, and the two-card all-reduce through the mailbox.
 // Synthetic weights at the model's dims (hidden 2560, inter 640, 512 experts, top-10) and at a
 // small shape. Experts alias a few distinct blobs through the pointer table (the kernel reads
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <thread>
 #include <type_traits>
@@ -127,6 +128,12 @@ void make_i8(std::mt19937 &rng, int n, int kk, float smax, std::vector<int8_t> &
     for (int c = 0; c < kk; ++c) deq[static_cast<size_t>(r) * kk + c] = codes[static_cast<size_t>(r) * kk + c] * scale[r];
 }
 
+// One int8-row expert's codes and row scales (MoeWFmt::w8r1): gate / up [inter][hidden], down [hidden][inter].
+struct W8Codes {
+  std::vector<int8_t> gate, up, down;
+  std::vector<float> gs, us, ds;
+};
+
 struct Model {
   k::MoeShape s;  // cards / card filled per run
   int distinct = 0;
@@ -139,6 +146,7 @@ struct Model {
   std::vector<float> sgu_s, sdn_s;
   k::MoeRefWeights ref;
   std::vector<float> sgu_deq;
+  std::vector<W8Codes> w8;  // s.wfmt w8r1: the distinct experts' codes (the blobs are moe_w8_pack's)
 };
 int alias(const Model &m, int e) { return (e * 7 + e / 5) % m.distinct; }  // expert -> distinct blob
 
@@ -199,10 +207,10 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
   size_t stride = m.stride;
   k::MoeBlobLayout lay = m.lay;
   if (s.tp) {
-    lay = k::moe_tp_layout(s.hidden, s.inter, cards, &stride);
+    lay = k::moe_tp_layout(s.hidden, s.inter, cards, &stride, s.wfmt);
     for (const auto &e : m.ex) {
       std::vector<uint8_t> cut(stride, 0);
-      k::moe_split_tp(m.lay, s.hidden, s.inter, cards, c, e.blob.data(), lay, cut.data());
+      k::moe_split_tp(m.lay, s.hidden, s.inter, cards, c, e.blob.data(), lay, cut.data(), s.wfmt);
       all.insert(all.end(), cut.begin(), cut.end());
     }
   } else {
@@ -284,10 +292,42 @@ void read_h(sycl::queue &q, const k::MoeShape &s, int rows, const k::MoeScratch 
 // h vs the reference's h: every element within 1 bf16 ulp, few off at all.
 struct HCmp {
   size_t n = 0, off = 0;
-  double worst = 0;  // max bf16 ulp distance
+  double worst = 0;    // max bf16 ulp distance
+  size_t bounded = 0;  // elements past kHUlps inside the fp32 summation bound (HSumsOf, h_in_sum_bound below)
+  size_t over = 0;     // elements past kHUlps outside it (or with no HSumsOf)
   bool keys = true;
 };
-HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref) {
+constexpr int kHUlps = 4;
+int bf16_lin(float f) {  // bf16 bits on a signed line (-0 == +0): neighbours differ by 1
+  const int b = k::bf16_bits(f);
+  return (b & 0x8000) ? -(b & 0x7fff) : b;
+}
+// The reference's g and u of one h element and the sums of their terms' magnitudes, sum_k |x_k w_k|, in double over
+// moe_ref's own weights; terms: the products per sum (hidden).
+struct HSums {
+  double g = 0, u = 0, ag = 0, au = 0;
+  int terms = 0;
+};
+// key = (row, expert) or (row, -1 - card) for the shared expert, col = h column; false: not available (the element is
+// then judged by kHUlps alone).
+using HSumsOf = std::function<bool(const std::pair<int, int> &key, int col, HSums *s)>;
+// Is the device's h inside what fp32 sums of the reference's terms can give (h_ok below)? |g_dev - g| <= (terms + 64)
+// 2^-24 ag, u alike; g, u rounded to bf16 (monotone); h = bf16(silu(g') u') with silu's one minimum at g* = -1.27846:
+// dev within 1 bf16 ulp (the device's exp / inv) of [min, max] of silu(g') u' over the box.
+bool h_in_sum_bound(const HSums &s, float dev) {
+  const double e = std::ldexp(1.0, -24) * (s.terms + 64);
+  auto bfd = [](double v) { return static_cast<double>(k::bf16_value(k::bf16_bits(static_cast<float>(v)))); };
+  const double glo = bfd(s.g - e * s.ag), ghi = bfd(s.g + e * s.ag), ulo = bfd(s.u - e * s.au), uhi = bfd(s.u + e * s.au);
+  auto silu = [](double v) { return v / (1.0 + std::exp(-v)); };
+  double smin = std::min(silu(glo), silu(ghi));
+  const double smax = std::max(silu(glo), silu(ghi)), gstar = -1.2784645427610738;
+  if (glo < gstar && gstar < ghi) smin = std::min(smin, silu(gstar));
+  const double c[4] = {smin * ulo, smin * uhi, smax * ulo, smax * uhi};
+  const double pmin = *std::min_element(c, c + 4), pmax = *std::max_element(c, c + 4);
+  const int d = bf16_lin(dev);
+  return d >= bf16_lin(static_cast<float>(pmin)) - 1 && d <= bf16_lin(static_cast<float>(pmax)) + 1;
+}
+HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref, const HSumsOf *sums = nullptr) {
   HCmp c;
   c.keys = dev.size() == ref.size();
   for (const auto &[key, v] : ref) {
@@ -300,11 +340,12 @@ HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref) {
       ++c.n;
       if (it->second[i] != v[i]) {
         ++c.off;
-        auto lin = [](float f) {
-          const int b = k::bf16_bits(f);
-          return (b & 0x8000) ? -(b & 0x7fff) : b;
-        };
-        c.worst = std::max(c.worst, static_cast<double>(std::abs(lin(it->second[i]) - lin(v[i]))));
+        const int d = std::abs(bf16_lin(it->second[i]) - bf16_lin(v[i]));
+        c.worst = std::max(c.worst, static_cast<double>(d));
+        if (d <= kHUlps) continue;
+        HSums hs;
+        if (sums && (*sums)(key, static_cast<int>(i), &hs) && h_in_sum_bound(hs, it->second[i])) ++c.bounded;
+        else ++c.over;
       }
     }
   }
@@ -312,12 +353,48 @@ HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref) {
 }
 // A flip of g or u (fp32 sum order, device exp) can move h by more than its own ulp where
 // silu's log-slope exceeds 1 (g < -1.3), so: <= 4 ulps, <= 0.5 % of elements off.
-bool h_ok(const HCmp &c) { return c.keys && c.worst <= 4 && c.off * 200 <= c.n; }
+// The int8-row experts (MoeWFmt::w8r1) have the same property (the same epilogue on fp32 sums), in a form no fixed cap
+// holds: where g (or u) nearly cancels, |g| far below sum_k |x_k w_k|, every fp32 order of its 2,048 products is off by
+// many bf16 ulps of g, and h = silu(g) u (silu(g) ~ g / 2 near 0) by as many ulps of h. W8 sums a k part as one fp32
+// chain (dense_gemm's int8 order, pinned by the bit-exact gates), with a larger absolute error than W4's fresh chain per
+// 128-k group: W1 (5 Dec) failed the cap at rows 8, k split 1 / 2 / 4 (worst 8 / 12 / 6 ulps, 7 / 9 / 5 of 36,864 h
+// differ), and a CPU emulation of the W8 order on this test's data (c232 W1-FIX.md) gives the same worst element:
+// g = -3.0e-6 with sum |x w| = 76.8, 10 / 14 / 7 bf16 ulps of g off, h 8 / 12 / 6 ulps; the W4 order on the same weights
+// stays at 1 ulp. So a W8 element past 4 ulps is held instead to the forward error bound of floating-point summation
+// (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed., sec. 4.2): any order of n terms with one rounding
+// per add is within (n - 1) 2^-24 sum |terms| of the exact sum. Here n = hidden exact products (bf16 x int8, <= 15
+// bits), plus the row scale's rounding and the reference's float weights (q x s rounded to fp32): |g_dev - g| <=
+// (hidden + 64) 2^-24 sum_k |x_k w_k|, u alike, and h must lie in what those g, u give (h_in_sum_bound). That bound is
+// 0.013 % of sum |x w|, ~0.01 here where |g| is ~3: a wrong layout, column or scale moves g by O(|g|), far outside it.
+// The 0.5 % bound on the count stays. int4 models pass no HSumsOf: their gate is the 4-ulp cap as before.
+bool h_ok(const HCmp &c) { return c.keys && c.over == 0 && c.off * 200 <= c.n; }
 std::string h_text(const HCmp &c) {
-  char b[128];
-  std::snprintf(b, sizeof b, "%zu / %zu h differ (%.3f %%), worst %.0f ulp%s", c.off, c.n, 100.0 * c.off / std::max<size_t>(1, c.n), c.worst,
-                c.keys ? "" : ", KEYS DIFFER");
+  std::string b(160, '\0');
+  const int len = std::snprintf(b.data(), b.size(), "%zu / %zu h differ (%.3f %%), worst %.0f ulp", c.off, c.n, 100.0 * c.off / std::max<size_t>(1, c.n), c.worst);
+  b.resize(static_cast<size_t>(std::max(0, std::min(len, static_cast<int>(b.size()) - 1))));
+  if (c.bounded) b += ", " + std::to_string(c.bounded) + " past 4 ulp within the fp32 sum bound";
+  if (c.over) b += ", " + std::to_string(c.over) + " past 4 ulp OUTSIDE it";
+  if (!c.keys) b += ", KEYS DIFFER";
   return b;
+}
+// HSumsOf for a model's reference weights and x rows [rows][hidden] (unrotated experts only: under rot h is mixed after
+// the swiglu, so no single g / u stands behind an element).
+HSumsOf h_sums_of(const k::MoeShape &s, const k::MoeRefWeights &w, const std::vector<float> &x) {
+  return [&s, &w, &x](const std::pair<int, int> &key, int n, HSums *o) {
+    if (s.rot) return false;
+    const int H = s.hidden, r = key.first, e = key.second;
+    const float *xr = x.data() + static_cast<size_t>(r) * H;
+    HSums z;
+    z.terms = H;
+    for (int kk = 0; kk < H; ++kk) {
+      const float wg = e >= 0 ? w.experts.at(static_cast<size_t>(e))->gate[static_cast<size_t>(kk) * s.inter + n] : w.s_gate[static_cast<size_t>(n) * H + kk];
+      const float wu = e >= 0 ? w.experts.at(static_cast<size_t>(e))->up[static_cast<size_t>(kk) * s.inter + n] : w.s_up[static_cast<size_t>(n) * H + kk];
+      const double tg = static_cast<double>(xr[kk]) * wg, tu = static_cast<double>(xr[kk]) * wu;
+      z.g += tg, z.u += tu, z.ag += std::fabs(tg), z.au += std::fabs(tu);
+    }
+    *o = z;
+    return true;
+  };
 }
 
 bool routes_equal(sycl::queue &q, const k::MoeRoute *rt, const k::MoeShape &s, int rows, const k::MoeRefOut &o) {
@@ -490,7 +567,8 @@ void test_one(xenithium::Fabric &f, const Model &m, const char *tag) {
       if (ks == 1) expect(routes_equal(*d.q, d.sc.route, s, rows, o), what);
       k::MoeRefH dh;
       read_h(*d.q, s, rows, d.sc, dh);
-      const HCmp hc = compare_h(dh, o.h);
+      const HSumsOf sums = h_sums_of(s, m.ref, x);  // W8 only (h_ok)
+      const HCmp hc = compare_h(dh, o.h, s.wfmt == k::MoeWFmt::w8r1 ? &sums : nullptr);
       std::snprintf(what, sizeof what, "%s one card rows %d ksplit %d: h vs reference %s", tag, rows, ks, h_text(hc).c_str());
       expect(h_ok(hc), what);
       k::MoeRefOut of;
@@ -898,7 +976,8 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
       }
       for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
       for (int c = 0; c < C; ++c) read_h(f.compute(c), s[c], rows, d[c].sc, dh);
-      const HCmp hc = compare_h(dh, refs[st % inputs].h);
+      const HSumsOf sums = h_sums_of(s[0], m.ref, xs[st % inputs]);  // W8 only (h_ok)
+      const HCmp hc = compare_h(dh, refs[st % inputs].h, m.s.wfmt == k::MoeWFmt::w8r1 ? &sums : nullptr);
       hok &= h_ok(hc);
       if (hc.off >= hworst.off) hworst = hc;
       k::MoeRefOut of;
@@ -2037,11 +2116,400 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
 
 }  // namespace
 
+// ---- W8: int8-row experts (MoeWFmt::w8r1, W8A16) -----------------------------------------------------------------------
+// The model's router, shared expert and routing with int8-row routed experts: per distinct expert random codes in
+// [-127, 127] and fp32 row scales, the whole blob of pack.hpp moe_w8_pack, the reference experts dequantised (w = q x s).
+// exact: the row scales are powers of two (2^-9 .. 2^-11), so with integer x every gate / up sum is exact in fp32.
+Model make_model_w8(int H, int I, int SI, int E, int K, int distinct, uint32_t seed, bool exact) {
+  Model m = make_model(H, I, SI, E, K, distinct, seed);
+  m.s.wfmt = k::MoeWFmt::w8r1;
+  m.lay = k::moe_tp_layout(H, I, 1, &m.stride, k::MoeWFmt::w8r1);  // the whole expert
+  std::mt19937 rng(seed * 31u + 5u);
+  std::uniform_int_distribution<int> uq(-127, 127), ue(9, 11);
+  std::uniform_real_distribution<float> us(0.5f, 1.f);
+  const float smax = 0.16f / 127.f;  // weights up to ~0.16, as the int4 synthetic experts
+  m.w8.assign(static_cast<size_t>(distinct), W8Codes{});
+  for (int i = 0; i < distinct; ++i) {
+    W8Codes &w = m.w8[static_cast<size_t>(i)];
+    w.gate.resize(static_cast<size_t>(I) * H), w.up.resize(w.gate.size()), w.down.resize(static_cast<size_t>(H) * I);
+    for (auto *v : {&w.gate, &w.up, &w.down})
+      for (auto &x : *v) x = static_cast<int8_t>(uq(rng));
+    w.gs.resize(I), w.us.resize(I), w.ds.resize(H);
+    for (auto *v : {&w.gs, &w.us, &w.ds})
+      for (auto &x : *v) x = exact ? std::ldexp(1.f, -ue(rng)) : us(rng) * smax;
+    Expert &e = m.ex[static_cast<size_t>(i)];
+    e.blob.assign(m.stride, 0);
+    k::moe_w8_pack(w.gate.data(), w.up.data(), w.gs.data(), w.us.data(), w.down.data(), w.ds.data(), H, I, e.blob.data());
+    e.ref.gate.assign(static_cast<size_t>(H) * I, 0.f), e.ref.up.assign(e.ref.gate.size(), 0.f), e.ref.down.assign(static_cast<size_t>(I) * H, 0.f);
+    for (int n = 0; n < I; ++n)
+      for (int kk = 0; kk < H; ++kk) {
+        e.ref.gate[static_cast<size_t>(kk) * I + n] = w.gate[static_cast<size_t>(n) * H + kk] * w.gs[n];
+        e.ref.up[static_cast<size_t>(kk) * I + n] = w.up[static_cast<size_t>(n) * H + kk] * w.us[n];
+      }
+    for (int n = 0; n < H; ++n)
+      for (int kk = 0; kk < I; ++kk) e.ref.down[static_cast<size_t>(kk) * H + n] = w.down[static_cast<size_t>(n) * I + kk] * w.ds[n];
+  }
+  for (int e = 0; e < E; ++e) m.ref.experts[e] = &m.ex[alias(m, e)].ref;
+  return m;
+}
+
+// The W8 bit-exactness gates on one card (expert TP over 1 card: inter = the card's columns, so inter 256 is a TP2 card's
+// slice of Qwen4's experts and inter 512 the whole expert):
+//   exact data (exact model, integer x in [-8, 8]): every device h == bf16(bf16(g) x sigmoid(bf16(g)) x bf16(u)) of the
+//     double sums g, u (exact in fp32 here), the sigmoid the device's own (moe_swiglu_rows), bit for bit;
+//   any data: every routed (row, expert)'s h == dense_gemm int8 on the expert's [gate; up] at the same k split, then the
+//     device swiglu; its down partial == dense_gemm int8 of the device's h row on its down matrix at the down split
+//     (fp32 bits); the shapes 1-32 rows (row tiers, two- / four-block bodies), gate_up splits 1 / 4 / 8 (the decode
+//     default at every shape) / 16, down 1 / 2;
+//   prefill (moe_rows' W8 blocks): every list row's h == the decode's h at k split 1, its y == bf16(dense_gemm of that
+//     h at down split 1), bit for bit; two calls the same bits.
+void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool exact) {
+  Model m = m0;
+  m.s.tp = true;
+  Card d = make_card(f, 0, m, 1);
+  k::MoeShape s = m.s;
+  s.cards = 1, s.card = 0;
+  auto &q = *d.q;
+  const int H = s.hidden, I = s.inter, K = s.topk, HW = std::max(I, s.shared_inter);
+  // each distinct expert as dense int8 matrices: [gate; up] [2I][H] and down [H][I]
+  std::vector<k::DenseWeights> gu(m.w8.size()), dn(m.w8.size());
+  for (size_t i = 0; i < m.w8.size(); ++i) {
+    const W8Codes &w = m.w8[i];
+    std::vector<int8_t> cat(w.gate), pg(static_cast<size_t>(2) * I * H), pd(w.down.size());
+    cat.insert(cat.end(), w.up.begin(), w.up.end());
+    std::vector<float> sc(w.gs);
+    sc.insert(sc.end(), w.us.begin(), w.us.end());
+    k::pack_dense_i8(cat.data(), 2 * I, H, pg.data());
+    k::pack_dense_i8(w.down.data(), H, I, pd.data());
+    gu[i] = k::DenseWeights{up(f, 0, pg, d.mem), up(f, 0, sc, d.mem), k::DenseKind::i8, 2 * I, H};
+    dn[i] = k::DenseWeights{up(f, 0, pd, d.mem), up(f, 0, w.ds, d.mem), k::DenseKind::i8, H, I};
+  }
+  auto dev = [&](size_t bytes) {
+    void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+    d.mem.push_back(p);
+    return p;
+  };
+  constexpr int kR = k::kStepRows32;
+  float *g_all = static_cast<float *>(dev(static_cast<size_t>(kR) * 2 * I * 4));
+  float *y_one = static_cast<float *>(dev(static_cast<size_t>(kR) * H * 4));
+  bf16 *h_ref = static_cast<bf16 *>(dev(static_cast<size_t>(kR) * I * 2));
+  bf16 *h_rows = static_cast<bf16 *>(dev(static_cast<size_t>(kR) * I * 2));
+  // x rows: integers in [-8, 8] (exact) or N(0, 1)
+  std::vector<float> xv = make_x(H, 4000u + static_cast<uint32_t>(I));
+  if (exact) {
+    std::mt19937 rng(77u);
+    std::uniform_int_distribution<int> ux(-8, 8);
+    for (auto &v : xv) v = static_cast<float>(ux(rng));
+  }
+  const auto xb = bits_of(xv);
+  q.memcpy(d.x, xb.data(), xb.size() * 2).wait();
+  // the dense_gemm h of distinct expert i for x rows [0, kR) at gate_up split ks: [kR][I] bf16 bits
+  auto ref_h = [&](size_t i, int ks) {
+    k::dense_gemm(q, kR, d.x, gu[i], g_all, ks);
+    q.wait_and_throw();
+    // g_all [kR][2I]: gate then up per row -> per row swiglu
+    for (int r = 0; r < kR; ++r) k::moe_swiglu_rows(q, static_cast<size_t>(I), g_all + static_cast<size_t>(r) * 2 * I, g_all + static_cast<size_t>(r) * 2 * I + I, h_ref + static_cast<size_t>(r) * I);
+    return read16(q, h_ref, static_cast<size_t>(kR) * I);
+  };
+  // the exact data's h: the double sums (exact in fp32), the device sigmoid
+  auto exact_h = [&](size_t i) {
+    const W8Codes &w = m.w8[i];
+    std::vector<float> g(static_cast<size_t>(kR) * 2 * I);
+    for (int r = 0; r < kR; ++r)
+      for (int n = 0; n < I; ++n) {
+        double a = 0, b = 0;
+        for (int kk = 0; kk < H; ++kk) {
+          a += static_cast<double>(xv[static_cast<size_t>(r) * H + kk]) * w.gate[static_cast<size_t>(n) * H + kk];
+          b += static_cast<double>(xv[static_cast<size_t>(r) * H + kk]) * w.up[static_cast<size_t>(n) * H + kk];
+        }
+        g[static_cast<size_t>(r) * 2 * I + n] = static_cast<float>(a * w.gs[n]);
+        g[static_cast<size_t>(r) * 2 * I + I + n] = static_cast<float>(b * w.us[n]);
+      }
+    q.memcpy(g_all, g.data(), g.size() * 4).wait();
+    for (int r = 0; r < kR; ++r) k::moe_swiglu_rows(q, static_cast<size_t>(I), g_all + static_cast<size_t>(r) * 2 * I, g_all + static_cast<size_t>(r) * 2 * I + I, h_ref + static_cast<size_t>(r) * I);
+    return read16(q, h_ref, static_cast<size_t>(kR) * I);
+  };
+  std::vector<std::vector<uint16_t>> hx(m.w8.size());
+  if (exact)
+    for (size_t i = 0; i < m.w8.size(); ++i) hx[i] = exact_h(i);
+  for (int rows : {1, 2, 3, 5, 8, 12, 16, 17, 32})
+    for (int ks : {1, 4, 8, 16})
+      for (int dks : {1, 2}) {
+        k::moe_decode(q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, dks);
+        q.wait_and_throw();
+        k::MoeRoute rt;
+        q.memcpy(&rt, d.sc.route, sizeof rt).wait();
+        const int M = k::row_shape(rows);
+        const auto hb = read16(q, d.sc.h, k::moe_h_elems(s));
+        std::vector<float> part(k::moe_partial_elems(s));
+        q.memcpy(part.data(), d.sc.partial, part.size() * 4).wait();
+        std::vector<std::vector<uint16_t>> hr(m.w8.size());
+        size_t pairs = 0, h_off = 0, hx_off = 0, y_off = 0;
+        for (int u = 0; u < rt.count; ++u) {
+          const size_t i = static_cast<size_t>(alias(m, rt.expert[u]));
+          if (hr[i].empty()) hr[i] = ref_h(i, ks);
+          // the slot's device h rows (its routed rows) through dense_gemm on its down matrix
+          q.memset(h_rows, 0, static_cast<size_t>(kR) * I * 2);
+          for (int r = 0; r < rows; ++r)
+            if ((rt.mask[u] >> r) & 1u) q.memcpy(h_rows + static_cast<size_t>(r) * I, d.sc.h + (static_cast<size_t>(u) * M + r) * HW, static_cast<size_t>(I) * 2);
+          q.wait();
+          k::dense_gemm(q, rows, h_rows, dn[i], y_one, dks);
+          std::vector<float> y(static_cast<size_t>(rows) * H);
+          q.memcpy(y.data(), y_one, y.size() * 4).wait();
+          for (int r = 0; r < rows; ++r) {
+            if (!((rt.mask[u] >> r) & 1u)) continue;
+            ++pairs;
+            const size_t at = (static_cast<size_t>(u) * M + r) * HW;
+            for (int n = 0; n < I; ++n) {
+              h_off += hb[at + n] != hr[i][static_cast<size_t>(r) * I + n];
+              if (exact) hx_off += hb[at + n] != hx[i][static_cast<size_t>(r) * I + n];
+            }
+            y_off += std::memcmp(&part[(static_cast<size_t>(u) * M + r) * H], &y[static_cast<size_t>(r) * H], static_cast<size_t>(H) * 4) != 0;
+          }
+        }
+        char what[240];
+        std::snprintf(what, sizeof what, "%s W8 rows %d ks %d/%d: routed h == dense_gemm int8 + the device swiglu (%zu (row, expert) pairs, %zu h differ)", tag, rows, ks,
+                      dks, pairs, h_off);
+        expect(pairs > 0 && h_off == 0, what);
+        std::snprintf(what, sizeof what, "%s W8 rows %d ks %d/%d: down partials == dense_gemm int8 of the device h (%zu rows differ)", tag, rows, ks, dks, y_off);
+        expect(y_off == 0, what);
+        if (exact) {
+          std::snprintf(what, sizeof what, "%s W8 rows %d ks %d/%d: exact data: h == the exact sums' swiglu, bit for bit (%zu differ)", tag, rows, ks, dks, hx_off);
+          expect(hx_off == 0, what);
+        }
+      }
+  // prefill: moe_rows' W8 blocks on M rows against the decode's numerics at k split 1
+  for (int M : {1, 37, 300}) {
+    std::vector<void *> mem;
+    k::MoeRowsScratch rs = rows_scratch(f, 0, s, M, m.router_n, mem);
+    rows_blocks(f, 0, s, M, m.router_n, mem, rs);
+    std::vector<float> xm(static_cast<size_t>(M) * H);
+    std::mt19937 rng(9000u + M);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto &v : xm) v = k::bf16_value(k::bf16_bits(nd(rng)));
+    const auto xmb = bits_of(xm);
+    bf16 *xd = static_cast<bf16 *>(f.alloc(0, xmb.size() * 2)), *od = static_cast<bf16 *>(f.alloc(0, xmb.size() * 2));
+    mem.push_back(xd), mem.push_back(od);
+    q.memcpy(xd, xmb.data(), xmb.size() * 2).wait();
+    k::moe_rows(q, s, M, xd, d.w, rs, nullptr, 0, od);
+    q.wait_and_throw();
+    const auto o1 = read16(q, od, xmb.size());
+    const auto hp = read16(q, rs.h, static_cast<size_t>(M) * K * I), yp = read16(q, rs.y, static_cast<size_t>(M) * K * H);
+    std::vector<int32_t> ids(static_cast<size_t>(M) * K), slot(ids.size());
+    q.memcpy(ids.data(), rs.ids, ids.size() * 4).wait();
+    q.memcpy(slot.data(), rs.slot, slot.size() * 4).wait();
+    // A second call: the same output bits. Its list order may differ: group() numbers an expert's rows by work-group
+    // atomics (moe_rows.cpp, group), so a list position can hold another (row, expert) than in the first call; each
+    // assignment's h and y must not differ (compared through each call's own slot[]). Everything below checks the FIRST
+    // call's h / y through the first call's slot[] only (W1, 5 Dec: the y reference was read from rs.h after this second
+    // call, so a reordered expert compared one row's y with another row's h: 26-1,932 rows "wrong" at 37 / 300 rows).
+    k::moe_rows(q, s, M, xd, d.w, rs, nullptr, 1, od);
+    bool again = read16(q, od, xmb.size()) == o1;
+    {
+      std::vector<int32_t> slot2(slot.size());
+      q.memcpy(slot2.data(), rs.slot, slot2.size() * 4).wait();
+      const auto hp2 = read16(q, rs.h, hp.size()), yp2 = read16(q, rs.y, yp.size());
+      for (size_t a = 0; a < slot.size(); ++a) {
+        const size_t p1 = static_cast<size_t>(slot[a]), p2 = static_cast<size_t>(slot2[a]);
+        if (p1 >= slot.size() || p2 >= slot.size()) {  // a list position out of range: a fail, not a read past the copies
+          again = false;
+          continue;
+        }
+        again &= std::equal(hp.begin() + static_cast<std::ptrdiff_t>(p1 * I), hp.begin() + static_cast<std::ptrdiff_t>((p1 + 1) * I),
+                            hp2.begin() + static_cast<std::ptrdiff_t>(p2 * I));
+        again &= std::equal(yp.begin() + static_cast<std::ptrdiff_t>(p1 * H), yp.begin() + static_cast<std::ptrdiff_t>((p1 + 1) * H),
+                            yp2.begin() + static_cast<std::ptrdiff_t>(p2 * H));
+      }
+    }
+    size_t h_off = 0, y_off = 0, n = 0;
+    for (int r0 = 0; r0 < M; r0 += kR) {  // rows in 32-row slices through the dense reference
+      const int rr = std::min(kR, M - r0);
+      std::vector<uint16_t> slice(static_cast<size_t>(kR) * H, 0);
+      std::copy(xmb.begin() + static_cast<std::ptrdiff_t>(r0) * H, xmb.begin() + static_cast<std::ptrdiff_t>(r0 + rr) * H, slice.begin());
+      q.memcpy(d.x, slice.data(), slice.size() * 2).wait();
+      for (size_t i = 0; i < m.w8.size(); ++i) {
+        std::vector<uint16_t> h1;  // dense h of expert i at split 1 for these rows (made when a row needs it)
+        for (int r = 0; r < rr; ++r)
+          for (int j = 0; j < K; ++j) {
+            const size_t a = static_cast<size_t>(r0 + r) * K + j;
+            if (static_cast<size_t>(alias(m, ids[a])) != i) continue;
+            if (h1.empty()) h1 = ref_h(i, 1);
+            const size_t p = static_cast<size_t>(slot[a]);
+            if (p >= slot.size()) continue;  // out of range: n stays short of M x K, the check fails
+            ++n;
+            h_off += std::memcmp(&hp[p * I], &h1[static_cast<size_t>(r) * I], static_cast<size_t>(I) * 2) != 0;
+            // y: the prefill's own h row (the first call's, at its position p) through dense_gemm at down split 1, rounded
+            // to bf16
+            q.memcpy(h_rows, &hp[p * I], static_cast<size_t>(I) * 2).wait();
+            k::dense_gemm(q, 1, h_rows, dn[i], y_one, 1);
+            std::vector<float> y(static_cast<size_t>(H));
+            q.memcpy(y.data(), y_one, y.size() * 4).wait();
+            for (int c = 0; c < H; ++c) y_off += k::bf16_bits(y[static_cast<size_t>(c)]) != yp[p * H + c] ? 1 : 0;
+          }
+      }
+    }
+    char what[240];
+    std::snprintf(what, sizeof what, "%s W8 prefill %d rows: list h == the decode numerics' h at k split 1 (%zu assignments, %zu differ), a rerun identical (out; h, y per assignment)", tag, M, n, h_off);
+    expect(n == static_cast<size_t>(M) * K && h_off == 0 && again, what);
+    std::snprintf(what, sizeof what, "%s W8 prefill %d rows: y == bf16(dense_gemm int8 of its h at split 1) (%zu values differ)", tag, M, y_off);
+    expect(y_off == 0, what);
+    for (void *p : mem) f.release(p);
+  }
+  // refusals
+  bool refused = false;
+  try {
+    k::MoeShape bad = s;
+    bad.a8 = true;
+    k::moe_decode(q, bad, 4, d.x, d.w, d.sc, nullptr, 0, d.out);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  expect(refused, std::string(tag) + " W8: moe_decode refuses a8 with int8 experts");
+  free_card(f, d);
+}
+
+// W8 row-count invariance of the whole layer (c232 ROWS-FIX.md): a row's output bits must not depend on how many rows share
+// its step. Each of kInputs 32-row inputs runs as one 32-row step, as 16-, 8-, 4-, 2- and 1-row steps (the decode's MC = 1
+// / 2 bodies, the 4-row shape, the row tiers of the 8- / 16- / 32-row shapes), at the default k splits; every row of the
+// 1- and 2-row steps must equal the same row in the 4- and 8-row steps, and the 1-row steps the 16- and 32-row steps',
+// bit for bit. The one-row bodies' swiglu product order ((g sigmoid(g)) u against (g u) sigmoid(g) elsewhere) moved a
+// bf16 h about once in 10^5: 512 rows x 8 experts x 256+ columns of h see it with high probability, where W1's shape
+// checks (a few inputs) did not. cards 1: the TP2 slice model on one card (inter 256 = one card's columns of the TP2
+// layout); cards 2: TP2 over the fabric's two cards, on the fp32 and on the bf16 combine wire (the served decode's), every
+// card bit-identical, no mailbox timeout.
+void test_w8_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int C) {
+  Model m = m0;
+  m.s.tp = true;
+  constexpr int kInputs = 16, kRows = k::kStepRows32;
+  const int H = m.s.hidden, rows_all = kInputs * kRows;
+  std::vector<Card> d;
+  std::vector<k::MoeShape> s(static_cast<size_t>(C), m.s);
+  for (int c = 0; c < C; ++c) {
+    d.push_back(make_card(f, c, m, C));
+    s[c].cards = C;
+    s[c].card = c;
+    if (C > 1) {
+      d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
+      d[c].wire.error = static_cast<uint32_t *>(f.alloc(c, 4096));
+    }
+  }
+  if (C > 1)
+    for (int c = 0; c < C; ++c) {
+      d[c].wire.peer_inbox = d[1 - c].wire.inbox;
+      k::moe_wire_init(f.compute(c), s[c], d[c].wire.inbox).wait();
+      f.compute(c).memset(d[c].wire.error, 0, 4).wait();
+    }
+  // every input's rows on every card (+ a step of slack: no launch reads past its rows, but a stray read stays in bounds)
+  std::vector<float> xv;
+  for (int i = 0; i < kInputs; ++i) {
+    const auto x = make_x(H, 6100u + static_cast<uint32_t>(i));
+    xv.insert(xv.end(), x.begin(), x.end());
+  }
+  const auto xb = bits_of(xv);
+  constexpr int kSizes[] = {32, 16, 8, 4, 2, 1};  // step rows; outputs [size][input row][H]
+  constexpr int kNs = static_cast<int>(sizeof kSizes / sizeof kSizes[0]);
+  std::vector<bf16 *> dx(static_cast<size_t>(C)), dout(static_cast<size_t>(C));
+  for (int c = 0; c < C; ++c) {
+    dx[c] = static_cast<bf16 *>(f.alloc(c, (static_cast<size_t>(rows_all) + kRows) * H * 2));
+    f.compute(c).memcpy(dx[c], xb.data(), xb.size() * 2).wait();
+    dout[c] = static_cast<bf16 *>(f.alloc(c, static_cast<size_t>(kNs) * rows_all * H * 2));
+  }
+  auto run = [&](bool wire16, int parity0) {
+    int parity = parity0;
+    for (int c = 0; c < C; ++c) d[c].wire.bf16 = wire16;
+    for (int si = 0; si < kNs; ++si)
+      for (int r0 = 0; r0 < rows_all; r0 += kSizes[si], ++parity)
+        for (int c = 0; c < C; ++c)
+          k::moe_decode(f.compute(c), s[c], kSizes[si], dx[c] + static_cast<size_t>(r0) * H, d[c].w, d[c].sc, C > 1 ? &d[c].wire : nullptr, parity,
+                        dout[c] + (static_cast<size_t>(si) * rows_all + r0) * H);
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    std::vector<std::vector<uint16_t>> out(static_cast<size_t>(C));
+    for (int c = 0; c < C; ++c) out[c] = read16(f.compute(c), dout[c], static_cast<size_t>(kNs) * rows_all * H);
+    return out;
+  };
+  auto rows_differ = [&](const std::vector<uint16_t> &o, int sa, int sb) {  // rows whose bits differ between two step sizes
+    size_t n = 0;
+    for (int r = 0; r < rows_all; ++r)
+      n += !std::equal(o.begin() + (static_cast<std::ptrdiff_t>(sa) * rows_all + r) * H, o.begin() + (static_cast<std::ptrdiff_t>(sa) * rows_all + r + 1) * H,
+                       o.begin() + (static_cast<std::ptrdiff_t>(sb) * rows_all + r) * H);
+    return n;
+  };
+  auto check = [&](bool wire16, int parity0) {
+    const auto out = run(wire16, parity0);
+    const std::string who = std::string(tag) + (C > 1 ? std::string(" two cards, ") + (wire16 ? "bf16" : "fp32") + " combine wire" : " one card") +
+                            ": W8 rows, " + std::to_string(rows_all) + " rows: ";
+    constexpr int k32 = 0, k16 = 1, k8 = 2, k4 = 3, k2 = 4, k1 = 5;  // kSizes' indices
+    struct Pair {
+      int a, b;
+      const char *what;
+    };
+    const Pair pairs[] = {{k1, k4, "1-row steps == the same rows in 4-row steps"},
+                          {k2, k4, "2-row steps == the same rows in 4-row steps"},
+                          {k1, k8, "1-row steps == the same rows in 8-row steps"},
+                          {k2, k8, "2-row steps == the same rows in 8-row steps"},
+                          {k1, k16, "1-row steps == the same rows in 16-row steps"},
+                          {k1, k32, "1-row steps == the same rows in a 32-row step"}};
+    for (const Pair &p : pairs) {
+      const size_t n = rows_differ(out[0], p.a, p.b);
+      char what[260];
+      std::snprintf(what, sizeof what, "%s%s, bit for bit (%zu rows differ)", who.c_str(), p.what, n);
+      expect(n == 0, what);
+    }
+    if (C > 1) {
+      bool same = true, clean = true;
+      for (int c = 1; c < C; ++c) same &= out[c] == out[0];
+      for (int c = 0; c < C; ++c) {
+        uint32_t err = 0;
+        f.compute(c).memcpy(&err, d[c].wire.error, 4).wait();
+        clean &= err == 0;
+        std::vector<uint32_t> box(k::moe_wire_words(s[c]));
+        f.compute(c).memcpy(box.data(), d[c].wire.inbox, box.size() * 4).wait();
+        for (uint32_t v : box) clean &= v == k::kMoeMailEmpty;
+      }
+      expect(same && clean, who + "every card bit-identical at every step size, no mailbox timeout, inboxes empty after");
+    }
+  };
+  check(false, 0);
+  if (C > 1) check(true, 0);  // the served decode's wire
+  for (int c = 0; c < C; ++c) {
+    f.release(dx[c]);
+    f.release(dout[c]);
+    if (C > 1) {
+      f.release(d[c].wire.inbox);
+      f.release(d[c].wire.error);
+    }
+    free_card(f, d[c]);
+  }
+}
+
+// The int8-row expert sections (W8A16, MoeWFmt::w8r1): inter 256 on one card = a TP2 card's slice of Qwen4's experts.
+void test_w8_all(xenithium::Fabric &f, bool two) {
+  const Model w8x = make_model_w8(2048, 256, 512, 256, 8, 6, 23u, true);
+  test_w8_exact(f, w8x, "qwen4 TP2 slice, exact data", true);
+  const Model w8h = make_model_w8(2048, 256, 512, 256, 8, 6, 29u, false);
+  test_w8_exact(f, w8h, "qwen4 TP2 slice", false);
+  const Model w8 = make_model_w8(2048, 512, 512, 256, 8, 12, 31u, false);
+  test_w8_exact(f, w8, "qwen4 whole experts", false);
+  Model tp = w8;
+  tp.s.tp = true;
+  test_one(f, tp, "qwen4 dims, W8, TP");  // the reference bounds and the row-shape invariances
+  if (two) test_cards(f, tp, "qwen4 dims, W8, TP");
+  // a row's bits whatever its step's rows: 1- / 2-row steps against 4- / 8- / 16- / 32-row ones, many inputs (ROWS-FIX.md)
+  test_w8_rows(f, w8h, "qwen4 TP2 slice", 1);
+  if (two && f.size() == 2) test_w8_rows(f, w8, "qwen4 dims, W8, TP2", 2);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
+    // XEN_TEST_MOE_W8_ONLY=1: the int8-row sections alone (a short card window); unset: every section, as before
+    if (const char *w8o = std::getenv("XEN_TEST_MOE_W8_ONLY"); w8o && std::string(w8o) == "1") {
+      test_w8_all(f, two);
+      std::printf("%s: %d failure(s) (W8 sections only)\n", g_failures ? "FAILED" : "OK", g_failures);
+      return g_failures ? 1 : 0;
+    }
     test_route_record(f);
     {
       const Model small = make_model(512, 256, 256, 32, 4, 6, 7u);
@@ -2110,6 +2578,7 @@ int main() {
       }
       for (int M : {1, 37, 300}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
     }
+    test_w8_all(f, two);
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);

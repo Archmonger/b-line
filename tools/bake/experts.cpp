@@ -1,16 +1,20 @@
 // xenithium-bake rtn / check-layout: the experts' RTN bake (the baseline) and a layout check.
-// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
+// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--threads 32] [--bits 4|8]
 // Routed experts of every layer -> int4 g128 RTN (AutoRound's format at iters 0), written as
-// DIR/experts-LNN.safetensors in the qwen38-w4a16 names and layout (the export).
+// DIR/experts-LNN.safetensors in the qwen38-w4a16 names and layout (the export). --bits 8: int8 per output row
+// (the format w8r1: quantize_i8_rows on every BF16 row, weight I8 + weight_scale F32; export.hpp), the metadata
+// naming the format (assemble --expert-bits 8 writes the matching quantization_config).
 // xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR [--layer 0] [--experts 8]
 // Dequantised weights vs BF16 per expert: ours (RTN from BF16, through the export) and the
 // reference checkpoint's. Both must be a few % off BF16; a layout error reads ~100 %.
+// --ref W8_DIR --bits 8: a baked int8-row directory's files read back (q x s) against BF16: ~1 % off; a layout error ~100 %.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <stdexcept>
@@ -100,24 +104,36 @@ int cmd_rtn(const Args &a) {
   const auto ck = m::Checkpoint::open(src);
   const std::string out = a.str("out");
   if (out.empty()) throw std::runtime_error("--out DIR is required");
+  const int bits = static_cast<int>(a.num("bits", 4));
+  if (bits != 4 && bits != 8) throw std::runtime_error("rtn: --bits 4 (int4 g128) or 8 (int8 per output row)");
   std::filesystem::create_directories(out);
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
   int layers = 0;
   const q::ArShape s = expert_shape(src, &layers);  // the source's config.json (Qwen3.8 48 x 512 x 640, Qwen4 40 x 256 x 512)
-  std::printf("rtn: %s: %d layers x %d experts, hidden %d, inter %d\n", src.c_str(), layers, s.experts, s.hidden, s.inter);
+  std::printf("rtn: %s: %d layers x %d experts, hidden %d, inter %d, %s\n", src.c_str(), layers, s.experts, s.hidden, s.inter,
+              bits == 8 ? "int8 per output row (w8r1)" : "int4 group 128");
   const auto [l0, l1] = layer_range(a, layers);
   std::vector<uint16_t> gu, dn;
   for (int l = l0; l < l1; ++l) {
     const auto t0 = std::chrono::steady_clock::now();
     read_layer_experts(ck, l, s, gu, dn);
     const double tr = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::vector<q::ExpertQuant> res(static_cast<size_t>(s.experts));
     const q::ExpertSource src{gu.data(), dn.data()};
+    char name[64];
+    std::snprintf(name, sizeof name, "/experts-L%02d.safetensors", l);
+    if (bits == 8) {  // int8 rows (the trunk's load-time rule, quantize_i8_rows)
+      std::vector<q::ExpertW8> res(static_cast<size_t>(s.experts));
+      pfor(s.experts, threads, [&](int e) { q::rtn8_expert(s, src, e, res[static_cast<size_t>(e)]); });
+      q::write_safetensors(out + name, q::expert_export_tensors_w8(s, kPrefix, l, res), q::expert_w8_metadata());
+      const double tt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("layer %2d: read %.1f s, total %.1f s\n", l, tr, tt);
+      std::fflush(stdout);
+      continue;
+    }
+    std::vector<q::ExpertQuant> res(static_cast<size_t>(s.experts));
     pfor(s.experts, threads, [&](int e) { q::rtn_expert(s, src, e, res[static_cast<size_t>(e)]); });
     std::vector<std::vector<uint8_t>> store;
     const auto ts = q::expert_export_tensors(s, kPrefix, l, res, store);
-    char name[64];
-    std::snprintf(name, sizeof name, "/experts-L%02d.safetensors", l);
     q::write_safetensors(out + name, ts, {{"format", "pt"}, {"xenithium_scheme", "w4g128-sym-rtn"}});
     const double tt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("layer %2d: read %.1f s, total %.1f s\n", l, tr, tt);
@@ -126,11 +142,66 @@ int cmd_rtn(const Args &a) {
   return 0;
 }
 
+// check-layout --bits 8: a baked int8-row directory's experts read back from its files (q x s) against BF16, and its codes
+// against the bake's math recomputed here (quantize_i8_rows): the same codes and scales, ~1 % off BF16.
+static int check_layout_w8(const m::Checkpoint &src, const std::string &src_dir, const m::Checkpoint &ref, int layer, int n_ex) {
+  const q::ArShape s = expert_shape(src_dir);
+  const int H = s.hidden, I = s.inter;
+  std::vector<uint16_t> gu, dn;
+  read_layer_experts(src, layer, s, gu, dn);
+  const q::ExpertSource es{gu.data(), dn.data()};
+  std::printf("%-6s %-5s %12s %12s %12s\n", "expert", "proj", "file/bf16", "same codes", "same scales");
+  double worst = 0;
+  bool exact = true;
+  for (int e = 0; e < n_ex; ++e) {
+    q::ExpertW8 mine;
+    q::rtn8_expert(s, es, e, mine);
+    for (int p = 0; p < 3; ++p) {
+      const char *proj = p == 0 ? "gate_proj" : p == 1 ? "up_proj" : "down_proj";
+      const int n = p < 2 ? I : H, k = p < 2 ? H : I;
+      const std::string b = kPrefix + "layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(e) + "." + proj + ".";
+      std::vector<int8_t> rq(static_cast<size_t>(n) * k);
+      std::vector<float> rs(static_cast<size_t>(n));
+      const auto &tq = ref.at(b + "weight"), &ts = ref.at(b + "weight_scale");
+      if (tq.dtype != m::DType::i8 || tq.bytes != rq.size() || ts.dtype != m::DType::f32 || ts.bytes != rs.size() * 4)
+        throw std::runtime_error(b + ": not the int8-row layout (weight I8 [n][k], weight_scale F32 [n])");
+      read_tensor_range(ref, tq, 0, rq.size(), rq.data());
+      read_tensor_range(ref, ts, 0, rs.size() * 4, rs.data());
+      const int8_t *mq = p == 0 ? mine.gu_q.data() : p == 1 ? mine.gu_q.data() + static_cast<size_t>(I) * H : mine.dn_q.data();
+      const float *ms = p == 0 ? mine.gu_s.data() : p == 1 ? mine.gu_s.data() + I : mine.dn_s.data();
+      const uint16_t *w = p == 0 ? gu.data() + static_cast<size_t>(e) * 2 * I * H
+                          : p == 1 ? gu.data() + (static_cast<size_t>(e) * 2 * I + I) * H
+                                   : dn.data() + static_cast<size_t>(e) * H * I;
+      double e2 = 0, r2 = 0;
+      int64_t same_q = 0, same_s = 0;
+      for (int r = 0; r < n; ++r) {
+        same_s += std::memcmp(&rs[static_cast<size_t>(r)], &ms[r], 4) == 0;
+        for (int c = 0; c < k; ++c) {
+          const size_t at = static_cast<size_t>(r) * k + c;
+          const double x = q::ar_bf16(w[at]), d = static_cast<double>(rq[at]) * rs[static_cast<size_t>(r)] - x;
+          e2 += d * d, r2 += x * x;
+          same_q += rq[at] == mq[at];
+        }
+      }
+      const double rel = std::sqrt(e2 / r2);
+      worst = std::max(worst, rel);
+      exact = exact && same_q == static_cast<int64_t>(n) * k && same_s == n;
+      std::printf("%-6d %-5.5s %12.5f %11.4f%% %11.4f%%\n", e, proj, rel, 100.0 * static_cast<double>(same_q) / (static_cast<double>(n) * k),
+                  100.0 * static_cast<double>(same_s) / n);
+    }
+  }
+  std::printf("worst relative error vs BF16: %.5f (%s); codes and scales %s the bake's math\n", worst, worst < 0.05 ? "layout consistent" : "LAYOUT MISMATCH",
+              exact ? "equal" : "DIFFER FROM");
+  return worst < 0.05 && exact ? 0 : 1;
+}
+
 int cmd_check_layout(const Args &a) {
   const std::string src_dir = a.str("src", home() + "/models/Qwen3.8-Flash-Next");
   const auto src = m::Checkpoint::open(src_dir);
   const auto ref = m::Checkpoint::open(a.str("ref", home() + "/models/qwen38-w4a16"));
-  const int layer = static_cast<int>(a.num("layer", 0)), n_ex = static_cast<int>(a.num("experts", 8));
+  const int layer = static_cast<int>(a.num("layer", 0));
+  const int n_ex = std::min(static_cast<int>(a.num("experts", 8)), expert_shape(src_dir).experts);  // (past it: reads beyond the layer's buffers)
+  if (a.num("bits", 4) == 8) return check_layout_w8(src, src_dir, ref, layer, n_ex);
   const q::ArShape s = expert_shape(src_dir);
   const int H = s.hidden, I = s.inter;
   std::vector<uint16_t> gu, dn;

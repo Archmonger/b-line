@@ -20,7 +20,7 @@ target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJE
 xenithium_test(models-script TIMEOUT 120 LIBS xenithium_launch)  # scripts/download-model.sh: the rejections, the folder it picks, the git-LFS refusal (a stub git, no network)
 target_compile_definitions(xenithium-test-models-script PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corpus pin, suites, run file, a local endpoint end to end
-xenithium_test(quant-host LIBS xenithium_quant)
+xenithium_test(quant-host LIBS xenithium_quant xenithium_model)  # + the int8-row expert bake (rtn --bits 8): quantize_i8_rows per row, the export read back
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(kv-spill-host LIBS xenithium_model)  # Tier-2 KV spill: save -> the RAM tier gives it up -> byte-identical reload, the --kv-spill-gib cap, the atomic (.tmp + fsync + rename) write, a restart over the directory
@@ -33,6 +33,7 @@ xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call:
 xenithium_test(pf-exact-host LIBS xenithium_util)  # the exact two-card prompt-read switches' host decisions (pf_exact.hpp: env parse, what applies, lane counts / cuts as before when off, MoE calls, gates); the bits: probe model --pf-exact-gate
 xenithium_test(pf-dfctx-host LIBS xenithium_util)  # the DFlash context pass switches' host decisions (pf_exact.hpp PfDfCtx: XEN_PF_DFLASH_CTX parse, what applies, which passes are kept, the ring rule and a ring simulation); the bits: probe model --pf-dfctx-gate
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
+xenithium_test(moe-w8-host LIBS xenithium_pack)  # the int8-row expert blobs (w8r1): layout sizes, moe_w8_pack == pack_dense_i8, the TP 1 / 2 / 4 splits == each card's code slice, every byte written
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

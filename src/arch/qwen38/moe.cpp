@@ -1,3 +1,5 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md):
+// MoeSet carries the experts' format (int4 g128 or int8 rows).
 #include "xenithium/arch/qwen38/moe.hpp"
 
 #include <stdexcept>
@@ -18,7 +20,8 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
   MoeSet m;
   m.shape = kernels::MoeShape{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
   m.shape.tp = tp;
-  const auto blob = tp ? kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards, nullptr) : moe_blob_layout(ExpertLayout::of(cfg));
+  m.shape.wfmt = moe_wfmt(cfg);  // the blob the gate_up / down bodies read
+  const auto blob = tp ? expert_tp_layout(cfg, cards, nullptr) : moe_blob_layout(ExpertLayout::of(cfg));
   m.w.resize(static_cast<size_t>(cards));
   for (int c = 0; c < cards; ++c)
     for (int l = 0; l < cfg.layers; ++l) {
