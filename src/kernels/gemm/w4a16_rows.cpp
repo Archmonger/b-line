@@ -970,6 +970,11 @@ sycl::event onednn_glu_q8(sycl::queue &q, const Args &A, const int8_t *aq, const
         // the producers; the old scratch is freed once a barrier after them completed (a later registration checks)
         int8_t *nq = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, qcap, q));
         float *ns = static_cast<float *>(sycl::aligned_alloc_device(4096, scap * 4, q));
+        if (!nq || !ns) {
+          if (nq) sycl::free(nq, q);
+          if (ns) sycl::free(ns, q);
+          throw std::runtime_error("w4a16_rows: hscr device allocation failed");
+        }
         size_t oq = 0, os = 0;
         for (auto &e : keep) {
           q.memcpy(nq + oq, e.q, qb_of(e));
@@ -1098,12 +1103,25 @@ void w4a16_pf_a8_reserve(sycl::queue &q, int max_m, int max_k) {
   std::lock_guard<std::mutex> lk(g_a8.mu);
   A8Scr &sc = g_a8.scr[q.get_device()];
   if (sc.max_m >= max_m && sc.max_k >= max_k) return;
-  if (sc.q) sycl::free(sc.q, q);
-  if (sc.s) sycl::free(sc.s, q);
+  q.wait();
+  if (sc.q) {
+    sycl::free(sc.q, q);
+    sc.q = nullptr;
+  }
+  if (sc.s) {
+    sycl::free(sc.s, q);
+    sc.s = nullptr;
+  }
   max_m = std::max(max_m, sc.max_m), max_k = std::max(max_k, sc.max_k);
+  sc.max_m = 0, sc.max_k = 0;
   sc.q = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, static_cast<size_t>(max_m) * max_k), q));
   const size_t ns = static_cast<size_t>(max_k / kG + 1) * a8_ld(max_m);
   sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, ns * 4), q));
+  if (!sc.q || !sc.s) {
+    if (sc.q) sycl::free(sc.q, q), sc.q = nullptr;
+    if (sc.s) sycl::free(sc.s, q), sc.s = nullptr;
+    throw std::runtime_error("w4a16_pf_a8_reserve: device allocation failed");
+  }
   q.memset(sc.s, 0, ns * 4).wait();  // the pad rows' scales read by the last row block stay finite
   sc.max_m = max_m, sc.max_k = max_k;
 }
@@ -1145,11 +1163,24 @@ void w4a8_rows_reserve(sycl::queue &q, int max_k) {
   std::lock_guard<std::mutex> lk(g_a8r.mu);
   A8Rows::Scr &sc = g_a8r.scr[q.get_device()];
   if (sc.max_k >= max_k) return;
-  if (sc.codes) sycl::free(sc.codes, q);
-  if (sc.scales) sycl::free(sc.scales, q);
+  q.wait();
+  if (sc.codes) {
+    sycl::free(sc.codes, q);
+    sc.codes = nullptr;
+  }
+  if (sc.scales) {
+    sycl::free(sc.scales, q);
+    sc.scales = nullptr;
+  }
+  sc.max_k = 0;
   sc.codes = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, static_cast<size_t>(kRows) * max_k), q));
   const size_t ns = static_cast<size_t>(max_k / kG + 1) * kRows;
   sc.scales = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, ns * 4), q));
+  if (!sc.codes || !sc.scales) {
+    if (sc.codes) sycl::free(sc.codes, q), sc.codes = nullptr;
+    if (sc.scales) sycl::free(sc.scales, q), sc.scales = nullptr;
+    throw std::runtime_error("w4a8_rows_reserve: device allocation failed");
+  }
   q.memset(sc.codes, 0, static_cast<size_t>(kRows) * max_k).wait();
   q.memset(sc.scales, 0, ns * 4).wait();
   sc.max_k = max_k;
@@ -1246,8 +1277,12 @@ void w4_rot_reserve(sycl::queue &q, int max_rows, int max_k) {
   std::lock_guard<std::mutex> lock(g_rot_mu);
   RotScr &sc = g_rots[q.get_device()];
   if (sc.elems >= need) return;
-  // grows only before the first use (a recorded graph holds the pointer): the old buffer is idle then
-  if (sc.p) sycl::free(sc.p, q);
+  q.wait();
+  if (sc.p) {
+    sycl::free(sc.p, q);
+    sc.p = nullptr;
+    sc.elems = 0;
+  }
   sc.p = sycl::malloc_device<bf16>(need, q);
   if (!sc.p) throw std::runtime_error("w4_rot_reserve: device allocation failed");
   sc.elems = need;
@@ -1284,10 +1319,16 @@ void w4a16_pf_aff_reserve(sycl::queue &q, int max_m, int max_k) {
   std::lock_guard<std::mutex> lk(g_affs_mu);
   AffScr &sc = g_affs[q.get_device()];
   if (sc.max_m >= max_m && sc.max_k >= max_k) return;
-  if (sc.s) sycl::free(sc.s, q);
+  q.wait();
+  if (sc.s) {
+    sycl::free(sc.s, q);
+    sc.s = nullptr;
+  }
   max_m = std::max(max_m, sc.max_m), max_k = std::max(max_k, sc.max_k);
+  sc.max_m = 0, sc.max_k = 0;
   const size_t n = static_cast<size_t>(max_k / kW4AffGroup) * aff_ld(max_m);
   sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, n * 4), q));
+  if (!sc.s) throw std::runtime_error("w4a16_pf_aff_reserve: device allocation failed");
   q.memset(sc.s, 0, n * 4).wait();
   sc.max_m = max_m, sc.max_k = max_k;
 }
@@ -1331,7 +1372,9 @@ const float *silu_table_for(sycl::queue &q) {
   std::lock_guard<std::mutex> lk(g_silu_mu);
   for (const auto &t : g_silu)
     if (t.ctx == q.get_context() && t.dev == q.get_device()) return t.tab;
+  q.wait();
   float *tab = sycl::malloc_device<float>(65536, q);  // kernels:kSiluTabSize (gemm/mlp.hpp)
+  if (!tab) throw std::runtime_error("w4a16_rows: silu table device allocation failed");
   g_short_tab(q, tab).wait();
   g_silu.push_back(SiluTab{q.get_context(), q.get_device(), tab});
   return tab;

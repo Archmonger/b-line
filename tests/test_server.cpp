@@ -4840,7 +4840,25 @@ void test_warm_up() {
     } catch (const std::runtime_error &) {
       threw = true;
     }
-    expect(threw, "warm-up" + tag + ": a prompt longer than the context throws");
+    expect(threw && !ee.ready(), "warm-up" + tag + ": a prompt longer than the context throws and fails closed");
+  }
+  {
+    // A large solo warm-up prefill (> 256 tokens, nothing decoding) splits into layer parts to stay below xe job timeout.
+    FakeModel fm(1, 4096, 512, V);
+    fm.split_layers = 8;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    core::WarmRequest r;
+    r.prompt = prompt_of(91, 300);
+    r.params.temperature = 0;
+    r.params.max_tokens = 2;
+    r.params.ignore_eos = true;
+    e.warm_up({{r}});
+    expect(fm.errors == 0 && fm.split_begins == 1 && fm.split_parts == 4,
+           "warm-up: large solo prefill splits into 4 layer parts (begins=" + std::to_string(fm.split_begins) +
+               ", parts=" + std::to_string(fm.split_parts) + ")");
   }
 }
 

@@ -39,23 +39,26 @@ std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok
     r.params.ignore_eos = true;
     return r;
   };
-  std::vector<std::vector<core::WarmRequest>> w(3);
-  w[0].push_back(req(chunk, 16));
+  // Wave 0 primes a cold/downclocked desktop GPU (wakes clock out of RC6, materializes ESIMD kernels and
+  // small-grid scratches like ks_scratch) before the full-chunk prefill waves hit ccs.
+  std::vector<std::vector<core::WarmRequest>> w(4);
+  w[0].push_back(req(std::min(32, chunk), 2));
   w[1].push_back(req(chunk, 16));
-  w[2].push_back(req(24, 28));
+  w[2].push_back(req(chunk, 16));
+  w[3].push_back(req(24, 28));
   auto s = req(std::min(300, chunk), 20);  // sampled, with logprobs
   s.params.temperature = 0.7f;
   s.params.top_p = 0.9f;
   s.params.has_seed = true;
   s.params.seed = 1;
   s.params.logprobs = 2;
-  w[2].push_back(s);
+  w[3].push_back(s);
   auto l = req(std::min(100, chunk), 16);  // greedy with logprobs and prompt logprobs
   l.params.logprobs = 1;
   if (prompt_lps) l.params.prompt_logprobs = 1;
-  w[2].push_back(l);
-  w[2].push_back(req(40, 12));
-  for (int i = 4; i < slots; ++i) w[2].push_back(req(32 + 4 * i, 10 + i));
+  w[3].push_back(l);
+  w[3].push_back(req(40, 12));
+  for (int i = 4; i < slots; ++i) w[3].push_back(req(32 + 4 * i, 10 + i));
   // XEN_WARM_SWEEP=1: one more wave of `slots` short prompts whose lengths are staggered (8 + 3 i tokens), so the decode
   // steps run at every row count from `slots` down to 1 before the first request (the graphs are recorded at boot, not in rep 1)
   if (const char *sw = std::getenv("XEN_WARM_SWEEP"); sw && *sw && *sw != '0') {

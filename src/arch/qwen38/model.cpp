@@ -247,11 +247,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
   for (int c = 0; c < nc_; ++c) {
-    // Calibrate ple_wait_rows spin bound to ~0.5 s at nominal GT clock (clamped [250M, 1.4B] cycles): 500 ms at
-    // 2.8 GHz (>> resident PLE memcpy or NVMe pread) and still < Linux xe's 5 s job_timeout_ms even if downclocked to 300 MHz.
+    // Calibrate ple_wait_rows spin bound to ~0.35 s at nominal GT clock (clamped [200M, 1.0B] cycles): 350 ms at
+    // 2.8 GHz (>> NVMe pread) and still safely < Linux xe's 5 s job_timeout_ms even if a desktop GPU downclocks to ~200-300 MHz.
     const uint32_t mhz = loader_ ? loader_->info(fab_.rank_index(static_cast<size_t>(c))).clock_mhz : 0;
-    const uint64_t cyc = mhz > 0 ? static_cast<uint64_t>(mhz) * 500000ull : 1400000000ull;
-    ple_wait_cycles_[c] = std::clamp<uint64_t>(cyc, 250000000ull, 1400000000ull);
+    const uint64_t cyc = mhz > 0 ? static_cast<uint64_t>(mhz) * 350000ull : 1000000000ull;
+    ple_wait_cycles_[c] = std::clamp<uint64_t>(cyc, 200000000ull, 1000000000ull);
   }
   std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
@@ -1766,6 +1766,19 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // Guarantee ple_words_[16] is published even if run_graph()/submit_step() throws after partially submitting
   // ple_wait_rows on a card, so a host exception can never hang ccs until GuC timeout (DEVICE_LOST).
   bool ple_published = false;
+  // When PLE is RAM-resident (XEN_PLE_RESIDENT=1, ~20 us memcpy+dequant) or during warm-up (!learn_, where
+  // first-time graph recording/finalization happens inside run_graph()), read/dequant/publish ple_pinned_ BEFORE
+  // submitting the GPU step so ple_wait_rows sees ple_words_[16] == ple_n on its first load and never spins on ccs.
+  if (ple_tab_->resident() || !learn_) {
+    const auto t_ple0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
+    ple_tab_->read(ple_ids.data(), rows, codes.data());
+    ple_tab_->dequant(codes.data(), rows, ple_pinned_);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
+    ple_published = true;
+    t_.ple_read = since_ms(t_ple0);
+  }
   struct PlePublishGuard {
     uint32_t *words;
     uint32_t seq;
@@ -1830,7 +1843,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   else
     submit_step(rows, sk, static_cast<int>(need));
   const auto t2 = std::chrono::steady_clock::now();
-  {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
+  if (!ple_published) {  // non-resident NVMe path: overlap pread with early GPU layers; publish even on read error
     std::exception_ptr err;
     try {
       std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());

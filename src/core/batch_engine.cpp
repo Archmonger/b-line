@@ -2668,12 +2668,13 @@ void BatchEngine::loop() {
       if (!pf_shared) pf_credit_ms_ = 0;
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
+      const bool warming = (ready_bits_.load(std::memory_order_relaxed) & kWarming) != 0;
       const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
       if (pf_hold) {
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
-        if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
+        if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes, except warm-up cold-start splits)
           const auto ta = clock::now();
-          pf_pend_.finished = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
+          pf_pend_.finished = m_.prefill_advance((decoding || warming) ? pf_pend_.layers : m_.prefill_layers());
           pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
           ++pf_pend_.parts;
         }
@@ -2682,13 +2683,13 @@ void BatchEngine::loop() {
           finish_group();
         }
       } else if (pf_pend_.active) {
-        // the next part of a split call (all the rest once nothing decodes)
+        // the next part of a split call (all the rest once nothing decodes, except warm-up cold-start splits)
         size_t i = active_.size();
         for (size_t k = 0; k < active_.size(); ++k)
           if (active_[k]->id == pf_pend_.id) i = k;
         if (i == active_.size()) throw std::logic_error("batch engine: a split prefill call lost its request");
         const auto ta = clock::now();
-        const bool fin = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
+        const bool fin = m_.prefill_advance((decoding || warming) ? pf_pend_.layers : m_.prefill_layers());
         pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
         static const bool part_log = util::env_flag("XEN_PF_LOG");  // each part of a split call
         if (part_log)
@@ -2817,6 +2818,10 @@ void BatchEngine::loop() {
         int parts = 1;
         if (decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
           parts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * n) / cfg_.prefill_part_ms)), 1, L);
+        else if (warming && !rows_lp && L > 1 && n > 256)
+          // Split large cold-start warm-up prefills into layer parts (draining queues between parts) so a single
+          // cold-JIT / oneDNN-verify submission on a desktop GPU never approaches Linux xe's 5 s job_timeout_ms.
+          parts = std::min(L, 4);
         if (!grp.empty()) {  // one call for the group, in parts while others decode
           const int total = grp_rows;
           int gparts = 1;

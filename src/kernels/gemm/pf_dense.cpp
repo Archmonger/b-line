@@ -958,8 +958,9 @@ int32_t *ks_scratch(sycl::queue &q, size_t ints) {
   static std::map<size_t, std::pair<int32_t *, size_t>> bufs;  // by device
   auto &b = bufs[std::hash<sycl::device>{}(q.get_device())];
   if (b.second < ints) {
+    // Drain active kernels before VM_UNBIND (free) or VM_BIND (malloc_device) so device VA map changes never race ccs.
+    q.wait();
     if (b.first) {
-      q.wait();  // previous launch_direct_a8r_ks may still be reading/writing b.first
       sycl::free(b.first, q);
       b.first = nullptr;
       b.second = 0;
@@ -1496,6 +1497,9 @@ bool dn_route(sycl::queue &q, const Args &A, DenseKind kind, sycl::event &ev) {
   }
   // first call of this key: the engine's body into the output, oneDNN into a scratch, every word compared
   ev = dispatch<16, EPI>(q, A, kind);
+  // Drain before allocating/freeing transient verification scratch (potentially >100 MiB) so VM_BIND/VM_UNBIND
+  // never races active kernels on ccs.
+  q.wait_and_throw();
   const size_t elem = A.f32 ? 4 : 2, part = static_cast<size_t>(A.m) * A.ld * elem, bytes = part * ks;
   void *scr = sycl::malloc_device(bytes, q);  // transient (outside the model's VRAM budget): no room = the engine's body
   if (!scr) {
@@ -1503,11 +1507,25 @@ bool dn_route(sycl::queue &q, const Args &A, DenseKind kind, sycl::event &ev) {
     g_dn_state[key] = -1;
     return true;
   }
+  struct ScrGuard {
+    sycl::queue &q;
+    void *p;
+    ~ScrGuard() {
+      if (!p) return;
+      try {
+        q.wait();
+      } catch (...) {
+      }
+      sycl::free(p, q);
+    }
+  } scr_guard{q, scr};
   onednn_i8_pf(q, A.m, A.n, k, w, wscale, A.a, A.lda, A.f32 ? static_cast<float *>(scr) : nullptr,
                A.f32 ? nullptr : static_cast<bf16 *>(scr), A.ld, ks);
   const void *out = A.f32 ? static_cast<const void *>(A.f32) : static_cast<const void *>(A.b16);
   const size_t diff = onednn_words_differ(q, out, scr, ks, A.m, static_cast<size_t>(A.n) * elem, static_cast<size_t>(A.ld) * elem, part);
+  q.wait();
   sycl::free(scr, q);
+  scr_guard.p = nullptr;
   if (diff) onednn_dense_forget(q, w);  // its [n][k] copy is never read again
   if (g_dn_log)
     std::fprintf(stderr, "pf_dense onednn: n %d k %d m %d lda %d ld %d %s ks %d: %s (%zu words differ)\n", A.n, k, A.m, A.lda, A.ld, A.f32 ? "f32" : "bf16", ks,
