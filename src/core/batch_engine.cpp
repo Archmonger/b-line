@@ -142,7 +142,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (pc_on_ && (cfg_.prefix_mark_last || cfg_.prefix_slot_reserve || cfg_.prefix_fork_unshared) && util::env_flag("XEN_PF_LOG"))
     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
-  prepin_done_.store(!pc_on_ || m_.snap_prepin_done(), std::memory_order_relaxed);
+  ready_bits_.store((pc_on_ && !m_.snap_prepin_done()) ? kNeedPrepin : 0u, std::memory_order_relaxed);
   tiers_ = std::max(1, m_.rope_tiers());
   // Tier-2 spill: only with a directory named and a model that has the store open. Off, nothing below runs.
   spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
@@ -225,7 +225,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
     }
   } sink;
   const auto t0 = clock::now();
-  warming_.store(true, std::memory_order_release);
+  ready_bits_.fetch_or(kWarming, std::memory_order_acq_rel);
   start(&sink);
   uint64_t id = 0;
   size_t want = 0;
@@ -251,8 +251,9 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   log_prefill_tokens_ = 0;
   log_prefill_s_ = 0;
   log_prefill_calls_ = 0;
+  // Fail closed on warm-up error: keep kWarming set so /health never turns 200 after a failed start.
   if (!sink.error.empty()) throw std::runtime_error("warm-up: " + sink.error);
-  warming_.store(false, std::memory_order_release);
+  ready_bits_.fetch_and(~kWarming, std::memory_order_acq_rel);
   return dsec(clock::now() - t0).count() * 1e3;
 }
 
@@ -1774,9 +1775,13 @@ bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
   // The RAM tier keeps its own resume point: the state that stands on the slot is snapshotted, so a second eviction of
   // this sequence spills again instead of finding nothing to write.
   const int nid = m_.snap_save(dst);
-  if (nid >= 0) pc_[static_cast<size_t>(dst)].snaps.push_back({r, nid, true});
+  if (nid >= 0) {
+    pc_[static_cast<size_t>(dst)].snaps.push_back({r, nid, true});
+    ++pc_count_;
+  }
   spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
   std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
   stats_.spill_restores++;
   stats_.spill_skipped_tokens += static_cast<uint64_t>(r);
   stats_.spill_bytes = m_.spill_disk_bytes();
@@ -2233,7 +2238,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
 void BatchEngine::loop() {
   // Finish pinning every prefix-cache snapshot host buffer before advertising readiness (/health -> 200) or admitting
   // requests, so on-demand host pinning never races with early GPU copy-engine (bcs) transfers.
-  if (pc_on_ && !prepin_done_.load(std::memory_order_relaxed)) {
+  if (pc_on_ && (ready_bits_.load(std::memory_order_relaxed) & kNeedPrepin) != 0) {
     while (true) {
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -2241,7 +2246,7 @@ void BatchEngine::loop() {
       }
       if (m_.snap_prepin(1) <= 0) break;
     }
-    prepin_done_.store(true, std::memory_order_release);
+    ready_bits_.fetch_and(~kNeedPrepin, std::memory_order_acq_rel);
   }
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;

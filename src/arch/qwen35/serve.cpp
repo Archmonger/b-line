@@ -439,6 +439,7 @@ class Backend final : public serve::Backend {
   double prefill_part_ms() const override { return 25; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    // Fail closed if startup throws: warmup_pending stays set so /health remains 503 while the process exits.
     be.set_warmup_pending(true);
     if (warmup) {
       const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs));

@@ -342,10 +342,15 @@ class Backend final : public serve::Backend {
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     if (!warmup) return;
+    // Fail closed if startup throws: warmup_pending stays set so /health remains 503 while the process exits.
     be.set_warmup_pending(true);
     Model &m = *model_;
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
+    struct LearnRestore {
+      Model &m;
+      ~LearnRestore() { m.set_learning(true); }
+    } restore_learn{m};
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);

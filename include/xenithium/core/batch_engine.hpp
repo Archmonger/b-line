@@ -537,13 +537,13 @@ class BatchEngine final : public Engine {
   void cancel(uint64_t id) override;
   Stats stats() const override;
   const ModelInfo &model() const override { return cfg_.model; }
-  bool ready() const override {
-    return prepin_done_.load(std::memory_order_acquire) && !warming_.load(std::memory_order_acquire) &&
-           !warmup_pending_.load(std::memory_order_acquire);
-  }
+  bool ready() const override { return ready_bits_.load(std::memory_order_acquire) == 0; }
   // Hold ready() false (/health -> 503) across backend startup phases outside warm_up() itself (e.g. bound-bucket
   // graph recording or auto KV-pool sizing).
-  void set_warmup_pending(bool pending) { warmup_pending_.store(pending, std::memory_order_release); }
+  void set_warmup_pending(bool pending) {
+    if (pending) ready_bits_.fetch_or(kWarmupPending, std::memory_order_acq_rel);
+    else ready_bits_.fetch_and(~kWarmupPending, std::memory_order_acq_rel);
+  }
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
   // loop one after another (a wave's requests submitted together, the next wave once all finished),
@@ -895,9 +895,10 @@ class BatchEngine final : public Engine {
   uint64_t log_prefill_tokens_ = 0;
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;
-  std::atomic<bool> prepin_done_{true};
-  std::atomic<bool> warming_{false};
-  std::atomic<bool> warmup_pending_{false};
+  static constexpr uint32_t kNeedPrepin = 1u << 0;
+  static constexpr uint32_t kWarming = 1u << 1;
+  static constexpr uint32_t kWarmupPending = 1u << 2;
+  std::atomic<uint32_t> ready_bits_{0};
 };
 
 }  // namespace xenithium::core

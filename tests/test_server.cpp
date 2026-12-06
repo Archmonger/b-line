@@ -790,6 +790,8 @@ class FakeModel final : public core::StepModel {
   int prepin_total = 0;
   std::atomic<int> prepin_done{0};
   std::atomic<int> prepin_gate{1};
+  std::atomic<int> pf_gate{1};
+  std::atomic<int> pf_entered{0};
   std::atomic<int> prefills_before_pin{0};
   int snap_prepin(int n) override {
     if (prepin_total <= 0) return 0;
@@ -823,6 +825,8 @@ class FakeModel final : public core::StepModel {
     tier_check(s, h.size());
     pf_pick_ = pick_of(h);
     ++prefills;
+    pf_entered.fetch_add(1);
+    while (!pf_gate.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if (!many_quiet_ && (pf_us_fixed > 0 || pf_us_row > 0)) std::this_thread::sleep_for(std::chrono::microseconds(pf_us_fixed + pf_us_row * n));
     if (const int once = pf_us_once.exchange(0); once > 0) std::this_thread::sleep_for(std::chrono::microseconds(once));
     pf_log.push_back({s, n, steps});
@@ -4359,12 +4363,12 @@ void test_health_readiness(const std::string &tokdir) {
     be.stop();
   }
   {
-    // /health must remain 503 during warm_up() even AFTER snap_prepin finishes, and during post-warm_up startup work
-    // (set_warmup_pending, e.g. record_buckets_ahead / kv_fit), even when prefix_cache is off.
+    // /health must remain 503 during warm_up() even AFTER snap_prepin finishes (independently of warmup_pending),
+    // across atomic handoff to set_warmup_pending(true), and after warm_up() finishes until set_warmup_pending(false).
     FakeModel fm(2, 4096, 16, kVocab);
     fm.snap_cap = 2;
     fm.prepin_total = 2;
-    fm.pf_us_once = 150000;  // keep warm-up prefill active for 150 ms after snap_prepin finishes
+    fm.pf_gate = 0;  // deterministically hold inside warm_up() prefill after snap_prepin completes
     core::BatchConfig bc;
     bc.model.name = "fake";
     bc.eos_ids = {tok.token_id("<|im_end|>")};
@@ -4381,22 +4385,24 @@ void test_health_readiness(const std::string &tokdir) {
     const std::string base = "http://127.0.0.1:" + std::to_string(srv.port());
     std::thread srv_th([&] { srv.run(); });
 
-    be.set_warmup_pending(true);
     core::SamplingParams sp;
     sp.temperature = 0;
     sp.max_tokens = 2;
     std::thread warm_th([&] { be.warm_up({{{tok.encode("hello world"), sp}}}); });
 
-    // Wait until snap_prepin has completed while warm_up prefill is still executing.
+    // Wait until snap_prepin has completed and warm_up prefill is deterministically paused inside FakeModel::prefill.
     const auto t0 = std::chrono::steady_clock::now();
-    while (fm.prepin_done.load() < 2 &&
+    while ((fm.prepin_done.load() < 2 || fm.pf_entered.load() < 1) &&
            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 2000)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto hw = xenithium::http::request("GET", base + "/health", "", 10);
     const auto pw = xenithium::http::request("GET", base + "/ping", "", 10);
-    expect(fm.prepin_done.load() == 2 && !be.ready() && hw.status == 503 && pw.status == 503,
-           "readiness: /health and /ping stay 503 after snap_prepin while warm_up is still running (health=" +
+    expect(fm.prepin_done.load() == 2 && fm.pf_entered.load() >= 1 && !be.ready() && hw.status == 503 && pw.status == 503,
+           "readiness: /health and /ping stay 503 after snap_prepin while warm_up is running without warmup_pending (health=" +
                std::to_string(hw.status) + ", ping=" + std::to_string(pw.status) + ")");
+    // Raise warmup_pending before releasing warm_up so readiness never flips true across the phase handoff.
+    be.set_warmup_pending(true);
+    fm.pf_gate = 1;
     warm_th.join();
     // warm_up finished, but backend post-warm-up phase (set_warmup_pending) is still active: must remain 503.
     const auto hp = xenithium::http::request("GET", base + "/health", "", 10);
@@ -4409,6 +4415,50 @@ void test_health_readiness(const std::string &tokdir) {
                std::to_string(hok.status) + ")");
     srv.stop();
     srv_th.join();
+    be.stop();
+  }
+  {
+    // Same warm_up / warmup_pending gating when prefix_cache is disabled.
+    FakeModel fm(2, 4096, 16, kVocab);
+    fm.pf_gate = 0;
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {tok.token_id("<|im_end|>")};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    core::BatchEngine be(fm, bc);
+
+    xenithium::server::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    xenithium::server::Server srv(cfg, be, tok, chat.get());
+    std::string lerr;
+    expect(srv.listen(lerr), "readiness (no prefix cache): server listens (" + lerr + ")");
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port());
+    std::thread srv_th([&] { srv.run(); });
+
+    be.set_warmup_pending(true);
+    const auto hpre = xenithium::http::request("GET", base + "/health", "", 10);
+    expect(!be.ready() && hpre.status == 503, "readiness (no prefix cache): 503 with warmup_pending");
+    be.set_warmup_pending(false);
+    core::SamplingParams sp;
+    sp.temperature = 0;
+    sp.max_tokens = 2;
+    std::thread warm_th([&] { be.warm_up({{{tok.encode("hello world"), sp}}}); });
+    const auto t0 = std::chrono::steady_clock::now();
+    while (fm.pf_entered.load() < 1 &&
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 2000)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto hw = xenithium::http::request("GET", base + "/health", "", 10);
+    expect(fm.pf_entered.load() >= 1 && !be.ready() && hw.status == 503,
+           "readiness (no prefix cache): 503 during warm_up");
+    fm.pf_gate = 1;
+    warm_th.join();
+    const auto hok = xenithium::http::request("GET", base + "/health", "", 10);
+    expect(be.ready() && hok.status == 200, "readiness (no prefix cache): 200 after warm_up");
+    srv.stop();
+    srv_th.join();
+    be.stop();
   }
 }
 
@@ -5185,7 +5235,7 @@ struct SpillRun {
   std::vector<int32_t> a1, b, a2;
   int64_t cached2 = -1;
   core::Stats st;
-  int sp_snap_writes = 0, sp_kv_writes = 0, sp_restores = 0, sp_drops = 0, sp_left = 0, errors = 0, sp_misses = 0;
+  int sp_snap_writes = 0, sp_kv_writes = 0, sp_restores = 0, sp_drops = 0, sp_left = 0, errors = 0, sp_misses = 0, live_snaps = 0;
   bool ok = true;
 };
 
@@ -5236,6 +5286,7 @@ SpillRun spill_run(bool spill, bool kv_fail) {
   res.sp_snap_writes = fm.sp_snap_writes, res.sp_kv_writes = fm.sp_kv_writes, res.sp_restores = fm.sp_restores, res.sp_drops = fm.sp_drops;
   res.sp_left = static_cast<int>(fm.sp_recs.size());
   res.sp_misses = fm.sp_misses;
+  res.live_snaps = fm.saves - fm.snap_frees;
   res.errors = fm.errors;
   return res;
 }
@@ -5247,6 +5298,9 @@ void test_spill_engine() {
   expect(hot.sp_restores == 1 && hot.st.spill_restores == 1, "spill: A came back from the store (restores " + std::to_string(hot.sp_restores) + ", engine saves " + std::to_string(hot.st.spill_saves) + ", engine restores " + std::to_string(hot.st.spill_restores) + ", misses " + std::to_string(hot.sp_misses) + ", prefix queries " + std::to_string(hot.st.prefix_queries) + ")");
   expect(hot.cached2 > 0 && cold.cached2 <= 0, "spill: the resumed request reports cached tokens (" + std::to_string(hot.cached2) + " vs " + std::to_string(cold.cached2) + " cold)");
   expect(hot.st.prefix_hits > 0 && hot.st.spill_skipped_tokens == static_cast<uint64_t>(hot.cached2), "spill: prefix_hits and spill_skipped_tokens count the restored position");
+  expect(hot.live_snaps >= 0 && hot.st.prefix_snapshots == static_cast<uint32_t>(hot.live_snaps),
+         "spill: prefix_snapshots matches live snapshot count after Tier-2 restore (" + std::to_string(hot.st.prefix_snapshots) + " vs " +
+             std::to_string(hot.live_snaps) + ")");
   expect(hot.a2 == cold.a2 && hot.a1 == cold.a1 && hot.b == cold.b, "spill: every output == the engine without the tier");
   expect(hot.sp_drops >= 2, "spill: the consumed record's files were dropped (" + std::to_string(hot.sp_drops) + ")");
   expect(hot.errors == 0 && bad.errors == 0, "spill: no model misuse");
@@ -5860,8 +5914,10 @@ void test_snap_evict_under_load() {
       e.cancel(static_cast<uint64_t>(i + 1));  // mid-prefill cancel
     }
   }
-  expect(c.wait(12, 30), "snap evict under load: all 12 requests complete or cancel");
+  const bool all_done = c.wait(12, 30);
+  expect(all_done, "snap evict under load: all 12 requests complete or cancel");
   e.stop();
+  if (!all_done) return;
   int ok_greedy = 0, completed = 0;
   auto greedy_want = [&](const std::vector<int32_t> &pr, int n) {
     std::vector<int32_t> h = pr, out;
