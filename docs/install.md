@@ -242,7 +242,10 @@ sends SIGKILL, names what still runs and exits 1.
 within 2 minutes of its start is tried again after a pause that grows from 15 s to 5 minutes (its log says why);
 `BLINE_RETRY_MIN=S` makes every restart wait at least S seconds (for hosts that want a pause between one engine's stop
 and the next start). It does
-not survive a reboot; for that, use the unit `unit` prints. Every process it starts carries a tag in its environment, and
+not survive a reboot; for that, use the unit `unit` prints (which includes `LimitMEMLOCK=infinity` so the server can
+`mlock` its 21 GB PLE table; if your user session's hard memlock limit is below 24 GiB, add `* soft memlock unlimited`
+and `* hard memlock unlimited` in `/etc/security/limits.d/99-bline-memlock.conf` or `DefaultLimitMEMLOCK=infinity` for
+systemd user units). Every process it starts carries a tag in its environment, and
 `stop` only signals tagged processes, so a pid file left from before a reboot never hits another program.
 
 The copies do not read the repo's `server.env` (an upstream launcher file for other models). They run the cookbook's

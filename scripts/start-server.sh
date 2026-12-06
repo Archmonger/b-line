@@ -292,4 +292,6 @@ if [[ "$XEN_STUB" != 1 && -n "$others" ]]; then
   echo "start-server: containers that can reach the cards are running ($others); stop them first, or set XEN_OTHER_CONTAINERS_OK=1 if they do not use the cards" >&2
   exit 1
 fi
+# Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the resident PLE table in RAM.
+ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
 exec "${cmd[@]}"

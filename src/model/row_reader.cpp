@@ -45,7 +45,10 @@ RowReader::~RowReader() {
   }
   cv_job_.notify_all();
   for (auto &t : workers_) t.join();
-  if (res_) ::munmap(res_, res_bytes_);
+  if (res_) {
+    if (res_locked_) (void)::munlock(res_, res_bytes_);
+    ::munmap(res_, res_bytes_);
+  }
   std::vector<int> closed;
   for (const auto &s : segs_)
     if (std::find(closed.begin(), closed.end(), s.fd) == closed.end()) {
@@ -216,6 +219,13 @@ size_t RowReader::make_resident(uint64_t reserve_bytes, int threads) {
   }
   res_ = base;
   res_bytes_ = total;
+  res_locked_ = false;
+  res_lock_errno_ = 0;
+  if (::mlock(base, total) == 0) {
+    res_locked_ = true;
+  } else {
+    res_lock_errno_ = errno;
+  }
   return total;
 }
 

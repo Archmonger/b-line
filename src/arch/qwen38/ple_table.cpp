@@ -2,6 +2,7 @@
 #include "xenithium/arch/qwen38/ple_table.hpp"
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -93,12 +94,35 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, int threads) 
     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, threads);
   // XEN_PLE_RESIDENT=1 (Qwen4: 21.1 GB of int8 rows on a host with RAM to spare): the whole table in host memory,
-  // a step's rows are copies instead of preads through the page cache. Refused below the table + 8 GiB of MemAvailable.
+  // mlocked so heavy page-cache pressure cannot swap it out (warns and continues unlocked if RLIMIT_MEMLOCK is too
+  // low). Refused below the table + 8 GiB of MemAvailable.
   if (const char *e = std::getenv("XEN_PLE_RESIDENT"); e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0)) {
     const auto t0 = std::chrono::steady_clock::now();
     const size_t b = reader_->make_resident(uint64_t{8} << 30, std::max(threads, 16));
-    std::fprintf(stderr, "ple: table resident in host memory: %.2f GiB (%lld rows x %zu B) in %.1f s\n", static_cast<double>(b) / (1ull << 30),
-                 static_cast<long long>(rows), row_bytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double gib = static_cast<double>(b) / (1ull << 30);
+    if (reader_->locked()) {
+      std::fprintf(stderr, "ple: table resident in host memory (mlocked): %.2f GiB (%lld rows x %zu B) in %.1f s\n", gib,
+                   static_cast<long long>(rows), row_bytes_, dt);
+    } else {
+      rlimit rl{};
+      std::string lim = "unknown";
+      if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+        if (rl.rlim_cur == RLIM_INFINITY) lim = "unlimited";
+        else {
+          char buf[64];
+          std::snprintf(buf, sizeof buf, "%.2f GiB (%llu KiB)", static_cast<double>(rl.rlim_cur) / (1ull << 30),
+                        static_cast<unsigned long long>(rl.rlim_cur >> 10));
+          lim = buf;
+        }
+      }
+      std::fprintf(stderr,
+                   "ple: table resident in host memory (NOT mlocked): %.2f GiB (%lld rows x %zu B) in %.1f s\n"
+                   "ple: WARNING mlock(%.2f GiB) failed (%s; RLIMIT_MEMLOCK soft limit is %s): continuing unlocked; "
+                   "under heavy disk or download I/O the kernel may swap out the PLE table and cause timeouts. "
+                   "Raise memlock (ulimit -l unlimited, /etc/security/limits.d/99-bline-memlock.conf, or systemd LimitMEMLOCK=infinity).\n",
+                   gib, static_cast<long long>(rows), row_bytes_, dt, gib, std::strerror(reader_->lock_errno()), lim.c_str());
+    }
   }
 }
 

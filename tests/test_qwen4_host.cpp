@@ -25,6 +25,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -645,6 +646,30 @@ void resident_rows() {
   }
   expect(res.resident() && held == kRows * kRowBytes && bad == 0,
          "resident PLE rows: the whole table in host memory, 500 gathers == the pread gathers byte for byte");
+  {
+    // mlock: succeeds when RLIMIT_MEMLOCK permits; falls back cleanly to unlocked when RLIMIT_MEMLOCK is 0.
+    rlimit orig{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &orig) == 0) {
+      if (orig.rlim_cur == RLIM_INFINITY || orig.rlim_cur >= held + (size_t{1} << 20))
+        expect(res.locked() && res.lock_errno() == 0, "resident PLE rows: mlock succeeds when RLIMIT_MEMLOCK permits");
+      if (::geteuid() != 0) {
+        rlimit low = orig;
+        low.rlim_cur = 0;
+        if (::setrlimit(RLIMIT_MEMLOCK, &low) == 0) {
+          xenithium::model::RowReader rlow(segs, kRowBytes, 4);
+          const size_t hlow = rlow.make_resident(0, 4);
+          (void)::setrlimit(RLIMIT_MEMLOCK, &orig);
+          const int64_t probe_ids[4] = {0, 1799, 1800, kRows - 1};
+          std::vector<uint8_t> a(4 * kRowBytes, 1), b(4 * kRowBytes, 2);
+          rd.gather(probe_ids, 4, a.data());
+          rlow.gather(probe_ids, 4, b.data());
+          expect(rlow.resident() && hlow == held && !rlow.locked() && rlow.lock_errno() != 0 && a == b,
+                 "resident PLE rows: low RLIMIT_MEMLOCK warns/falls back to unlocked resident memory without throwing (errno=" +
+                     std::to_string(rlow.lock_errno()) + ")");
+        }
+      }
+    }
+  }
   bool threw = false;
   try {
     const int64_t past = kRows;

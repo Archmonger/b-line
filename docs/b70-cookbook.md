@@ -63,9 +63,13 @@ tested this port on 26.35.
 The 26.44 files are unpacked, not installed, so only the server process uses them and the rest of the machine stays
 on its system driver. If the box is yours alone you can install the same `.deb` files system-wide instead.
 
-**Host memory and disk.** The server copies the model's 21 GB engram table (per-layer embeddings) into RAM at load
-and refuses to start with less than that + 8 GiB available. Baking needs about 190 GB of disk (source 106 GB, work
-folder 21 GB, output 58 GB).
+**Host memory and disk.** The server copies the model's 21 GB engram table (per-layer embeddings) into RAM at load,
+locks it with `mlock()` so heavy disk or download I/O cannot swap it out, and refuses to start with less than that + 8 GiB
+available. If `RLIMIT_MEMLOCK` is too low, it warns and continues unlocked; the serve scripts raise `ulimit -l` where
+allowed (and `bline-ctl.sh unit` sets `LimitMEMLOCK=infinity`; `compose.yaml` sets `memlock: -1`). On a host whose
+default user hard limit is under 24 GiB, add `* soft memlock unlimited` and `* hard memlock unlimited` to
+`/etc/security/limits.d/99-bline-memlock.conf` and log out and in again. Baking needs about 190 GB of disk (source
+106 GB, work folder 21 GB, output 58 GB; or about 60 GB with the pre-baked 4-bit download).
 
 ## Steps
 

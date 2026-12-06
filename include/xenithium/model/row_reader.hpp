@@ -40,10 +40,14 @@ class RowReader {
   // Evict the table's files from the page cache (posix_fadvise DONTNEED; clean pages only).
   void drop_cache() const;
   // Copies every segment into one host buffer (anonymous memory, transparent huge pages advised), read in parallel on
-  // `threads` threads; later gathers copy from it. Throws when /proc/meminfo's MemAvailable is below the table +
-  // reserve_bytes (nothing is allocated then) or on a short read. Returns the bytes held.
+  // `threads` threads, and mlock()s it so page-cache pressure cannot swap it out; later gathers copy from it. If
+  // mlock() fails (e.g. RLIMIT_MEMLOCK too low), the table stays resident unlocked (locked() == false, lock_errno()
+  // records errno) rather than throwing. Throws when /proc/meminfo's MemAvailable is below the table + reserve_bytes
+  // (nothing is allocated then) or on a short read. Returns the bytes held.
   size_t make_resident(uint64_t reserve_bytes, int threads);
   bool resident() const { return res_ != nullptr; }
+  bool locked() const { return res_locked_; }
+  int lock_errno() const { return res_lock_errno_; }
   // MemAvailable of /proc/meminfo in bytes (0 when unreadable).
   static uint64_t mem_available();
 
@@ -81,6 +85,8 @@ class RowReader {
   std::string error_;
   uint8_t *res_ = nullptr;  // make_resident: rows_ x row_bytes_
   size_t res_bytes_ = 0;
+  bool res_locked_ = false;
+  int res_lock_errno_ = 0;
 };
 
 }  // namespace xenithium:model

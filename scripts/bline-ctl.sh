@@ -111,6 +111,7 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
     [ -z "$ONEAPI_L" ] || export XEN_ONEAPI=$ONEAPI_L
     [ -z "$DNNL_L" ] || export XEN_DNNL_ROOT=$DNNL_L
     export BLINE_TAG="$BLINE_HOME:$name" SERVE_ENV="$BLINE_HOME/copies.env"
+    ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
     env "${env[@]}" MODEL="$MODEL" DRAFTER="$DRAFTER" PORT="$port" HOST="$COPY_HOST" \
       setsid "$script" "${extra[@]}" >> "$LOGS/$name.log" 2>&1 < /dev/null &
     echo $! > "$RUN/$name.pid" )
@@ -240,6 +241,7 @@ ExecStart="$REPO/scripts/bline-ctl.sh" supervise
 ExecStop="$REPO/scripts/bline-ctl.sh" stop
 Restart=on-failure
 KillMode=process
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=default.target

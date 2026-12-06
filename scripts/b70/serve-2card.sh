@@ -65,6 +65,9 @@ if [ "${PROMPT_SWITCHES:-1}" != 0 ]; then
   export XEN_RESERVE=${XEN_RESERVE:-0.9}                      # with 4,096-row chunks: =0.25 (the default)
 fi
 
+# Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
+ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
+
 # --drafter-feat-tap 1 : feed the drafter the input the next layer's attention reads (docs/drafting.md)
 # --step-rows 32       : with 8-16 users each stream verifies 2-3 drafts per step instead of ~1
 # --decode-wire bf16   : the two cards exchange decode partial sums in bf16 (half the bytes; KL 0.0445 vs 0.0443)

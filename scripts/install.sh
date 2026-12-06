@@ -536,6 +536,10 @@ elif [ "$MAX_COPIES" -lt 1 ]; then
 else
   ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
 fi
+MEMLOCK_H=${BLINE_FAKE_MEMLOCK_KB:-$(ulimit -Hl 2>/dev/null || echo unlimited)}
+if [[ $MEMLOCK_H =~ ^[0-9]+$ ]] && [ "$MEMLOCK_H" -lt $(( (ENGRAM_GIB + 3) * 1048576 )) ]; then
+  warn "memlock hard limit is $((MEMLOCK_H / 1024)) MiB (need >= $((ENGRAM_GIB + 3)) GiB to mlock the ${ENGRAM_GIB} GB PLE table in RAM): the server still runs unlocked, but heavy disk I/O can swap out the table. To allow mlock: add '* soft memlock unlimited' and '* hard memlock unlimited' to /etc/security/limits.d/99-bline-memlock.conf (or LimitMEMLOCK=infinity in systemd), then log out and in."
+fi
 # docker / host
 if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
   # shellcheck disable=SC1091

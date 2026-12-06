@@ -57,5 +57,8 @@ export XEN_RESERVE=${XEN_RESERVE:-1.6}
 # there is no 1-card preset file; these two come from the 2-card one
 export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096} XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}
 
+# Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
+ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
+
 # same extra flags as our 1-card run (--decode-wire only changes anything with two cards)
 exec scripts/start-server.sh --drafter-feat-tap 1 --step-rows 32 --decode-wire bf16 "$@"

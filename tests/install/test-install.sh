@@ -29,7 +29,7 @@ inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status
   OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_OS_RELEASE="$D/os-release" BLINE_MEMINFO="$D/meminfo" \
     BLINE_KERNEL="${KERNEL:-7.0.0-44-generic}" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$PATH" ONEAPI_ROOT="${ONEAPI:-$D/oneapi}" \
     XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="${LIBS-libze_loader.so.1 level_zero/ze_api.h}" \
-    BLINE_FAKE_DISK_GB="${DISK:-500}" BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT="${WAIT:-60}" FAKE_FAIL_BUILD="${FAILB:-}" FAKE_CRASH="$D/crash" \
+    BLINE_FAKE_DISK_GB="${DISK:-500}" BLINE_FAKE_MEMLOCK_KB="${MEMLOCK:-unlimited}" BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT="${WAIT:-60}" FAKE_FAIL_BUILD="${FAILB:-}" FAKE_CRASH="$D/crash" \
     FAKE_HF_FAIL="$D/hf-fail" FAKE_HF_BAD="$D/hf-bad" BLINE_BAKED_REV="${BREV-PLACEHOLDER}" BLINE_BAKED8_REV="${BREV8-PLACEHOLDER}" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
     XEN_ONEAPI="${XONE:-/nonexistent}" XEN_DNNL_ROOT="${XDNNL:-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
 }
@@ -657,6 +657,14 @@ chk "--from-source --bits 8 with pinned rev: runs BITS=8 bake.sh, no pre-baked d
 machine b8mix 2; mkdir -p "$D/home/m4"; ( cd "$D/home/m4"; OUT=$PWD FAKE_CALLS=/dev/null "$D/scripts/b70/bake.sh" )
 inst --dry-run --bits 8 --model-dir "$D/home/m4" --port $BP
 chk "--bits 8 with a 4-bit model in --model-dir: skips the 4-bit model and plans an 8-bit build" bash -c "[ $RC = 0 ] && grep -q '4-bit baked model; not used with --bits 8' <<<\"\$1\" && ! grep -q 'baked 8-bit model found' <<<\"\$1\"" _ "$OUT"
+
+echo "== memlock limits (PLE resident table)"
+machine memlk 1
+MEMLOCK=65536 inst --dry-run --port $BP
+chk "low RLIMIT_MEMLOCK hard limit warns plainly without stopping" bash -c "[ $RC = 0 ] && grep -q 'memlock hard limit is 64 MiB' <<<\"\$1\" && grep -q '99-bline-memlock.conf' <<<\"\$1\"" _ "$OUT"
+mkdir -p "$D/home/.bline"; printf 'repo=%s\n' "$RR" > "$D/home/.bline/layout"
+UNIT_OUT=$(BLINE_HOME="$D/home/.bline" "$RR/scripts/bline-ctl.sh" unit 2>&1)
+chk "bline-ctl unit sets LimitMEMLOCK=infinity" bash -c "grep -qx 'LimitMEMLOCK=infinity' <<<\"\$1\"" _ "$UNIT_OUT"
 
 echo
 echo "$PASS passed, $FAIL failed"
