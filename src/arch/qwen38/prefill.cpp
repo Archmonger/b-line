@@ -2018,9 +2018,10 @@ void Model::pf_head_rows() {
   const int G = std::min(cards_[0]->pf.lp_rows, cards_[static_cast<size_t>(nc_ - 1)]->pf.lp_rows);
   std::vector<int32_t> tg(static_cast<size_t>(m));
   std::vector<std::vector<float>> own(static_cast<size_t>(nc_), std::vector<float>(static_cast<size_t>(m)));
+  const int64_t vocab_total = static_cast<int64_t>(nc_) * V;
   for (int i = 0; i < m; ++i) {
     tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
-    if (tg[static_cast<size_t>(i)] >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+    if (static_cast<int64_t>(tg[static_cast<size_t>(i)]) >= vocab_total) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
   }
   bool drained = false;
   struct DrainGuard {

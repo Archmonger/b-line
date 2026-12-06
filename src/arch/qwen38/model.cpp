@@ -247,11 +247,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
   for (int c = 0; c < nc_; ++c) {
-    // Calibrate ple_wait_rows spin bound to ~1 s at reported GT clock (clamped [500M, 2.8B] cycles) so a stall
-    // always times out cleanly inside the kernel well before Linux xe's 5 s job_timeout_ms.
+    // Calibrate ple_wait_rows spin bound to ~0.5 s at nominal GT clock (clamped [250M, 1.4B] cycles): 500 ms at
+    // 2.8 GHz (>> resident PLE memcpy or NVMe pread) and still < Linux xe's 5 s job_timeout_ms even if downclocked to 300 MHz.
     const uint32_t mhz = loader_ ? loader_->info(fab_.rank_index(static_cast<size_t>(c))).clock_mhz : 0;
-    const uint64_t cyc = mhz > 0 ? static_cast<uint64_t>(mhz) * 1000000ull : 2800000000ull;
-    ple_wait_cycles_[c] = std::clamp<uint64_t>(cyc, 500000000ull, 2800000000ull);
+    const uint64_t cyc = mhz > 0 ? static_cast<uint64_t>(mhz) * 500000ull : 1400000000ull;
+    ple_wait_cycles_[c] = std::clamp<uint64_t>(cyc, 250000000ull, 1400000000ull);
   }
   std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
@@ -1039,7 +1039,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 }
 
 Model::~Model() {
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    fab_.compute(c).wait();
+    if (cards_[c]->pf.side) cards_[c]->pf.side->wait();
+  }
   spill_close();  // the background spill writer drains and stops before any pinned buffer goes
   if (xpl_) {
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
@@ -1383,8 +1386,16 @@ int Model::lend_pending() const {
 int Model::lend_idle(int max_blobs) {
   const int n = std::min(lend_pending(), std::max(0, max_blobs));
   if (n <= 0) return 0;
-  // Quiesce any in-flight expert-exchange round (and wait bcs) so lend_n_ / lend_cand_ / x.vram never race.
-  if (xpl_) exchange_quiesce(true);
+  // Quiesce any in-flight expert-exchange round (and drain compute/side/bcs queues) before lowering kvp_.limit_
+  // and reusing top KV pages for lend_copy().
+  if (xpl_) {
+    exchange_quiesce(true);
+  } else {
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(c).wait();
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+    }
+  }
   const auto t0 = std::chrono::steady_clock::now();
   // the limit first (above the held pages: no KV there now; kernels still in flight on freed pages run before the copies
   // on the same in-order queues), then the copies, then the table
@@ -2738,8 +2749,9 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   if (rows < 1 || rows > k::kLpMaxRows) throw std::invalid_argument("qwen38 model: logprob rows 1..8");
   const int V = head_->vocab_per_card();
   // Validate every target BEFORE queuing any async copy into stack-local raw[].
+  const int64_t vocab_total = static_cast<int64_t>(nc_) * V;
   for (int r = 0; r < rows; ++r)
-    if (targets[r] >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+    if (static_cast<int64_t>(targets[r]) >= vocab_total) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
   head_->wait();
   // the targets' logits from their owning cards, rounded to bf16 as the logits are reported
   float raw[k::kLpMaxRows];

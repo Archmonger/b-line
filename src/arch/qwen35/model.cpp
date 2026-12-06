@@ -4226,8 +4226,9 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   if (rows < 1 || rows > k::kLpMaxRows || rows > head_->rows()) throw std::invalid_argument("qwen35 model: logprob rows 1..32");
   const int V = head_->vocab_per_card();
   const size_t C = cards_.size();
+  const int64_t vocab_total = static_cast<int64_t>(C) * V;
   for (int r = 0; r < rows; ++r)
-    if (targets[r] >= static_cast<int32_t>(C) * V) throw std::invalid_argument("qwen35 model: logprob target outside the vocabulary");
+    if (static_cast<int64_t>(targets[r]) >= vocab_total) throw std::invalid_argument("qwen35 model: logprob target outside the vocabulary");
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();  // the head's rows written (and idle before any lazy alloc_host)
   if (lp_dev_.empty())
     for (size_t c = 0; c < C; ++c) {
