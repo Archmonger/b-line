@@ -275,8 +275,9 @@ void moe_split_tp(const MoeBlobLayout &full_lay, int hidden, int inter, int card
 // Launch 2 alone (tests): logits fp32 [4][ld] (column E = the shared gate logit).
 sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt);
 
-// Test helper (the W8 gates' bit-exact reference): h[i] = bf16(bf16(g[i]) x sigmoid(bf16(g[i])) x bf16(u[i])) with the
-// decode epilogue's own device sigmoid (exp, inv) on the fp32 sums g, u; n % 16 == 0 (device USM pointers).
+// Test helper (the W8 gates' bit-exact reference): h[i] = bf16((bf16(g[i]) x bf16(u[i])) x sigmoid(bf16(g[i]))) with the
+// W8 epilogue's own device sigmoid (exp, inv) and product order (src/kernels/moe/w8_swiglu.hpp) on the fp32 sums g, u;
+// n % 16 == 0 (device USM pointers).
 sycl::event moe_swiglu_rows(sycl::queue &q, size_t n, const float *g, const float *u, moe_bf16 *h);
 
 // ---- host reference ----------------------------------------------------------------------------

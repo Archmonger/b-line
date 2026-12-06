@@ -164,7 +164,14 @@ Details, CPU quality numbers and estimates: `docs/qwen4-quant.md` ("Q8 experts o
   prefill y check (it read h back after a second call, whose list order can differ; now the first call's h, and the
   rerun is compared per assignment), and the h-vs-reference bound for W8 (elements past 4 ulps are held to the fp32
   summation error bound: near-cancelling g / u, see `tests/test_moe.cpp` `h_ok`). The bit-exact sections also run gate_up
-  k split 8, the default now.
+  k split 8, the default now. Second run (W1 608 / 0); the card KL probe still had int8 rows 1 vs rows 4 DIFFERENT (int4
+  bit-identical): under the kernels' default fast floating point the compiler re-associated the swiglu `g x sigmoid(g)
+  x u` per instance, and the W8 one-row bodies (1-row steps, the 1-row slot tier of 8- / 16- / 32-row steps) multiplied
+  (g sigmoid(g)) u where every other instance had (g u) sigmoid(g) (IGC ISA): a bf16 h flipped about once in 10^5, so a
+  row's bits depended on its step's rows. Fixed with one W8 swiglu, product order pinned (`src/kernels/moe/w8_swiglu.hpp`,
+  reassociation off; decode gate_up, prefill W8 block, `moe_swiglu_rows`); int4 instances unchanged. New W8 gate:
+  1- / 2-row steps against the same rows in 4- / 8- / 16- / 32-row steps, 16 inputs x 32 rows, one card and TP2 on both
+  wires.
 
 ## Tools
 

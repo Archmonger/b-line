@@ -2368,6 +2368,120 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
   free_card(f, d);
 }
 
+// W8 row-count invariance of the whole layer (c232 ROWS-FIX.md): a row's output bits must not depend on how many rows share
+// its step. Each of kInputs 32-row inputs runs as one 32-row step, as 16-, 8-, 4-, 2- and 1-row steps (the decode's MC = 1
+// / 2 bodies, the 4-row shape, the row tiers of the 8- / 16- / 32-row shapes), at the default k splits; every row of the
+// 1- and 2-row steps must equal the same row in the 4- and 8-row steps, and the 1-row steps the 16- and 32-row steps',
+// bit for bit. The one-row bodies' swiglu product order ((g sigmoid(g)) u against (g u) sigmoid(g) elsewhere) moved a
+// bf16 h about once in 10^5: 512 rows x 8 experts x 256+ columns of h see it with high probability, where W1's shape
+// checks (a few inputs) did not. cards 1: the TP2 slice model on one card (inter 256 = one card's columns of the TP2
+// layout); cards 2: TP2 over the fabric's two cards, on the fp32 and on the bf16 combine wire (the served decode's), every
+// card bit-identical, no mailbox timeout.
+void test_w8_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int C) {
+  Model m = m0;
+  m.s.tp = true;
+  constexpr int kInputs = 16, kRows = k::kStepRows32;
+  const int H = m.s.hidden, rows_all = kInputs * kRows;
+  std::vector<Card> d;
+  std::vector<k::MoeShape> s(static_cast<size_t>(C), m.s);
+  for (int c = 0; c < C; ++c) {
+    d.push_back(make_card(f, c, m, C));
+    s[c].cards = C;
+    s[c].card = c;
+    if (C > 1) {
+      d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
+      d[c].wire.error = static_cast<uint32_t *>(f.alloc(c, 4096));
+    }
+  }
+  if (C > 1)
+    for (int c = 0; c < C; ++c) {
+      d[c].wire.peer_inbox = d[1 - c].wire.inbox;
+      k::moe_wire_init(f.compute(c), s[c], d[c].wire.inbox).wait();
+      f.compute(c).memset(d[c].wire.error, 0, 4).wait();
+    }
+  // every input's rows on every card (+ a step of slack: no launch reads past its rows, but a stray read stays in bounds)
+  std::vector<float> xv;
+  for (int i = 0; i < kInputs; ++i) {
+    const auto x = make_x(H, 6100u + static_cast<uint32_t>(i));
+    xv.insert(xv.end(), x.begin(), x.end());
+  }
+  const auto xb = bits_of(xv);
+  constexpr int kSizes[] = {32, 16, 8, 4, 2, 1};  // step rows; outputs [size][input row][H]
+  constexpr int kNs = static_cast<int>(sizeof kSizes / sizeof kSizes[0]);
+  std::vector<bf16 *> dx(static_cast<size_t>(C)), dout(static_cast<size_t>(C));
+  for (int c = 0; c < C; ++c) {
+    dx[c] = static_cast<bf16 *>(f.alloc(c, (static_cast<size_t>(rows_all) + kRows) * H * 2));
+    f.compute(c).memcpy(dx[c], xb.data(), xb.size() * 2).wait();
+    dout[c] = static_cast<bf16 *>(f.alloc(c, static_cast<size_t>(kNs) * rows_all * H * 2));
+  }
+  auto run = [&](bool wire16, int parity0) {
+    int parity = parity0;
+    for (int c = 0; c < C; ++c) d[c].wire.bf16 = wire16;
+    for (int si = 0; si < kNs; ++si)
+      for (int r0 = 0; r0 < rows_all; r0 += kSizes[si], ++parity)
+        for (int c = 0; c < C; ++c)
+          k::moe_decode(f.compute(c), s[c], kSizes[si], dx[c] + static_cast<size_t>(r0) * H, d[c].w, d[c].sc, C > 1 ? &d[c].wire : nullptr, parity,
+                        dout[c] + (static_cast<size_t>(si) * rows_all + r0) * H);
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    std::vector<std::vector<uint16_t>> out(static_cast<size_t>(C));
+    for (int c = 0; c < C; ++c) out[c] = read16(f.compute(c), dout[c], static_cast<size_t>(kNs) * rows_all * H);
+    return out;
+  };
+  auto rows_differ = [&](const std::vector<uint16_t> &o, int sa, int sb) {  // rows whose bits differ between two step sizes
+    size_t n = 0;
+    for (int r = 0; r < rows_all; ++r)
+      n += !std::equal(o.begin() + (static_cast<std::ptrdiff_t>(sa) * rows_all + r) * H, o.begin() + (static_cast<std::ptrdiff_t>(sa) * rows_all + r + 1) * H,
+                       o.begin() + (static_cast<std::ptrdiff_t>(sb) * rows_all + r) * H);
+    return n;
+  };
+  auto check = [&](bool wire16, int parity0) {
+    const auto out = run(wire16, parity0);
+    const std::string who = std::string(tag) + (C > 1 ? std::string(" two cards, ") + (wire16 ? "bf16" : "fp32") + " combine wire" : " one card") +
+                            ": W8 rows, " + std::to_string(rows_all) + " rows: ";
+    constexpr int k32 = 0, k16 = 1, k8 = 2, k4 = 3, k2 = 4, k1 = 5;  // kSizes' indices
+    struct Pair {
+      int a, b;
+      const char *what;
+    };
+    const Pair pairs[] = {{k1, k4, "1-row steps == the same rows in 4-row steps"},
+                          {k2, k4, "2-row steps == the same rows in 4-row steps"},
+                          {k1, k8, "1-row steps == the same rows in 8-row steps"},
+                          {k2, k8, "2-row steps == the same rows in 8-row steps"},
+                          {k1, k16, "1-row steps == the same rows in 16-row steps"},
+                          {k1, k32, "1-row steps == the same rows in a 32-row step"}};
+    for (const Pair &p : pairs) {
+      const size_t n = rows_differ(out[0], p.a, p.b);
+      char what[260];
+      std::snprintf(what, sizeof what, "%s%s, bit for bit (%zu rows differ)", who.c_str(), p.what, n);
+      expect(n == 0, what);
+    }
+    if (C > 1) {
+      bool same = true, clean = true;
+      for (int c = 1; c < C; ++c) same &= out[c] == out[0];
+      for (int c = 0; c < C; ++c) {
+        uint32_t err = 0;
+        f.compute(c).memcpy(&err, d[c].wire.error, 4).wait();
+        clean &= err == 0;
+        std::vector<uint32_t> box(k::moe_wire_words(s[c]));
+        f.compute(c).memcpy(box.data(), d[c].wire.inbox, box.size() * 4).wait();
+        for (uint32_t v : box) clean &= v == k::kMoeMailEmpty;
+      }
+      expect(same && clean, who + "every card bit-identical at every step size, no mailbox timeout, inboxes empty after");
+    }
+  };
+  check(false, 0);
+  if (C > 1) check(true, 0);  // the served decode's wire
+  for (int c = 0; c < C; ++c) {
+    f.release(dx[c]);
+    f.release(dout[c]);
+    if (C > 1) {
+      f.release(d[c].wire.inbox);
+      f.release(d[c].wire.error);
+    }
+    free_card(f, d[c]);
+  }
+}
+
 // The int8-row expert sections (W8A16, MoeWFmt::w8r1): inter 256 on one card = a TP2 card's slice of Qwen4's experts.
 void test_w8_all(xenithium::Fabric &f, bool two) {
   const Model w8x = make_model_w8(2048, 256, 512, 256, 8, 6, 23u, true);
@@ -2380,6 +2494,9 @@ void test_w8_all(xenithium::Fabric &f, bool two) {
   tp.s.tp = true;
   test_one(f, tp, "qwen4 dims, W8, TP");  // the reference bounds and the row-shape invariances
   if (two) test_cards(f, tp, "qwen4 dims, W8, TP");
+  // a row's bits whatever its step's rows: 1- / 2-row steps against 4- / 8- / 16- / 32-row ones, many inputs (ROWS-FIX.md)
+  test_w8_rows(f, w8h, "qwen4 TP2 slice", 1);
+  if (two && f.size() == 2) test_w8_rows(f, w8, "qwen4 dims, W8, TP2", 2);
 }
 
 int main() {
