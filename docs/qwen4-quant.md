@@ -51,9 +51,10 @@ format has about 4x the weight error of our int8 rows, but with 4-bit experts in
 
 ## Q8 experts option
 
-**Status: built, not yet measured on cards.** The quality numbers below are CPU measurements against the BF16 model;
-the speed and memory numbers are estimates from bytes per step and the measured int4 loads. A card window will measure
-them (plan below).
+**Status: measured on two cards (5 Dec 2026)**: see "Measured on two cards" at the end of this section. The CPU
+quality table, the estimates and the bake check below are from before that window and stay as they were. The pre-baked
+files: [nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8);
+`scripts/install.sh --bits 8` downloads them ([install.md](install.md)).
 
 An optional second expert format for people who want answers closer to the BF16 model, at some speed and KV room:
 
@@ -84,6 +85,7 @@ Same harness and windows as the table above (8 held-out chat windows, 5,464 posi
   expert picks flipping), so no expert format gets much below KL 0.003 here.
 - The served model adds the int8 trunk, int8 lm_head and int8-v4 KV on top. Expected on the cards: KL about 0.012-0.022
   against the live build's 0.0445 (the cookbook's 2,048-token check), same top token about 95 % against 92.0 %.
+  Measured: 0.0272 and 94.5-94.8 % (below).
 
 ### Memory
 
@@ -91,7 +93,7 @@ Same harness and windows as the table above (8 held-out chat windows, 5,464 posi
 |---|---:|---:|
 | One expert, one card's half (two cards) | 811,008 bytes | 1,583,104 bytes |
 | All 10,240 experts, per card on two cards | 7.73 GiB | 15.10 GiB |
-| KV pool with `serve-2card.sh` (auto) | 3.41M tokens (measured) | ~1.72M tokens (estimate): 6 chats of 262K, or one 1M chat |
+| KV pool with `serve-2card.sh` (auto) | 3.41M tokens (measured) | 1,853,568 tokens (measured; estimate ~1.72M): 7 chats of 262K, or one 1M chat |
 | KV pool, prompt-read switches off | 3.96M tokens (measured) | ~2.27M tokens (estimate) |
 | Baked folder on disk | ~57 GiB | ~86 GiB |
 
@@ -110,6 +112,9 @@ measured routing (32.5 different experts per layer in a one-user verify step, 11
 | 16 users, total | 1,122 tok/s | 860-950 tok/s (-15 to -23 %) |
 | 1 user, no drafter | 186 tok/s | 170-176 tok/s |
 | Prompt read | 10,850-11,270 tok/s | about the same (+-10 %) |
+
+Measured (below): 1 user 364 tok/s, inside the estimate; at 16 users 801 against the int4 build's 839 in the same
+session, on a box busy with other servers, so not comparable with the 1,122 above.
 
 ### Bake and serve
 
@@ -140,12 +145,31 @@ math, 1.3-1.7 % weight error against BF16. The quality harness run on the baked 
 in-memory int8 rule bit for bit, and every number of the run equals the in-memory int8 run's: KL 0.0158 / same top
 token 95.97 % on our chats, 0.0061 / 97.99 % on plain text (the int8 row of the table above).
 
-### Plan for the card window (about 4 hours, stop at the first failure)
+### Measured on two cards (5 Dec 2026)
 
-1. Exactness: the `moe` gate's W8 sections (bit-exact against `dense_gemm`'s int8 path and against exact sums; prefill
-   against decode; the row-shape, two-card and run-to-run invariances).
-2. Full-model KL on the cards against the BF16 reference. Pass: KL <= 0.022 and same top token >= 94.5 %.
-3. Memory: the load log and the KV pool size.
-4. Speed: int4 and int8 in one session at 1 / 4 / 8 / 16 users, and long prompts.
-5. Answers: the question bank (315) and the coding set (108) on both builds.
-6. One card: the plan only (`SERVE_PLAN=1`), no serving.
+Two Arc Pro B70 of our box, compute-runtime 26.44, int4 and int8 in one session. Other
+servers ran on the box's other cards (about 1.3 kW in all), so the speeds of both builds are below the quiet-box ones
+above; compare the two columns with each other.
+
+1. Exactness: the `moe` gate's W8 sections pass 628 / 628 (bit-exact against `dense_gemm`'s int8 path and against
+   exact sums; prefill against decode; row shapes, two cards, run to run) after the fixes in CHANGES.md. The card KL
+   check gives bit-identical per-chunk results at 1 and at 4 rows per step.
+2. Against BF16 on the cards (2,048 tokens): KL 0.0272 (int4 0.0445), same top token 94.5-94.8 % (int4 92.0 %),
+   perplexity 3.81 (int4 3.84; BF16 3.80). The plan's marks were KL <= 0.022 and same top token >= 94.5 %: the top
+   token meets its mark, the KL does not (39 % below int4's, where we estimated 50-73 %).
+3. Memory: the auto KV pool holds 1,853,568 tokens on two cards (int4 3,406,656).
+4. Speed, tokens per second:
+
+   | Users | int4 | int8 |
+   |---|---:|---:|
+   | 1 | 424 | 364 (0.86x) |
+   | 4 at once, total | 675 | 595 |
+   | 16 at once, total | 839 | 801 |
+
+   Long prompts: not measured.
+5. Answers (temperature 0.6, effort `xhigh`, thinking budget 6,144, 0 errors): question bank 253 / 315 (int4 253),
+   coding set 86 / 108 (int4 87). The same within run-to-run noise: closer to BF16 on the numbers, not measurably better
+   on these tests.
+6. One card, tried with `XEN_W8_ONE_CARD=1`: 4,643 of the 10,240 experts fit on the card, 1 user 142 tok/s. Use two.
+
+Raw logs: not published.
