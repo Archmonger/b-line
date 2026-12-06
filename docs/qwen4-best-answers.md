@@ -12,6 +12,11 @@ only because the model writes more thinking.
 3. **Turning thinking off:** `"reasoning_effort": "off"` (or `chat_template_kwargs: {"enable_thinking": false}`).
 4. **Server default in this fork:** `XEN_EFFORT_RAISE=1` (or `--effort-raise 1`) raises `high` and an unset effort
    to `xhigh`, the same rule Qwen3.8's template applies; `medium` stays `high`; `low` and `off` are kept.
+   `scripts/b70/serve-1card.sh` and `serve-2card.sh` turn it on, together with `XEN_THINKING_BUDGET=8192`: a reasoning
+   block that runs past 8,192 tokens is closed so the model answers (a request's own `thinking_token_budget` wins).
+   Set either to 0 for the official behaviour.
+5. **Thinking loops:** use Qwen's sampling (`temperature 0.6`, `top_p 0.95`, `top_k 20`); loops show up mostly at
+   very low or zero temperature. The 8,192 budget stops a loop from running for minutes.
 
 ## What we measured
 
@@ -26,5 +31,6 @@ with hidden tests (x 3 = 108), temperature 0.6. Run-to-run noise on the bank is 
 | `xhigh`, temperature 1.0 (model card) | 261 | 96 | - |
 
 - The clearest gain is on code (+5 to +6 of 108) and on counting questions that `high` used to guess.
-- A larger thinking budget helps a little; with no budget at all (this fork's default) answers are never cut short.
+- A thinking budget of 8,192 helped a little (265 / 102), and it is now the serve scripts' default. With no budget
+  (`XEN_THINKING_BUDGET=0`) answers are never cut short, but a reasoning loop can run until `max_tokens`.
 - Temperature 1.0 vs 0.6 made no measurable difference.

@@ -72,6 +72,8 @@ from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
   own `thinking_token_budget` wins. The OpenRouter-style `{"reasoning":{"effort":X}}` alias is read when
   `reasoning_effort` is not set; `"off"` and JSON `false` mean no thinking.
 - The server hands the engine the open reasoning block for thinking chat requests (the budget is armed over HTTP).
+- `scripts/b70/serve-1card.sh` / `serve-2card.sh` (6 Dec): `XEN_EFFORT_RAISE=1` and `XEN_THINKING_BUDGET=8192` by
+  default (0 restores the official template / no cap). Engine defaults are unchanged.
 - `xenithium-render-tokens`: a chat request -> the prompt text and token ids the server builds, offline (template parity
   checks).
 
