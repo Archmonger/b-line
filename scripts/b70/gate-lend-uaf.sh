@@ -16,6 +16,7 @@
 #   ROUNDS=4               Storm rounds for snap-evict / uaf-abort
 #   CYCLES=6               Oscillation cycles for kv-lend-exchange
 #   MTP_DIR=...            Optional MTP checkpoint dir (default: $MODEL/runtime/mtp-int4-vhead if present)
+#   ALLOW_NO_DMESG=0       Set 1 to allow continuing when dmesg/journalctl -k are both unreadable
 #
 # Requirements: bash, python3 (stdlib only), build/xenithium-server, build/xenithium-test-head.
 # No network, no downloads, no sudo.
@@ -32,6 +33,7 @@ OUT_DIR="${OUT_DIR:-/tmp/xen-gate-lend-uaf.$$}"
 WARMUP_RUNS="${WARMUP_RUNS:-3}"
 ROUNDS="${ROUNDS:-4}"
 CYCLES="${CYCLES:-6}"
+ALLOW_NO_DMESG="${ALLOW_NO_DMESG:-0}"
 SERVED_NAME="qwen4-35b-a3b"
 
 [ -x build/xenithium-server ] || { echo "gate-lend-uaf: run from repo root after build.sh" >&2; exit 1; }
@@ -58,6 +60,7 @@ cleanup_server() {
 }
 trap cleanup_server EXIT
 
+DMESG_UNAVAILABLE=0
 kernel_fault_snapshot() {
   local out="$1"
   if dmesg -T >"$out" 2>/dev/null; then
@@ -66,17 +69,28 @@ kernel_fault_snapshot() {
   if journalctl -k --no-pager -n 500 >"$out" 2>/dev/null; then
     return 0
   fi
+  DMESG_UNAVAILABLE=1
   : >"$out"
 }
 
 check_new_kernel_faults() {
   local before="$1" after="$2" label="$3"
   kernel_fault_snapshot "$after"
+  if [ "$DMESG_UNAVAILABLE" -ne 0 ]; then
+    if [ "$ALLOW_NO_DMESG" -eq 1 ]; then
+      echo "[WARN] $label: dmesg and journalctl -k are unreadable; skipping kernel fault check (ALLOW_NO_DMESG=1)" >&2
+      return 0
+    fi
+    echo "[FAIL] $label: neither dmesg -T nor journalctl -k is readable (cannot verify 0 kernel faults; set ALLOW_NO_DMESG=1 to override)" >&2
+    return 1
+  fi
   local diff_file="$OUT_DIR/${label}.dmesg.diff"
-  comm -13 <(sort "$before") <(sort "$after") >"$diff_file" 2>/dev/null || diff -u "$before" "$after" >"$diff_file" || true
-  if grep -Eiq "timed-out job|CAT error|GuC.*reset|EPERM|ENOENT|xe.*fault|DEVICE_LOST" "$diff_file"; then
+  if ! comm -13 <(sort "$before") <(sort "$after") >"$diff_file" 2>/dev/null; then
+    diff -u "$before" "$after" | grep -E '^\+[^+]' >"$diff_file" || true
+  fi
+  if grep -Eiq "timed-?out job|CAT error|GuC.*reset|EPERM|ENOENT|xe.*fault|DEVICE_LOST" "$diff_file"; then
     echo "[FAIL] $label: new kernel/xe faults detected (see $diff_file):" >&2
-    grep -Ei "timed-out job|CAT error|GuC.*reset|EPERM|ENOENT|xe.*fault|DEVICE_LOST" "$diff_file" | head -n 20 >&2
+    grep -Ei "timed-?out job|CAT error|GuC.*reset|EPERM|ENOENT|xe.*fault|DEVICE_LOST" "$diff_file" | head -n 20 >&2
     return 1
   fi
   return 0
@@ -104,7 +118,8 @@ start_gate_server() {
 
 wait_health_200() {
   local timeout_s="${1:-300}" log="$2" record_file="${3:-}"
-  python3 - "$HOST" "$PORT" "$timeout_s" "$SRV_PID" "$record_file" <<'PY'
+  local rc=0
+  python3 - "$HOST" "$PORT" "$timeout_s" "$SRV_PID" "$record_file" <<'PY' || rc=$?
 import http.client, os, sys, time
 
 host, port, timeout_s, pid = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
@@ -116,12 +131,12 @@ while time.monotonic() - t0 < timeout_s:
         os.kill(pid, 0)
     except OSError:
         sys.exit(2)
+    c = None
     try:
         c = http.client.HTTPConnection(host, port, timeout=2.0)
         c.request("GET", "/health")
         r = c.getresponse()
         _ = r.read()
-        c.close()
         if r.status == 200:
             if rec:
                 with open(rec, "w", encoding="utf-8") as f:
@@ -131,10 +146,12 @@ while time.monotonic() - t0 < timeout_s:
             saw_503 += 1
     except OSError:
         pass
+    finally:
+        if c is not None:
+            c.close()
     time.sleep(0.05)
 sys.exit(1)
 PY
-  local rc=$?
   if [ "$rc" -eq 2 ]; then
     echo "[FAIL] server exited prematurely (tail of $log):" >&2
     tail -n 40 "$log" >&2
@@ -192,14 +209,18 @@ def get_prefix_metrics():
     c.close()
     out = {"snaps": -1, "restores": 0, "forks": 0}
     for line in txt.splitlines():
-        if line.startswith("#"):
+        if not line or line.startswith("#"):
             continue
-        if line.startswith("xenithium:prefix_cache_snapshots"):
-            out["snaps"] = int(float(line.rsplit(" ", 1)[1]))
-        elif line.startswith("xenithium:prefix_cache_restores_total"):
-            out["restores"] = int(float(line.rsplit(" ", 1)[1]))
-        elif line.startswith("xenithium:prefix_cache_forks_total"):
-            out["forks"] = int(float(line.rsplit(" ", 1)[1]))
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name, val = parts[0], parts[-1]
+        if name == "xenithium:prefix_cache_snapshots":
+            out["snaps"] = int(float(val))
+        elif name == "xenithium:prefix_cache_restores_total":
+            out["restores"] = int(float(val))
+        elif name == "xenithium:prefix_cache_forks_total":
+            out["forks"] = int(float(val))
     return out
 
 base_unit = "The quick brown fox jumps over the lazy dog near the old river mill. " * 250  # ~3.5K tokens
@@ -232,6 +253,8 @@ if post_out != ref_out:
     raise SystemExit(f"Greedy drift after snapshot eviction storm:\n  before={ref_out!r}\n  after ={post_out!r}")
 if max_snaps <= 0:
     raise SystemExit(f"Expected prefix_cache_snapshots > 0 during storm, got {max_snaps}")
+if min_after_peak >= max_snaps and (last_m["restores"] + last_m["forks"]) <= 0:
+    raise SystemExit(f"Expected snapshot eviction or reuse during storm (max_snaps={max_snaps}, min_after_peak={min_after_peak}, restores={last_m['restores']}, forks={last_m['forks']})")
 print(f"[PASS] snap-evict: {rounds} storm rounds ok, max_snaps={max_snaps}, min_after_peak={min_after_peak}, "
       f"restores={last_m['restores']}, forks={last_m['forks']}, greedy bit-identical")
 PY
@@ -254,9 +277,13 @@ gate_health_ready() {
     --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
     --prefix-cache 1 --prefix-cache-gib 2 --slots 16 --warmup 0
   wait_health_200 300 "$log_a" "$rec_a"
+  echo "  health-ready (warmup=0) probe: $(tr '\n' ' ' <"$rec_a")"
   grep -Eq "all [0-9]+ snapshot ids' host buffers pinned ahead of use" "$log_a" || {
     echo "[FAIL] health-ready (warmup=0): /health returned 200 before snap_prepin completion line appeared in $log_a" >&2
     return 1
+  }
+  grep -Eq "^saw_503=[1-9]" "$rec_a" || {
+    echo "[WARN] health-ready (warmup=0): snap_prepin finished before first 50 ms /health poll (saw_503=0 in $rec_a)" >&2
   }
   run_py_workload <<'PY'
 import concurrent.futures, http.client, json, sys
@@ -291,6 +318,7 @@ PY
     --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
     --prefix-cache 1 --prefix-cache-gib 2 --slots 16 --warmup 1
   wait_health_200 300 "$log_b" "$rec_b"
+  echo "  health-ready (warmup=1) probe: $(tr '\n' ' ' <"$rec_b")"
   for pat in "all [0-9]+ snapshot ids' host buffers pinned ahead of use" "server: warm-up took" "server: bound-bucket graphs recorded ahead:"; do
     grep -Eq "$pat" "$log_b" || {
       echo "[FAIL] health-ready (warmup=1): /health=200 before '$pat' logged in $log_b" >&2
@@ -379,12 +407,18 @@ def run_req(idx, mode):
 
     if mode == "abort":
         # Send full HTTP request then drop socket mid-prefill to force prefill_abort() + cancel path
-        s = socket.create_connection((host, port), timeout=10)
-        req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\n"
-               f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
-        s.sendall(req)
-        time.sleep(0.08 + rng.random() * 0.25)
-        s.close()
+        s = None
+        try:
+            s = socket.create_connection((host, port), timeout=10)
+            req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+            s.sendall(req)
+            time.sleep(0.08 + rng.random() * 0.25)
+        except OSError:
+            pass
+        finally:
+            if s is not None:
+                s.close()
         return "aborted"
 
     c = http.client.HTTPConnection(host, port, timeout=600)
@@ -444,7 +478,8 @@ gate_kv_lend_warmup() {
   local before="$OUT_DIR/kv-lend-warmup.dmesg.before" after="$OUT_DIR/kv-lend-warmup.dmesg.after"
   kernel_fault_snapshot "$before"
 
-  # Baseline greedy reference with kv-lend=off (256K pool, all hot)
+  # Baseline greedy reference uses the known-good 256K kv-lend=off config; warm runs test the exact 1M
+  # kv-lend=on + expert-exchange=on repro (greedy decoding is numerics-neutral across both configs).
   local base_log="$OUT_DIR/kv-lend-warmup.baseline.log" base_out="$OUT_DIR/kv-lend-warmup.baseline.txt"
   XEN_UNCOMPRESSED=all XEN_PLE_RESIDENT=1 \
     start_gate_server "$base_log" \
@@ -535,11 +570,18 @@ gate_kv_lend_exchange() {
   grep -q "server: KV lending on:" "$log" || { echo "[FAIL] kv-lend-exchange: KV lending not active in $log" >&2; return 1; }
   grep -q "server: expert exchange on:" "$log" || { echo "[FAIL] kv-lend-exchange: expert exchange not active in $log" >&2; return 1; }
 
-  run_py_workload "$CYCLES" <<'PY'
+  run_py_workload "$CYCLES" "$log" <<'PY'
 import concurrent.futures, http.client, json, sys, time
 
-host, port, model, cycles = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+host, port, model, cycles, log_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
 unit = "Copper lanterns flickered along the stone archway as merchants tallied crates of spice. " * 3200  # ~48K tokens
+
+def count_log(needle):
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            return f.read().count(needle)
+    except OSError:
+        return 0
 
 def ask(prompt, max_tokens=48):
     body = json.dumps({
@@ -562,11 +604,17 @@ def ask(prompt, max_tokens=48):
 check_prompt = "Determinism probe: name the first five prime numbers separated by commas."
 want = ask(check_prompt, max_tokens=20)
 for cy in range(cycles):
+    before_refills = count_log("experts lent again while idle")
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         futs = [ex.submit(ask, f"Cycle-{cy}-slot-{s}: " + unit + f" End {cy}-{s}.", 48) for s in range(4)]
         for f in concurrent.futures.as_completed(futs):
             _ = f.result()
-    time.sleep(3.5)  # drop parked sequences (> kv-lend-park-s) and trigger lend_idle() refills
+    # Poll server log until parked sequences drop (> kv-lend-park-s) and lend_idle() refill finishes (up to 15 s).
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if count_log("experts lent again while idle") > before_refills:
+            break
+        time.sleep(0.25)
 got = ask(check_prompt, max_tokens=20)
 if got != want:
     raise SystemExit(f"Greedy drift after lend/exchange race cycles: want={want!r}, got={got!r}")
@@ -575,10 +623,12 @@ PY
   cleanup_server
   check_server_log_clean "$log" "kv-lend-exchange"
   grep -q "qwen38: KV lending: KV limit ->" "$log" || {
-    echo "[WARN] kv-lend-exchange: no lend_raise logged in $log (increase prompt size or lower --kv-lend-keep)" >&2
+    echo "[FAIL] kv-lend-exchange: no lend_raise logged in $log (increase prompt size or lower --kv-lend-keep)" >&2
+    return 1
   }
   grep -q "experts lent again while idle" "$log" || {
-    echo "[WARN] kv-lend-exchange: no lend_idle refill logged in $log (check --kv-lend-park-s)" >&2
+    echo "[FAIL] kv-lend-exchange: no lend_idle refill logged in $log (check --kv-lend-park-s)" >&2
+    return 1
   }
   check_new_kernel_faults "$before" "$after" "kv-lend-exchange"
   echo "[PASS] Gate 5 (kv-lend-exchange) clean"
