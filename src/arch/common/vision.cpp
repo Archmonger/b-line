@@ -216,7 +216,7 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
         }
       }
     }
-  } guard{fab_, std::max(cards_.size(), dst.size()), drained};
+  } guard{fab_, std::min(fab_.size(), std::max(cards_.size(), dst.size())), drained};
   int cur = 0;
   for (auto &Cp : cards_) {
     Card &C = *Cp;

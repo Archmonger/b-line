@@ -99,7 +99,7 @@ class Head {
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
   // Image input: ids >= base read rows (id - base) of the card's pool (arch::VisionStore's image rows) in every
   // embedding gather (embed, gather, gather_on); empty pools = text only.
-  void set_ext(const std::vector<const bf16 *> &pools, int32_t base, int32_t rows = 0) { ext_ = pools, ext_base_ = base, ext_rows_ = rows; }
+  void set_ext(const std::vector<const bf16 *> &pools, int32_t base, int32_t rows) { ext_ = pools, ext_base_ = base, ext_rows_ = rows; }
   // the embedding of `rows` ids (device or pinned host) on queue q from card c's table
   sycl::event gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const;
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }

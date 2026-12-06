@@ -440,7 +440,7 @@ void test_embed(xenithium::Device &dev) {
   auto *d_res = dev.alloc<bf16>(static_cast<size_t>(rows) * S * H, MK::Device);
   auto &q = dev.compute();
   q.memcpy(d_ids, ids, sizeof ids).wait();
-  k::embed_gather(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res).wait_and_throw();
+  k::embed_gather(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res, vocab).wait_and_throw();
   std::vector<uint16_t> got(static_cast<size_t>(rows) * S * H);
   q.memcpy(got.data(), d_res, got.size() * 2).wait();
   bool ok = true;
@@ -476,6 +476,20 @@ void test_embed(xenithium::Device &dev) {
       clamped_ext &= !std::memcmp(&got[(3u * S + s) * H], table + 17u * H, H * 2);                        // 17 -> table[17]
     }
     expect(clamped_ext, "embed_gather_ext: negative and past-extra_rows ids clamp safely");
+    // Gap between vocab and base (base > vocab) must clamp to table[0] rather than indexing past table.
+    const int32_t gap_base = vocab + 10;
+    const int32_t gap_ids[rows] = {vocab + 5, gap_base + 2, gap_base + extra_rows, 17};
+    q.memcpy(d_ids, gap_ids, sizeof gap_ids).wait();
+    k::embed_gather_ext(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res, reinterpret_cast<const bf16 *>(d_extra), gap_base, vocab, extra_rows).wait_and_throw();
+    q.memcpy(got.data(), d_res, got.size() * 2).wait();
+    bool clamped_gap = true;
+    for (int s = 0; s < S; ++s) {
+      clamped_gap &= !std::memcmp(&got[(0u * S + s) * H], table, H * 2);                    // vocab+5 in [vocab, base) -> table[0]
+      clamped_gap &= !std::memcmp(&got[(1u * S + s) * H], h_extra.data() + 2u * H, H * 2);  // gap_base+2 -> extra[2]
+      clamped_gap &= !std::memcmp(&got[(2u * S + s) * H], h_extra.data(), H * 2);           // gap_base+extra_rows -> extra[0]
+      clamped_gap &= !std::memcmp(&got[(3u * S + s) * H], table + 17u * H, H * 2);          // 17 -> table[17]
+    }
+    expect(clamped_gap, "embed_gather_ext: gap ids in [vocab, base) clamp safely to table[0]");
     dev.release(d_extra);
   }
   dev.release(table);

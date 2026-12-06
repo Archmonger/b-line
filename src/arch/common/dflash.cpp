@@ -978,7 +978,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       static const bool rec_log = util::env_flag("XEN_GRAPH_LOG");
       if (opt_.vram_free_mib && opt_.graph_room_mib > 0 && !graphs_.empty()) {
         const double f0 = opt_.vram_free_mib();
-        if (f0 >= 0 && f0 < opt_.graph_room_mib) {
+        if (f0 >= opt_.graph_room_mib * 1.5 && graph_keep_ > 0) {
+          // VRAM recovered comfortably above budget (e.g. desktop/KV release): clear the low-watermark ratchet.
+          graph_keep_ = -1;
+        } else if (f0 >= 0 && f0 < opt_.graph_room_mib) {
           const int alive = static_cast<int>(graphs_.size());
           const bool first = graph_keep_ < 0;
           if (first) graph_keep_ = std::max(4, alive * 3 / 4);
@@ -998,11 +1001,17 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
         for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
         const int p0 = par_;
-        for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
+        size_t rec = 0;
         try {
+          for (; rec < C; ++rec) g[rec].begin_recording(fab_.compute(rec));
           submit(ns, ctx_rows, block_rows, ctx_row0, tree);
         } catch (...) {
-          for (size_t c = 0; c < C; ++c) g[c].end_recording();
+          for (size_t c = 0; c < rec; ++c) {
+            try {
+              g[c].end_recording();
+            } catch (...) {
+            }
+          }
           par_ = p0;
           throw;
         }
@@ -1031,7 +1040,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         const int alive = static_cast<int>(graphs_.size());
         graphs_evicted_ += alive;
         graphs_.clear();
-        if (graph_keep_ > 0 || alive > 0) graph_keep_ = std::max(4, std::min(graph_keep_ > 0 ? graph_keep_ : alive, alive) * 3 / 4);
+        if (alive > 0) {
+          const int base = graph_keep_ > 0 ? std::min(graph_keep_, alive) : alive;
+          graph_keep_ = std::max(4, base * 3 / 4);
+        }
         if (!try_record()) {
           if (graphs_eager_++ == 0)
             std::fprintf(stderr, "dflash: pass graph finalize failed after evicting %d graphs; this pass runs without a graph\n", alive);
