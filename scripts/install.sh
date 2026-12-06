@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #
-# install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 cards to a served Qwen4-35B-A3B.
+# install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 / B60 cards to a served Qwen4-35B-A3B.
 #
 #   scripts/install.sh [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST] [--copies-of 1|2] [--model-dir PATH]...
 #                      [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve] [--force] [--from-source]
@@ -312,7 +312,7 @@ scan_dir() {  # scan_dir PATH : fills BF16_DIR / BAKED_DIR / DRAFTER_DIR with th
 valid_kind() { [ -n "$2" ] && [ "$(classify "$2")" = "$1" ]; }
 
 # ---- layout ---------------------------------------------------------------------------------------------------------
-CARD_ADDR=() CARD_DEV=() CARD_NAME=() CARD_WIDTH=() CARD_DRV=() SMALL_CARDS=0 OTHER_INTEL=0
+CARD_ADDR=() CARD_DEV=() CARD_NAME=() CARD_WIDTH=() CARD_DRV=() OTHER_INTEL=0 N_B70=0 N_B65=0 N_B60=0
 detect_cards() {
   local d v dev cls name real rpd
   for d in "$SYSFS"/bus/pci/devices/*; do
@@ -323,7 +323,7 @@ detect_cards() {
     case $dev in
       e223) name="Arc Pro B70 (32 GB)" ;;
       e222) name="Arc Pro B65 (32 GB)" ;;
-      e211) SMALL_CARDS=$((SMALL_CARDS+1)); continue ;;
+      e211) name="Arc Pro B60 (24 GB)" ;;
       *) OTHER_INTEL=$((OTHER_INTEL+1)); continue ;;
     esac
     CARD_ADDR+=("$(basename "$d")"); CARD_DEV+=("$dev"); CARD_NAME+=("$name")
@@ -381,6 +381,20 @@ layout_summary() {
     else
       [ $t2 = 0 ] || info "speed: one user 364 tok/s on a 2-card 8-bit copy, 801 tok/s together at 16 users (measured on a shared host; 4-bit same session: 424 / 839)."
       info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
+    fi
+  elif [ "$N_B60" = "$USE_CARDS" ]; then
+    if [ -z "$ROUTER_PORT" ]; then
+      if [ $t2 = 1 ]; then info "speed (measured on 2 x Arc Pro B60, 24 GB, tester report #4): 1 user 332 tok/s (16 users not measured)"
+      else info "speed (measured on 1 x Arc Pro B60, 24 GB, tester report): 1 user 201 tok/s; 16 users together 273 tok/s"; fi
+    else
+      info "speed (measured on single Arc Pro B60 copies, 24 GB): 1 user 332 tok/s on a 2-card copy, 201 tok/s on a 1-card copy; multi-copy total is not measured on B60."
+    fi
+  elif [ "$N_B65" = "$USE_CARDS" ]; then
+    if [ -z "$ROUTER_PORT" ]; then
+      if [ $t2 = 1 ]; then info "speed (measured on 2 x Arc Pro B65, 32 GB, tester report #2): 1 user 328 tok/s; 16 users together 931 tok/s"
+      else info "speed (measured on 1 x Arc Pro B65, 32 GB, tester report #2): 1 user 263 tok/s (16 users not measured)"; fi
+    else
+      info "speed (measured on single Arc Pro B65 copies, 32 GB, #2): 1 user 328 tok/s on a 2-card copy (931 total at 16), 263 tok/s on a 1-card copy; multi-copy total is not measured on B65."
     fi
   elif [ -z "$ROUTER_PORT" ]; then
     if [ $t2 = 1 ]; then info "speed (measured, 2 cards): 1 user 443 tok/s; 16 users together 1,122 tok/s"
@@ -466,20 +480,18 @@ for t in curl sha256sum python3 find awk; do command -v "$t" >/dev/null 2>&1 || 
 KERNEL=${BLINE_KERNEL:-$(uname -r)}
 kmaj=${KERNEL%%.*}; krest=${KERNEL#*.}; kmin=${krest%%[^0-9]*}
 if [ "$kmaj" -ge 7 ] 2>/dev/null; then ok "kernel $KERNEL"
-else die "kernel $KERNEL is too old: the B70 needs the xe driver of Linux 7.0 or newer (Ubuntu 26.04 ships 7.0). Update the kernel and run again."; fi
+else die "kernel $KERNEL is too old: Arc Pro B70 / B65 / B60 need the xe driver of Linux 7.0 or newer (Ubuntu 26.04 ships 7.0). Update the kernel and run again."; fi
 # cards
 detect_cards
 NC=${#CARD_ADDR[@]}
 if [ "$NC" = 0 ]; then
-  [ "$SMALL_CARDS" = 0 ] || info "$SMALL_CARDS Arc Pro B60 (24 GB) found: this model needs the 32 GB cards, they are not used."
-  die "no Arc Pro B70 / B65 (32 GB) card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -i e223)."
+  die "no Arc Pro B70 / B65 / B60 card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -iE 'e223|e222|e211')."
 fi
 ok "cards: $NC found"
 for i in "${!CARD_ADDR[@]}"; do
   cw=${CARD_WIDTH[$i]%%/*}; rest=${CARD_WIDTH[$i]#*/}; mw=${rest%% *}; sp=${rest#* }
   info "card $i: ${CARD_NAME[$i]}  at ${CARD_ADDR[$i]}  slot link x$cw (up to x$mw, $sp)  driver ${CARD_DRV[$i]}"
 done
-[ "$SMALL_CARDS" = 0 ] || info "also found $SMALL_CARDS Arc Pro B60 (24 GB): not used (the model needs 32 GB cards)."
 [ "$OTHER_INTEL" = 0 ] || info "also found $OTHER_INTEL other Intel graphics device(s) (for example the CPU's): not used."
 ALL_ADDR=("${CARD_ADDR[@]}")
 POS=(); for ((i = 0; i < NC; i++)); do POS[$i]=$i; done   # each card's place among all the cards found (PCI order)
@@ -488,7 +500,7 @@ if [ "${#PCI_LIST[@]}" -gt 0 ]; then
   sel=()
   for a in "${PCI_LIST[@]}"; do
     j=; for i in "${!ALL_ADDR[@]}"; do [ "${ALL_ADDR[$i]}" = "$a" ] && j=$i; done
-    [ -n "$j" ] || die "--pci $a: no Arc Pro B70 / B65 at that address (the cards found are listed above; lspci -D | grep -i e223)."
+    [ -n "$j" ] || die "--pci $a: no Arc Pro B70 / B65 / B60 at that address (the cards found are listed above; lspci -D | grep -iE 'e223|e222|e211')."
     sel+=("$j")
   done
   pick() { local -n arr=$1; local out=() k; for k in "${sel[@]}"; do out+=("${arr[$k]}"); done; arr=("${out[@]}"); }
@@ -518,6 +530,19 @@ elif [ "$NC" -gt 8 ]; then
   USE_CARDS=8; warn "$NC cards found; using the first 8 (the layout is only thought through up to 8). Use --cards N to use more; not measured."
 fi
 [ "$USE_CARDS" -le 16 ] || die "--cards up to 16 only."
+N_B70=0 N_B65=0 N_B60=0
+for ((i = 0; i < USE_CARDS; i++)); do
+  case ${CARD_DEV[$i]} in e223) N_B70=$((N_B70+1)) ;; e222) N_B65=$((N_B65+1)) ;; e211) N_B60=$((N_B60+1)) ;; esac
+done
+if [ "$N_B60" -gt 0 ]; then
+  info "Arc Pro B60 (24 GB): smaller KV pool than a 32 GB card, and fewer hot experts fit on a 1-card copy (on 2 cards all 4-bit experts fit). Measured 4-bit speeds (tester reports): 1x B60 201 tok/s 1 user (273 total at 16), 2x B60 332 tok/s 1 user."
+fi
+if [ "$N_B65" -gt 0 ]; then
+  info "Arc Pro B65 (32 GB): 20 Xe cores (32 GB VRAM). Measured 4-bit speeds (tester report, issue #2): 1x B65 263 tok/s 1 user, 2x B65 328 tok/s 1 user (931 total at 16)."
+fi
+if [ "$N_B60" -gt 0 ] && [ $((N_B70 + N_B65)) -gt 0 ]; then
+  warn "mixed 24 GB (B60) and 32 GB (B70/B65) cards selected: a 2-card copy is bounded by its smaller card. Use --pci to pick matching cards."
+fi
 if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ] || [ $((USE_CARDS % 2)) = 1 ]; }; then
   warn "8-bit on one card per copy: about 142 tok/s for one user and 183 tok/s together for 4 users (measured on one Arc Pro B70; 16 users not measured). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
 fi
@@ -1004,7 +1029,7 @@ else info "KV spill: at most $SPILL GiB per copy under $BLINE_HOME/spill (BLINE_
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
 FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$FRONT; fi
 # Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
-# PCI positions when another Intel GPU (the CPU's, a B60) is seen by Level Zero too.
+# PCI positions when another Intel GPU (for example the CPU's) is seen by Level Zero too.
 probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MASK only (Level Zero numbers) or on all
   if [ -n "${BLINE_PROBE_CMD:-}" ]; then
     ( if [ -n "${1:-}" ]; then export ZE_AFFINITY_MASK=$1; else unset ZE_AFFINITY_MASK; fi; eval "$BLINE_PROBE_CMD" ) 2>&1 || true

@@ -2,7 +2,7 @@
 
 <sub>Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).</sub>
 
-`scripts/install.sh` takes an Ubuntu 26.04 machine with 1 or more Arc Pro B70 / B65 cards (32 GB) to a running
+`scripts/install.sh` takes an Ubuntu 26.04 machine with 1 or more Arc Pro B70 / B65 (32 GB) or B60 (24 GB) cards to a running
 Qwen4-35B-A3B with an OpenAI API, in one command. It is the [cookbook](b70-cookbook.md) path, scripted: it calls the same
 `scripts/b70/` scripts and adds nothing of its own to the engine.
 
@@ -47,7 +47,7 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 
 | # | Step | What it does | Needs |
 |---|---|---|---|
-| 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, disk (a download that stopped half way counts what it has), Docker or host mode, free cards (no other program has their render node open), other GPU programs on the machine (a `xenithium-server` B-Line did not start, or any program with another card open: a stop unless `--share-host`), free ports. Every miss gets a plain explanation. | nothing changed |
+| 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`, B60 `e211`; 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, memlock hard limit (warns if under 24 GiB so the 21 GB PLE table can be `mlock`ed), disk (a download that stopped half way counts what it has), Docker or host mode, free cards (no other program has their render node open), other GPU programs on the machine (a `xenithium-server` B-Line did not start, or any program with another card open: a stop unless `--share-host`), free ports. Every miss gets a plain explanation. | nothing changed |
 | 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout, or the folder `XEN_ONEAPI` names: an umbrella folder, or a conda / pip environment with `bin/icpx` and `lib/`); oneDNN's library and its headers are checked too (a conda environment often has `libdnnl.so` without the headers: point `XEN_DNNL_ROOT` at a oneDNN 3.13 install). If oneAPI is missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
 | 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `8c9e28b` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
@@ -154,7 +154,7 @@ scripts/install.sh --pci c3:00.0,cf:00.0 --share-host              # later, with
 ```
 
 - `--pci` takes exactly the cards named, in that order (pairs for 2-card copies are made in that order). Their Level
-  Zero numbers are guessed from their place among the B70 / B65 cards in PCI order and checked with
+  Zero numbers are guessed from their place among the B70 / B65 / B60 cards in PCI order and checked with
   `xenithium-probe devices` run with `ZE_AFFINITY_MASK` set to the guess, so the probe does not open the other cards.
   Only when the guess is wrong (another Intel GPU is seen by Level Zero too) does it ask about every card. With `--pci`
   or `--share-host` the numbers are never left at the guess: when the probe cannot tell (no probe, or no PCI addresses
@@ -171,7 +171,7 @@ scripts/install.sh --pci c3:00.0,cf:00.0 --share-host              # later, with
 ## How the cards are used
 
 The layout pairs cards in PCI order. Before it starts anything, the installer asks `xenithium-probe` for the Level Zero
-number of each card (flat hierarchy), matched by PCI address: another Intel GPU (the CPU's, a B60) can come first in
+number of each card (flat hierarchy), matched by PCI address: another Intel GPU (such as the CPU's) can come first in
 Level Zero, and then the numbers differ from the PCI positions. A card Level Zero does not see stops the install.
 Copies never share memory and there is no card-to-card traffic between copies; inside a 2-card copy the engine runs its
 usual 2-card tensor parallel. Each copy has its own card mask (`ZE_AFFINITY_MASK`, set by `serve-1card.sh` /
@@ -294,7 +294,7 @@ stops there and removes nothing, so `bline-ctl.sh` can still find and stop it. T
 ## Not covered
 
 Docker mode (use the README's compose path), ModelScope downloads, other models (this installer is for Qwen4-35B-A3B on the
-Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more than 8 cards that we have measured.
+Arc Pro B70 / B65 / B60), distributions without `dpkg-deb`, and any layout of more than 8 cards that we have measured.
 
 ## Tests
 
@@ -302,6 +302,6 @@ Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more tha
 restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
 `--pci`, busy cards and other programs with and without `--share-host`, card numbers never guessed with `--pci` /
 `--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI, and
-`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag) and
+`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag; 1-card and 2-card Arc Pro B60 / B65 runs and memlock checks) and
 `python3 -I tests/install/test-router.py` (the router against fake backends).
 They run on any Linux host: no GPU, no downloads, no sudo.

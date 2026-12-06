@@ -4,7 +4,8 @@
 # make-fake-machine.sh DIR N [RAM_GB]: a fake machine for scripts/install.sh tests: a PCI tree with N Arc Pro B70 cards
 # (and one integrated GPU), os-release, meminfo, fake oneAPI, fake docker, hf and compile tools on bin/, and fake b70
 # scripts that only log their calls (DIR/calls.log) and start fake-backend.py as the "server". Nothing real runs; no GPU.
-# Options (env): CUR_W=N (link width), SWITCHED=1 (cards behind their own switch), EXTRA_B60=1, CLOCKS=1 (drm clock files;
+# Options (env): CARD_DEV_ID=0xe223|0xe222|0xe211 (card PCI device id; default B70 0xe223), CUR_W=N (link width),
+# SWITCHED=1 (cards behind their own switch), EXTRA_B60=1 (add one B60 at 0000:20:00.0), CLOCKS=1 (drm clock files;
 # drm card numbers in reverse PCI order, as real machines do), RENDER=1 (each card's drm/renderD<128+n> in the PCI tree
 # and a plain file DIR/dev/dri/renderD<128+n> standing in for the device node: install.sh with BLINE_DEV_DRI=DIR/dev/dri).
 set -euo pipefail
@@ -20,7 +21,7 @@ dev() {  # addr vendor device class driver cur max
   echo "${6:-16}" > "$p/current_link_width"; echo "${7:-16}" > "$p/max_link_width"; echo "16.0 GT/s PCIe" > "$p/current_link_speed"
 }
 dev 0000:00:02.0 0x8086 0x7d55 0x030000 "" 0 0
-for i in $(seq 0 $((N-1))); do dev "0000:$(printf '%02x' $((3+i))):00.0" 0x8086 0xe223 0x030000 xe "${CUR_W:-16}" 16; done
+for i in $(seq 0 $((N-1))); do dev "0000:$(printf '%02x' $((3+i))):00.0" 0x8086 "${CARD_DEV_ID:-0xe223}" 0x030000 xe "${CUR_W:-16}" 16; done
 if [ -n "${SWITCHED:-}" ]; then   # cards behind their own PCIe switch: the card reports x1 2.5 GT/s, the root port the slot link
   for i in $(seq 0 $((N-1))); do
     ad="0000:$(printf '%02x' $((3+i))):00.0"; root=$D/sys/devices/pci0000:00/0000:00:$(printf '%02x' $((1+i))).0

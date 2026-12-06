@@ -510,7 +510,7 @@ repository. In this image, "16 users at once" counts every row the same way: tot
   trip to int8-v4 KV, off by default, not measured yet.
 - **Tests:** a few bit-exact GPU checks at Qwen4 sizes fail in the `moe` and `gdn` gates while their error-bound
   checks pass; one upstream-size `gdn` test hit a device loss on our cards (serving never did).
-- **Not tested:** other hosts and CPUs, Arc Pro B60 / B65, the Docker image, more than 16 slots.
+- **Not tested by us:** other hosts and CPUs, Arc Pro B60 / B65, the Docker image, more than 16 slots. (Independent testers have replicated on 1x and 2x B60, 1x and 2x B65, Ubuntu 24.04.5, Proxmox VM, and the Docker image; see [README Replications](../README.md#replications).)
 
 ## Credit and licence
 

@@ -113,8 +113,8 @@ CUR_W=4 machine badw 2; inst --dry-run
 chk "slot x4 is explained" has "runs at x4"
 SWITCHED=1 machine sw 2; inst --dry-run --port $BP
 chk "card behind its own switch: slot link read at the root port (x8 16 GT/s), no false x1 warning" bash -c "grep -q 'slot link x8 (up to x8, 16.0 GT/s PCIe)' <<<\"\$1\" && ! grep -q 'runs at x1' <<<\"\$1\"" _ "$OUT"
-EXTRA_B60=1 machine bad60 1; inst --dry-run --port $BP
-chk "a 24 GB Arc Pro B60 is found, named and not used" bash -c "grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc Pro B60 (24 GB)' <<<\"\$1\"" _ "$OUT"
+EXTRA_B60=1 machine mix60 1; inst --dry-run --port $BP
+chk "mixed B70 + 24 GB Arc Pro B60: both accepted with B60 note and mixed-card warning" bash -c "[ $RC = 0 ] && grep -q 'cards: 2 found' <<<\"\$1\" && grep -q 'Arc Pro B60 (24 GB)' <<<\"\$1\" && grep -q 'smaller KV pool' <<<\"\$1\" && grep -q 'mixed 24 GB (B60) and 32 GB' <<<\"\$1\"" _ "$OUT"
 machine busy 1; ( python3 -I -m http.server $BP --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > "$W/busy.pid" )
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$BP") 2>/dev/null && break; sleep 0.1; done; inst --dry-run --port $BP
 chk "busy port stops" bash -c "[ $RC != 0 ] && grep -q \"port $BP is already in use\" <<<\"\$1\"" _ "$OUT"; kill "$(cat "$W/busy.pid")" 2>/dev/null; rm -f "$W/busy.pid"
@@ -352,7 +352,7 @@ chk "--pci: exactly the cards given, in that order (PCI places 2,0: one 2-card c
 inst --dry-run --port $BP --pci 06:00.0,04:00.0 --copies-of 1
 chk "--pci --copies-of 1: two 1-card copies on the given cards behind the router" bash -c "grep -q 'copy1: card(s) 3  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --port $BP --pci 09:00.0
-chk "--pci with an address that is not a B70 / B65: stops, names it" bash -c "[ $RC != 0 ] && grep -q -- '--pci 0000:09:00.0: no Arc Pro B70 / B65 at that address' <<<\"\$1\"" _ "$OUT"
+chk "--pci with an address that is not a B70 / B65 / B60: stops, names it" bash -c "[ $RC != 0 ] && grep -q -- '--pci 0000:09:00.0: no Arc Pro B70 / B65 / B60 at that address' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --pci c3
 chk "--pci with something that is not a PCI address: refused" bash -c "[ $RC = 2 ] && grep -q 'is not a PCI address' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --pci 03:00.0,03:00.0
@@ -665,6 +665,31 @@ chk "low RLIMIT_MEMLOCK hard limit warns plainly without stopping" bash -c "[ $R
 mkdir -p "$D/home/.bline"; printf 'repo=%s\n' "$RR" > "$D/home/.bline/layout"
 UNIT_OUT=$(BLINE_HOME="$D/home/.bline" "$RR/scripts/bline-ctl.sh" unit 2>&1)
 chk "bline-ctl unit sets LimitMEMLOCK=infinity" bash -c "grep -qx 'LimitMEMLOCK=infinity' <<<\"\$1\"" _ "$UNIT_OUT"
+
+echo "== Arc Pro B60 (24 GB) and B65 (32 GB)"
+CARD_DEV_ID=0xe211 machine b60_1 1
+inst --dry-run --port $BP
+chk "1x B60 dry-run: exit 0, accepted as Arc Pro B60 (24 GB), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc Pro B60 (24 GB)' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "1x B60 dry-run: plain note (smaller KV pool, fewer hot experts) and measured speeds (201 / 273 / 332)" bash -c "grep -q 'smaller KV pool' <<<\"\$1\" && grep -q 'fewer hot experts' <<<\"\$1\" && grep -q '1x B60 201 tok/s' <<<\"\$1\" && grep -q '2x B60 332 tok/s' <<<\"\$1\" && grep -q '1 user 201 tok/s; 16 users together 273 tok/s' <<<\"\$1\" && grep -q 'serve-1card.sh --api-key-file KEY' <<<\"\$1\"" _ "$OUT"
+inst --yes --port $((BP+130))
+chk "1x B60 real run: serves with serve-1card CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+130)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+
+CARD_DEV_ID=0xe211 machine b60_2 2
+inst --dry-run --port $BP
+chk "2x B60 dry-run: exit 0, one 2-card copy, measured speed (332), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 2 found' <<<\"\$1\" && grep -q 'copy1: card(s) 0,1  port $BP' <<<\"\$1\" && grep -q 'serve-2card.sh --api-key-file KEY' <<<\"\$1\" && grep -q '1 user 332 tok/s' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+inst --dry-run --port $BP --copies-of 1
+chk "2x B60 --copies-of 1 dry-run: two 1-card copies behind router" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
+inst --yes --port $((BP+132))
+chk "2x B60 real run: serves with serve-2card CARDS=0,1, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+
+CARD_DEV_ID=0xe222 machine b65_1 1
+inst --dry-run --port $BP
+chk "1x B65 dry-run: accepted with B65 note and measured speed (263)" bash -c "[ $RC = 0 ] && grep -q 'Arc Pro B65 (32 GB)' <<<\"\$1\" && grep -q '1 user 263 tok/s' <<<\"\$1\"" _ "$OUT"
+CARD_DEV_ID=0xe222 machine b65_2 2
+inst --dry-run --port $BP
+chk "2x B65 dry-run: accepted with B65 note and measured speeds (328 / 931)" bash -c "[ $RC = 0 ] && grep -q 'Arc Pro B65 (32 GB)' <<<\"\$1\" && grep -q '1 user 328 tok/s; 16 users together 931 tok/s' <<<\"\$1\"" _ "$OUT"
 
 echo
 echo "$PASS passed, $FAIL failed"

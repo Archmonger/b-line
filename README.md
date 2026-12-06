@@ -120,7 +120,7 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 
 ## 🚀 Quick Start
 
-**Qwen4-35B-A3B on Arc Pro B70 / B65 (this port): one command.** On Ubuntu 26.04 with 1 or more 32 GB cards:
+**Qwen4-35B-A3B on Arc Pro B70 / B65 / B60 (this port): one command.** On Ubuntu 26.04 with 1 or more cards (32 GB B70 / B65, or 24 GB B60 with a smaller KV pool and fewer hot experts on 1 card):
 
 ```bash
 scripts/install.sh --dry-run     # shows every step, changes nothing
