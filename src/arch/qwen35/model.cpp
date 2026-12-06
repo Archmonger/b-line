@@ -1409,7 +1409,7 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
       last = q.ext_oneapi_submit_barrier({e});
     }
     if (save) {
-      r.saved[c] = snap_q_[c]->memcpy(r.host[c], stage, bytes, {last, r.read[c]});
+      r.saved[c] = snap_q_[c]->memcpy(r.host[c], stage, bytes, {last, r.read[c], r.saved[c]});
       snap_stage_ev_[c][k] = r.saved[c];
     } else {
       snap_stage_ev_[c][k] = last;
@@ -1433,8 +1433,20 @@ int Model::snap_save(int slot) {
     id = static_cast<int>(snaps_.size()) - 1;
   }
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  if (r.host.empty())
+  for (sycl::event &e : r.saved) {
+    e.wait_and_throw();
+    e = sycl::event{};
+  }
+  for (sycl::event &e : r.read) {
+    e.wait_and_throw();
+    e = sycl::event{};
+  }
+  if (r.host.empty()) {
+    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+    for (auto &q : snap_q_)
+      if (q) q->wait();
     for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
+  }
   r.pos = sq.pos;
   r.qsa_owner=-1;
   if(qsa_resident_snapshots() && trained_qsa3_ && sq.pos>0 && sq.pos%k::kQsaPage==0 &&
@@ -1451,6 +1463,11 @@ int Model::snap_save(int slot) {
 
 int Model::snap_prepin(int n) {
   int done = 0;
+  if (n > 0 && static_cast<int>(snaps_.size()) < snap_cap_) {
+    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+    for (auto &q : snap_q_)
+      if (q) q->wait();
+  }
   while (done < n && static_cast<int>(snaps_.size()) < snap_cap_) {
     snaps_.emplace_back();  // unused: snap_save / snap_take pick it before growing the store
     SnapRec &r = snaps_.back();
@@ -1470,7 +1487,16 @@ void Model::snap_sync() {
 
 void Model::snap_free(int id) {
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen35 model: no such snapshot");
-  snaps_[static_cast<size_t>(id)].used = false;  // the host buffers stay for the next one (a later copy queues behind the last)
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  r.used = false;  // wait on any queued save/restore copy before returning so r.host cannot be reused/unpinned mid-DMA
+  for (sycl::event &e : r.saved) {
+    e.wait_and_throw();
+    e = sycl::event{};
+  }
+  for (sycl::event &e : r.read) {
+    e.wait_and_throw();
+    e = sycl::event{};
+  }
 }
 
 void Model::snap_restore(int slot, int id) {
@@ -2784,8 +2810,20 @@ int Model::snap_take() {
     id = static_cast<int>(snaps_.size()) - 1;
   }
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  if (r.host.empty())
+  for (sycl::event &e : r.saved) {
+    e.wait_and_throw();
+    e = sycl::event{};
+  }
+  for (sycl::event &e : r.read) {
+    e.wait_and_throw();
+    e = sycl::event{};
+  }
+  if (r.host.empty()) {
+    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+    for (auto &q : snap_q_)
+      if (q) q->wait();
     for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
+  }
   r.pos = capt_.pos;
   // In-chunk capture: the call started covered (keys appended from its first row), so every complete
   // group below the page-aligned capture position is resident in the capturing slot.

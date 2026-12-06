@@ -542,7 +542,7 @@ class FakeModel final : public core::StepModel {
   // was written from the token the call starts with.
   int snap_cap = 0;
   bool live_ok = true;
-  int restores = 0, forks = 0, resumes = 0, saves = 0;
+  int restores = 0, forks = 0, resumes = 0, saves = 0, snap_frees = 0;
   struct FSnap {
     int slot = -1;
     std::vector<int32_t> hist;
@@ -589,7 +589,10 @@ class FakeModel final : public core::StepModel {
   }
   void snap_free(int id) override {
     if (id < 0 || id >= static_cast<int>(fsnaps.size()) || !fsnaps[static_cast<size_t>(id)].used) ++errors;
-    else fsnaps[static_cast<size_t>(id)].used = false;
+    else {
+      fsnaps[static_cast<size_t>(id)].used = false;
+      ++snap_frees;
+    }
   }
   bool rows_match(int s, const std::vector<int32_t> &h) {
     const auto &r = rows_of(s);
@@ -5768,6 +5771,74 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// Snapshot eviction & reuse under concurrent KV-pool pressure, preemption, and split-prefill aborts:
+// verifies BatchEngine frees snapshots cleanly before reusing ids and emits exact greedy outputs.
+void test_snap_evict_under_load() {
+  FakeModel fm(4, 256, 16, kVocab);
+  fm.snap_cap = 3;
+  fm.pool_pages = 16;   // 128 tokens total across 4 slots -> forces evictions & preemptions
+  fm.split_layers = 8;  // split prefills -> exercises prefill_abort + pc_free_snaps together
+  fm.part_us = 200;
+  core::BatchConfig bc;
+  bc.model.name = "fake";
+  bc.log_interval_s = 0;
+  bc.prefix_cache = true;
+  bc.prefix_min_tokens = 16;
+  bc.prefill_part_ms = 0.05;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 4;
+  // Shared prefix with diverging tails across 12 overlapping requests -> forces > snap_cap saves + evictions + preemptions
+  std::vector<int32_t> base = prompt_of(7, 32);
+  std::vector<std::vector<int32_t>> prompts;
+  for (int i = 0; i < 12; ++i) {
+    std::vector<int32_t> pr = base;
+    auto tail = prompt_of(100 + i * 7, 24 + (i % 3) * 8);
+    pr.insert(pr.end(), tail.begin(), tail.end());
+    prompts.push_back(std::move(pr));
+  }
+  for (int i = 0; i < 12; ++i) {
+    e.submit(static_cast<uint64_t>(i + 1), prompts[static_cast<size_t>(i)], p);
+    if (i == 3 || i == 7) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      e.cancel(static_cast<uint64_t>(i + 1));  // mid-prefill cancel
+    }
+  }
+  expect(c.wait(12, 30), "snap evict under load: all 12 requests complete or cancel");
+  e.stop();
+  int ok_greedy = 0, completed = 0;
+  auto greedy_want = [&](const std::vector<int32_t> &pr, int n) {
+    std::vector<int32_t> h = pr, out;
+    for (int k = 0; k < n; ++k) {
+      const int32_t t = fm.pick_after(h);
+      out.push_back(t);
+      h.push_back(t);
+    }
+    return out;
+  };
+  for (int i = 0; i < 12; ++i) {
+    const uint64_t id = static_cast<uint64_t>(i + 1);
+    const auto fin = c.fin[id];
+    if (fin == core::Finish::cancelled) continue;
+    ++completed;
+    const auto want = greedy_want(prompts[static_cast<size_t>(i)], p.max_tokens);
+    if (fin == core::Finish::length && c.toks[id] == want) ++ok_greedy;
+  }
+  expect(fm.errors == 0 && fm.snap_errors == 0 && fm.kv_misses == 0,
+         "snap evict under load: zero model/snap/KV errors (errors=" + std::to_string(fm.errors) +
+             ", snap_errors=" + std::to_string(fm.snap_errors) + ", kv_misses=" + std::to_string(fm.kv_misses) + ")");
+  expect(fm.saves > fm.snap_cap && fm.snap_frees > 0,
+         "snap evict under load: snapshots saved past cap and evicted (saves=" + std::to_string(fm.saves) +
+             ", frees=" + std::to_string(fm.snap_frees) + ", cap=" + std::to_string(fm.snap_cap) + ")");
+  expect(completed >= 10 && ok_greedy == completed,
+         "snap evict under load: every non-cancelled request matches greedy reference (" + std::to_string(ok_greedy) + "/" +
+             std::to_string(completed) + ")");
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -5786,6 +5857,7 @@ int main() {
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
+  test_snap_evict_under_load();
   test_prefill_fit();
   test_spill_engine();
   test_warm_up();

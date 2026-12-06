@@ -289,6 +289,14 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     return false;
   }
   SnapRec r;  // a record of its own: the live snapshot ids are the prefix cache's, and this state comes from disk
+  ScopeExit release_snap{[&] {
+    snap_wait(r, false);  // every queued copy out of r.host[i] completes before unpinning/releasing, even on unwind
+    for (int i = 0; i < nc_; ++i)
+      if (r.host[i]) {
+        fab_.release(r.host[i]);
+        r.host[i] = nullptr;
+      }
+  }};
   r.pos = m.pos;
   r.rope_delta = mrope_unpack_tier(m.aux[0]);
   r.mrope_d = mrope_unpack_d(m.aux[0]);
@@ -302,25 +310,13 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     r.host[c] = try_alloc_host(fab_, std::max<size_t>(n, 4096));
     if (!r.host[c] || in.read(r.host[c], n) != n) {
       in.close();
-      for (int i = 0; i < nc_; ++i)
-        if (r.host[i]) fab_.release(r.host[i]);
       return false;
     }
   }
-  if (!in.finish(&e)) {  // a torn or rotted record: dropped, and the sequence prefills cold
-    for (int i = 0; i < nc_; ++i)
-      if (r.host[i]) fab_.release(r.host[i]);
-    return false;
-  }
-  if (kv_held_tokens(slot) < r.pos) {  // the caller's reservation does not cover the record's positions: a miss, not a throw
-    for (int i = 0; i < nc_; ++i)
-      if (r.host[i]) fab_.release(r.host[i]);
-    return false;
-  }
+  if (!in.finish(&e)) return false;  // a torn or rotted record: dropped, and the sequence prefills cold
+  if (kv_held_tokens(slot) < r.pos) return false;  // the caller's reservation does not cover the record's positions: a miss, not a throw
   snap_apply(slot, r);  // the same application snap_restore does, from this record's buffers
-  snap_sync();         // the copies out of the record's buffers are done before they are freed
-  for (int i = 0; i < nc_; ++i)
-    if (r.host[i]) fab_.release(r.host[i]);
+  snap_wait(r);         // the copies out of the record's buffers are done before they are freed
   return true;
 }
 

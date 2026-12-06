@@ -8,11 +8,12 @@
 // snapshot (every QSA layer's K / V / scales / compressed keys and the drafter's) into the destination's pages with
 // kernels:kv_copy_pages, then restores.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
-#include <cstdio>
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "model_internal.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
@@ -52,21 +53,45 @@ size_t Model::snap_bytes(int c) const {
   return b;
 }
 
+void Model::snap_wait(SnapRec &r, bool throw_err) {
+  for (int c = 0; c < nc_; ++c) {
+    if (!r.ev_valid[c]) continue;
+    r.ev_valid[c] = false;
+    sycl::event e = std::move(r.ev[c]);
+    r.ev[c] = sycl::event{};
+    if (throw_err) {
+      e.wait_and_throw();
+    } else {
+      try {
+        e.wait();
+      } catch (...) {
+      }
+    }
+  }
+}
+
 void Model::snap_copy(int slot, SnapRec &r, bool save) {
+  if (save) snap_wait(r);  // never overwrite r.host[c] while a prior save/restore copy is still queued
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     char *stage = static_cast<char *>(snap_stage_[c]);
     const auto pieces = snap_pieces(c, slot);
     size_t total = 0;
     for (const auto &p : pieces) total += p.second;
-    if (!save) q.memcpy(stage, r.host[c], total);
+    if (!save) {
+      r.ev[c] = q.memcpy(stage, r.host[c], total);
+      r.ev_valid[c] = true;
+    }
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
       if (save) q.memcpy(stage + off, dev, n);
       else q.memcpy(dev, stage + off, n);
       off += n;
     }
-    if (save) q.memcpy(r.host[c], stage, total);
+    if (save) {
+      r.ev[c] = q.memcpy(r.host[c], stage, total);
+      r.ev_valid[c] = true;
+    }
   }
 }
 
@@ -85,8 +110,16 @@ int Model::snap_save(int slot) {
     id = static_cast<int>(snaps_.size()) - 1;
   }
   SnapRec &r = snaps_[static_cast<size_t>(id)];
+  snap_wait(r);  // ensure any queued copy touching r.host[c] has finished before reusing the slot
+  bool need_alloc = false;
   for (int c = 0; c < nc_; ++c)
-    if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
+    if (!r.host[c]) need_alloc = true;
+  if (need_alloc) {
+    // Avoid runtime zeMemAllocHost / VM_BIND racing active compute-queue DMA if caller bypassed snap_prepin.
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    for (int c = 0; c < nc_; ++c)
+      if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
+  }
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
   r.mrope_d = sq.mrope_d;
@@ -101,6 +134,10 @@ int Model::snap_save(int slot) {
 
 int Model::snap_prepin(int n) {
   int done = 0;
+  if (n > 0 && static_cast<int>(snaps_.size()) < snap_cap_) {
+    // Drain compute queues before host USM pinning (no-op at startup; prevents mid-flight VM_BIND if called later).
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  }
   while (done < n && static_cast<int>(snaps_.size()) < snap_cap_) {
     snaps_.emplace_back();  // unused: snap_save picks it before growing the store
     for (int c = 0; c < nc_; ++c) snaps_.back().host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
@@ -114,11 +151,19 @@ int Model::snap_prepin(int n) {
 void Model::snap_sync() {
   drafter_ctx_flush();
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  for (auto &r : snaps_)
+    for (int c = 0; c < nc_; ++c) {
+      r.ev[c] = sycl::event{};
+      r.ev_valid[c] = false;
+    }
 }
 
 void Model::snap_free(int id) {
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
-  snaps_[static_cast<size_t>(id)].used = false;  // the host buffers stay; a later copy queues behind the last (in order)
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  r.used = false;
+  // Wait on this snapshot's last GPU copy event before returning so eviction never leaves a queued copy touching r.host[c].
+  snap_wait(r);
 }
 
 void Model::snap_apply(int slot, SnapRec &r) {

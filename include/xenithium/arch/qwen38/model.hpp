@@ -1191,12 +1191,16 @@ class Model {
     kernels::PleContext ple;
     bool used = false;
     void *host[kMaxCards] = {};
+    // Last GPU copy touching host[c] (save D2H or restore H2D); snap_free / reuse / release wait on these.
+    sycl::event ev[kMaxCards];
+    bool ev_valid[kMaxCards] = {};
   };
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+  void snap_wait(SnapRec &r, bool throw_err = true);
   void snap_copy(int slot, SnapRec &r, bool save);
   // The body of snap_restore: the record's bytes onto the slot and its host state applied. spill_load_snapshot uses it
   // with a record read from NVMe, snap_restore with one of snaps_.
