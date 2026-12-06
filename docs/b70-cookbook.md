@@ -151,10 +151,11 @@ SRC=~/models-src/Qwen4-35B-A3B OUT=~/models/qwen4-35b-a3b-w4 scripts/b70/bake.sh
 Why these formats, and what we measured against them (group-16 GPTQ, Sergio's XeBit4, BF16 trunk): see
 [qwen4-quant.md](qwen4-quant.md).
 
-**Optional: 8-bit experts** (`BITS=8 ... scripts/b70/bake.sh`, default `OUT=~/models/qwen4-35b-a3b-w8`): experts int8
-per output row, closer to the BF16 model on our CPU check (KL 0.016 against 0.061, same top token 96.0 % against
-91.6 %), two cards only, about half the KV room, an estimated 12-23 % slower decode. Built, not yet measured on cards:
-see [qwen4-quant.md, Q8 experts option](qwen4-quant.md#q8-experts-option).
+**Optional: 8-bit experts** (`BITS=8 ... scripts/b70/bake.sh`, default `OUT=~/models/qwen4-35b-a3b-w8`, or the
+pre-baked [nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8)): experts
+int8 per output row, closer to the BF16 model (on the cards KL 0.0272 against 0.0445, same top token 94.5-94.8 % against
+92.0 %), two cards only, about half the KV room (1,853,568 tokens), 364 against 424 tok/s for 1 user in the same
+session. Measured on cards 5 Dec 2026: see [qwen4-quant.md, Q8 experts option](qwen4-quant.md#q8-experts-option).
 
 The steps took about 2.5 minutes, about 4 minutes wall clock in all (NVMe disks). The output folder also gets the
 model's `LICENSE`, `README.md` and tokenizer files.
@@ -487,8 +488,8 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 
 - **One or two cards only.** Four cards are refused at load (the attention kernel is built for 8 query heads per KV
   head on 1 or 2 cards). `--step-rows 64` needs four cards.
-- **Plain round-to-nearest 4-bit experts.** No calibrated quantization yet. An 8-bit-experts option is built but not yet
-  measured on cards ([qwen4-quant.md](qwen4-quant.md#q8-experts-option)); it needs two cards.
+- **Plain round-to-nearest 4-bit experts.** No calibrated quantization yet. The 8-bit-experts option (also round to
+  nearest) is closer to BF16 ([qwen4-quant.md](qwen4-quant.md#q8-experts-option)); it needs two cards.
 - **Long prompts are read one at a time.** A 262K-token prompt holds the prompts behind it for about 39 s (measured
   without the prompt-read switches); a 1M prompt takes about 3 minutes to the first token with them, 5 without.
 - **The prompt-read switches cost KV cache** (8,192-row chunks): on 2 cards 12 chats of 262K fit at once instead of 15

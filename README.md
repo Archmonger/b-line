@@ -36,6 +36,31 @@ included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). 
 
 The full proof image, with the greedy rows, min-max ranges and the one-card evidence: [proof/proof.png](proof/proof.png).
 
+### 8-bit experts (`--bits 8`)
+
+An optional build with the routed experts in int8 (one scale per output row, bf16 activations) instead of 4-bit:
+answers closer to the BF16 model, at some speed and half the KV room. It needs 2 cards. The pre-baked files:
+[nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8) (about 60 GB).
+
+```bash
+scripts/install.sh --bits 8
+```
+
+Measured on our box: 2 x Arc Pro B70, 5 Dec 2026, both builds in one session while other servers ran on the box's
+other cards (so the 4-bit speeds are below the table above).
+
+| | 4-bit | 8-bit |
+|---|---:|---:|
+| 1 user | 424 tok/s | 364 tok/s |
+| 4 users at once, total | 675 tok/s | 595 tok/s |
+| 16 users at once, total | 839 tok/s | 801 tok/s |
+| KL to the BF16 model (lower is closer) | 0.0445 | 0.0272 |
+| Same top token as the BF16 model | 92.0 % | 94.5-94.8 % |
+| Question bank / coding set | 253 / 315, 87 / 108 | 253 / 315, 86 / 108 |
+| KV room on 2 cards | 3,406,656 tokens | 1,853,568 tokens |
+
+Details: [docs/qwen4-quant.md](docs/qwen4-quant.md#q8-experts-option) and [docs/install.md](docs/install.md).
+
 ### Replications
 
 Two people have re-run this port on their own machines. The numbers are theirs, from their own runs, as posted in
@@ -97,6 +122,7 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 scripts/install.sh --dry-run     # shows every step, changes nothing
 scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked), serve;
                                  # asks before downloads and sudo. --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
+scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy; ~60 GB download, sha256 checked)
 ```
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a

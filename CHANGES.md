@@ -135,11 +135,11 @@ numbers.
 - `scripts/oneapi-env.sh`: a component-layout oneAPI with neither the umbrella folder nor `setvars.sh` is found through
   `compiler/2026.2*` / `compiler/latest` (and `dnnl/...`).
 
-## 8-bit experts option (int8 rows, W8A16; built, not yet measured on cards)
+## 8-bit experts option (int8 rows, W8A16)
 
 A second routed-expert format for Qwen4-35B-A3B: int8 with one symmetric fp32 scale per output row (the trunk's own
-load-time rule, `quantize_i8_rows`), bf16 activations. Off unless you bake it; the live int4 build is unchanged.
-Details, CPU quality numbers and estimates: `docs/qwen4-quant.md` ("Q8 experts option").
+load-time rule, `quantize_i8_rows`), bf16 activations. Off unless you bake or download it (`scripts/install.sh --bits
+8`); the live int4 build is unchanged. Details, CPU and card numbers: `docs/qwen4-quant.md` ("Q8 experts option").
 
 - Bake: `xenithium-bake rtn --bits 8` (per expert `weight` I8 + `weight_scale` F32, file metadata
   `xenithium_expert_format w8r1`), `assemble --expert-bits 8` (the `quantization_config`: `bits 8`, `group_size -1`,
@@ -159,19 +159,19 @@ Details, CPU quality numbers and estimates: `docs/qwen4-quant.md` ("Q8 experts o
   unless `XEN_W8_ONE_CARD=1`; four cards, `--moe-cpu`, the MTP drafter refused. Presets `qwen4-35b-a3b-w8.env` /
   `.tp2.env`; `serve-2card.sh` takes an int8 bake, `serve-1card.sh` refuses it.
 - Tests: host `moe-w8-host` (new), `qwen4-host` and `quant-host` extended; GPU `moe` W8 sections (bit-exact against
-  `dense_gemm` int8 and exact sums, prefill against decode). First card run (W1, 5 Dec): 468 checks passed, 14 failed;
-  fixed since, not yet rerun: the decode gate_up k split (16 at 1-8 rows, 8 at 16-32 broke "16 rows == 8 + 8"), the
+  `dense_gemm` int8 and exact sums, prefill against decode). First card run (5 Dec): 468 checks passed, 14 failed;
+  fixed since: the decode gate_up k split (16 at 1-8 rows, 8 at 16-32 broke "16 rows == 8 + 8"), the
   prefill y check (it read h back after a second call, whose list order can differ; now the first call's h, and the
   rerun is compared per assignment), and the h-vs-reference bound for W8 (elements past 4 ulps are held to the fp32
   summation error bound: near-cancelling g / u, see `tests/test_moe.cpp` `h_ok`). The bit-exact sections also run gate_up
-  k split 8, the default now. Second run (W1 608 / 0); the card KL probe still had int8 rows 1 vs rows 4 DIFFERENT (int4
+  k split 8, the default now. Second run 608 / 0; the card KL probe still had int8 rows 1 vs rows 4 DIFFERENT (int4
   bit-identical): under the kernels' default fast floating point the compiler re-associated the swiglu `g x sigmoid(g)
   x u` per instance, and the W8 one-row bodies (1-row steps, the 1-row slot tier of 8- / 16- / 32-row steps) multiplied
   (g sigmoid(g)) u where every other instance had (g u) sigmoid(g) (IGC ISA): a bf16 h flipped about once in 10^5, so a
   row's bits depended on its step's rows. Fixed with one W8 swiglu, product order pinned (`src/kernels/moe/w8_swiglu.hpp`,
   reassociation off; decode gate_up, prefill W8 block, `moe_swiglu_rows`); int4 instances unchanged. New W8 gate:
   1- / 2-row steps against the same rows in 4- / 8- / 16- / 32-row steps, 16 inputs x 32 rows, one card and TP2 on both
-  wires.
+  wires. Third run on the cards: 628 / 628, and the KL probe's rows 1 vs rows 4 bit-identical.
 
 ## Tools
 
@@ -226,5 +226,13 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   `--from-source` keeps the earlier path (Qwen's BF16 originals + `bake.sh`). While `install.sh` has no pinned revision it
   says so and does `--from-source`. The disk check wants about 60 GB (+1 GB drafter) instead of about 190 GB. The drafter
   still comes from RadixArk's page. Tests: `tests/install/` (fake hf serving fake baked files).
+  The format check reads `ple_embedding_dtype` from `text_config`, where the bake writes it (it looked only at the top
+  level, which the real 4-bit download does not have, so the default path stopped after the download; the fake had it
+  at the top level).
+  `--bits 8` (6 Dec 2026): the 8-bit experts instead: the pre-baked `nxtlvltech/Qwen4-35B-A3B-B-Line-int8` (about 60 GB)
+  at a pinned revision, checked the same way against `scripts/data/qwen4-35b-a3b-bline-int8.sha256` (format `rtn8` /
+  `w8r1`, commit `7cf0ed9`), or `--from-source` with `BITS=8 bake.sh`; 2-card copies only (fewer than 2 cards and
+  `--copies-of 1` are refused, an odd last card stays unused); the smoke test and summary use its served name
+  `qwen4-35b-a3b-w8`. Without the flag nothing changes.
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.

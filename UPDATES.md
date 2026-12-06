@@ -17,6 +17,43 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-06: 8-bit experts (Q8) measured on cards; pre-baked download and `install.sh --bits 8`
+
+- What changed: the 8-bit experts option from 5 Dec (int8, one fp32 scale per output row, bf16 activations;
+  [docs/qwen4-quant.md](docs/qwen4-quant.md), "Q8 experts option") with the kernel fixes from its card runs (see
+  CHANGES.md) is on main. Pre-baked files:
+  [nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8) (about 60 GB,
+  built with `BITS=8 scripts/b70/bake.sh`, round-to-nearest, no calibration data). `scripts/install.sh --bits 8`
+  downloads them, checks every file against `scripts/data/qwen4-35b-a3b-bline-int8.sha256` and serves 2-card copies.
+  The 4-bit build and the installer's default are unchanged.
+- Measured on: our box, 2 x Arc Pro B70, compute-runtime 26.44; int4 and int8 in one session while other servers ran
+  on the box's other cards (about 1.3 kW in all); temperature 0.6, effort `xhigh`, thinking budget 6,144. The
+  installer's `--bits 8` path: fake-machine tests only, not yet run on real cards.
+- Result:
+  - Speed, int8 against int4: 1 user 364 against 424 tok/s; 4 users 595 against 675; 16 users 801 against 839 (totals).
+  - Against BF16 (2,048 tokens): KL 0.0272 against 0.0445, same top token 94.5-94.8 % against 92.0 %, perplexity 3.81
+    against 3.84 (BF16 3.80).
+  - Question bank 253 / 315 for both; coding set 86 / 108 against 87; 0 errors.
+  - KV pool on 2 cards: 1,853,568 tokens against 3,406,656. One card: 4,643 of the 10,240 experts fit, 1 user 142
+    tok/s, so it needs 2 cards.
+  - Exactness: the GPU kernel gates' 8-bit sections pass 628 / 628; the KL check is bit-identical at 1 and at 4 rows
+    per step.
+- Raw logs: not published.
+- Replaces: nothing (the 5 Dec entry below has the CPU numbers and estimates from before the cards; they stay as they
+  were).
+
+## 2026-12-06: installer: the pre-baked 4-bit download's format check
+
+- What changed: `scripts/install.sh` looked for `ple_embedding_dtype` only at the top level of `config.json`. The bake
+  writes it into `text_config`, so a real pre-baked 4-bit download would have stopped after the download with "not this
+  installer's 4-bit format" (nothing was used). It now reads `text_config` (the top level as a fallback), and the
+  tests' fake pre-baked model has the real layout.
+- Measured on: the fake-machine tests, and the check itself on the real `config.json` of both pre-baked repos (failed
+  before, passes now). The full download has still not been run end to end.
+- Result: no speed or quality change.
+- Raw logs: not published
+- Replaces: nothing
+
 ## 2026-12-06: serve scripts think at xhigh with an 8,192-token thinking budget by default
 
 - What changed: `scripts/b70/serve-1card.sh` and `serve-2card.sh` now set `XEN_EFFORT_RAISE=1` (`high` and an unset

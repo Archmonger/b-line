@@ -50,8 +50,8 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 | 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, disk (a download that stopped half way counts what it has), Docker or host mode, free cards (no other program has their render node open), other GPU programs on the machine (a `xenithium-server` B-Line did not start, or any program with another card open: a stop unless `--share-host`), free ports. Every miss gets a plain explanation. | nothing changed |
 | 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout, or the folder `XEN_ONEAPI` names: an umbrella folder, or a conda / pip environment with `bin/icpx` and `lib/`); oneDNN's library and its headers are checked too (a conda environment often has `libdnnl.so` without the headers: point `XEN_DNNL_ROOT` at a oneDNN 3.13 install). If oneAPI is missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
-| 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision; with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `8c9e28b` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
-| 5 | bake | Skipped with the pre-baked model. Otherwise `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk. It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
+| 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `8c9e28b` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
+| 5 | bake | Skipped with the pre-baked model. Otherwise `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk (`--bits 8`: `BITS=8`, about 2 minutes, about 107 GB). It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
 | 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh`, waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
 | 7 | router + smoke test | With more than one copy, starts the router. Asks one question through it, checks that a request without the key is refused, prints the URL, the key file path and how to stop and start. | |
 
@@ -67,16 +67,17 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 | `--dry-run` | print every action, change nothing (it still reads the machine) |
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
+| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit (2 cards per copy; see "8-bit experts" below) |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
 | `--copies-of 1\|2` | with 2 or more cards: copies of 2 cards (default) or of 1 card |
-| `--model-dir PATH` | use files already on disk; give it more than once for files in several places. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake (`quantization_config` with `xenithium_bake`, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are only read: never written into, never deleted. A download or the bake that would write into a `--model-dir` folder (or into an existing folder of yours inside one, such as a half-done download or bake) stops the install; point `--models-dir` elsewhere. |
-| `--models-dir PATH` | where downloads and the baked model go: `PATH/src`, `PATH/qwen4-35b-a3b-w4` (default `~/models-src`, `~/models/qwen4-35b-a3b-w4`) |
+| `--model-dir PATH` | use files already on disk; give it more than once for files in several places. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake, or its 8-bit bake with `--bits 8` (`quantization_config` with `xenithium_bake` and the bits asked for, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are only read: never written into, never deleted. A download or the bake that would write into a `--model-dir` folder (or into an existing folder of yours inside one, such as a half-done download or bake) stops the install; point `--models-dir` elsewhere. |
+| `--models-dir PATH` | where downloads and the baked model go: `PATH/src`, `PATH/qwen4-35b-a3b-w4` (or `PATH/qwen4-35b-a3b-w8` with `--bits 8`; default `~/models-src`, `~/models/qwen4-35b-a3b-w4` or `-w8`) |
 | `--port N` | the port you use (default 8000) |
 | `--host ADDR` | IPv4 listen address (default `127.0.0.1`; `0.0.0.0` opens it to the network, the key is then your only guard) |
 | `--share-host` | other GPU programs (another `xenithium-server`, vLLM, ...) run on other cards of this machine: run beside them on B-Line's own cards. Off by default: without it the installer stops when it sees them. |
 | `--no-serve` | stop after step 5 (checks, runtime, build, model, bake): nothing is started. Busy cards and ports are only warned about, so the long steps can run while the cards still serve something else. Run again without it to serve. |
-| `--from-source` | do not download the pre-baked model: download Qwen's BF16 originals (about 106 GB) and bake them here with `scripts/b70/bake.sh`, as before. The pre-baked files were built from Qwen's originals with that script (round-to-nearest, no calibration data), so this rebuilds them: compare the result with `scripts/data/qwen4-35b-a3b-bline-int4.sha256` to verify. |
+| `--from-source` | do not download the pre-baked model: download Qwen's BF16 originals (about 106 GB) and bake them here with `scripts/b70/bake.sh`, as before. The pre-baked files were built from Qwen's originals with that script (round-to-nearest, no calibration data), so this rebuilds them: compare the result with `scripts/data/qwen4-35b-a3b-bline-int4.sha256` (`--bits 8`: `BITS=8`, `qwen4-35b-a3b-bline-int8.sha256`) to verify. |
 | `--force` | run the driver and build steps again (the model files and the bake are found by content) |
 | `--uninstall` | stop the servers and remove only what the installer added (see below) |
 | `--purge-models` | with `--uninstall`: also delete model files the installer downloaded or baked |
@@ -85,6 +86,52 @@ Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/blin
 `NEO_DIR`, `ZE_LOADER_DIR`, `XEN_ONEAPI` / `ONEAPI_ROOT`, `XEN_DNNL_ROOT` as in the cookbook (`XEN_ONEAPI` and
 `XEN_DNNL_ROOT` are kept in the layout, so the copies get them also when `bline-ctl.sh` starts them from another shell),
 `JOBS` (parallel build jobs, default all cores), `BLINE_SPILL_GIB` (the KV spill cap per copy in GiB, or `off`).
+
+## 8-bit experts (`--bits 8`)
+
+```bash
+scripts/install.sh --bits 8 --dry-run      # the plan, changes nothing
+scripts/install.sh --bits 8                # downloads the pre-baked 8-bit model (about 60 GB, sha256 checked), serves it
+scripts/install.sh --bits 8 --from-source  # Qwen's BF16 originals + BITS=8 scripts/b70/bake.sh instead
+```
+
+- **What it is.** The same Qwen4-35B-A3B with the routed experts stored as int8, one fp32 scale per output row, and bf16
+  activations (W8A16). Everything else is the 4-bit build's: trunk BF16 on disk (int8 per row at load), engram table
+  int8 rows in host RAM, router and norms BF16. Round-to-nearest, no calibration data. Answers are closer to the BF16
+  model; it costs some speed and half the KV room. Details: [qwen4-quant.md](qwen4-quant.md#q8-experts-option).
+- **Cards.** 2 cards per copy (Arc Pro B70 / B65, 32 GB). Fewer than 2 cards is refused with a plain message,
+  `--copies-of 1` is refused, and with an odd number of cards the last one stays unused. One card cannot hold the int8
+  experts (tried by hand: 4,643 of 10,240 fit, 142 tok/s for 1 user).
+- **Download and disk.** Step 4 downloads `nxtlvltech/Qwen4-35B-A3B-B-Line-int8` at a pinned revision into
+  `~/models/qwen4-35b-a3b-w8` (about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter) and checks it as it checks
+  the 4-bit one: only the listed files, its `SHA256SUMS` identical to `scripts/data/qwen4-35b-a3b-bline-int8.sha256`, the
+  8-bit format in `config.json` (`xenithium_bake` `rtn8`, `xenithium_expert_format` `w8r1`), a checkout that contains
+  commit `7cf0ed9`, every file's sha256. The download has no two-card expert packs, so the server packs the experts at
+  each load. With `--from-source`: Qwen's originals (106 GB), then `BITS=8 scripts/b70/bake.sh` (about 2 minutes on the
+  CPU, 92.6 GB written with the packs); about 215 GB of disk when starting from nothing (the 21 GB work folder can be
+  deleted afterwards). RAM: as the 4-bit model.
+- **Model name.** The copies answer to `qwen4-35b-a3b-w8` (the 4-bit model: `qwen4-35b-a3b`); the smoke test and the
+  summary at the end use it.
+- **Status.** `--bits 8` is tested on the fake machines (`tests/install/`), not yet run end to end on real cards. The
+  numbers below are from our hand-started servers.
+
+Measured on our box, 2 x Arc Pro B70, 5 Dec 2026, 4-bit and 8-bit in the same session. Other servers were busy on the
+box's other cards, so the 4-bit numbers here are lower than the quiet-box ones above (443 / 1,122): compare the two
+columns with each other.
+
+| Users | 4-bit | 8-bit |
+|---|---:|---:|
+| 1 | 424 tok/s | 364 tok/s |
+| 4 at once, total | 675 tok/s | 595 tok/s |
+| 16 at once, total | 839 tok/s | 801 tok/s |
+
+- Against the BF16 model on the cards (2,048 tokens): KL 0.0272 (4-bit 0.0445), same top token 94.5-94.8 % (92.0 %),
+  perplexity 3.81 (3.84; BF16 3.80).
+- Our question bank 253 / 315 (4-bit 253) and coding set 86 / 108 (4-bit 87), 0 errors (temperature 0.6, effort
+  `xhigh`, thinking budget 6,144): the same within run-to-run noise.
+- KV pool on 2 cards: 1,853,568 tokens, about 7 chats of 262K or one of 1M (4-bit: 3,406,656, about 13).
+- Exactness: the GPU kernel gates' 8-bit sections pass 628 / 628 (bit-exact against the int8 dense GEMM and exact
+  sums), and the card KL check gives bit-identical results at 1 and at 4 rows per step.
 
 ## Beside other servers (`--pci`, `--share-host`, `--no-serve`)
 
@@ -199,6 +246,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
+With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
+
 ## What it writes, what needs root
 
 Under `~/.local/share/bline` (`BLINE_HOME`, mode 700): `state`, `added.list`, `paths.conf`, `layout`, `api-key` (mode
@@ -223,7 +272,7 @@ repository and the PPA.
 
 `scripts/install.sh --uninstall` stops the servers and removes only what `added.list` says the installer created (driver
 and loader folders, the build folder, models it downloaded or baked, also half-done ones, only with `--purge-models`, the
-repo's `models/*.env` it wrote, state, key, logs), puts back your own `models/qwen4-35b-a3b.env`, and puts the card clocks
+repo's `models/*.env` it wrote, state, key, logs), puts back your own `models/qwen4-35b-a3b.env` (or `-w8.env`), and puts the card clocks
 and the PCIe power policy back. It does not remove apt packages and never touches model files you supplied with
 `--model-dir`. A `BLINE_HOME` without B-Line state is left alone. If a server does not stop (`BLINE_STOP_KILL=0`), it
 stops there and removes nothing, so `bline-ctl.sh` can still find and stop it. Try it with `--uninstall --dry-run` first.
@@ -238,6 +287,7 @@ Arc Pro B70 / B65), distributions without `dpkg-deb`, and any layout of more tha
 `tests/install/test-install.sh WORKDIR` (fake machines for 1, 2, 3, 5, 8 and 12 cards, resume after a failed step,
 restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
 `--pci`, busy cards and other programs with and without `--share-host`, card numbers never guessed with `--pci` /
-`--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI) and
+`--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI, and
+`--bits 8`: card refusals, download checks, fallback, disk, the served name, `--bits 4` the same as no flag) and
 `python3 -I tests/install/test-router.py` (the router against fake backends).
 They run on any Linux host: no GPU, no downloads, no sudo.
