@@ -1,4 +1,5 @@
 // Xenithium · placeholder literals in a media request's text (xenithium/server/placeholder_literals.hpp).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/server/placeholder_literals.hpp"
 
 #include <string>
@@ -67,8 +68,10 @@ std::optional<std::vector<int32_t>> encode_placeholder_literals_as_text(const Pr
   swap_in(messages, swaps);
   std::optional<json::Value> tools;
   if (src.tools) swap_in(tools.emplace(*src.tools), swaps);
+  text::ChatOptions ropt = src.options;
+  ropt.spans = nullptr;  // re-render only checks byte equality; never mutate the caller's span vector
   std::string swapped, err;
-  if (!src.format.render(messages, tools ? &*tools : nullptr, src.options, swapped, err)) return std::nullopt;
+  if (!src.format.render(messages, tools ? &*tools : nullptr, ropt, swapped, err)) return std::nullopt;
 
   // Markers back to their literals, each one's bytes noted to be read as text
   std::string restored;
