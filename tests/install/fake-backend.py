@@ -3,6 +3,7 @@
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 # A stand-in for one B-Line server, for the install and router tests: /health, /v1/models, /v1/chat/completions
 # (JSON and SSE). A user message containing SLOW takes 1.5 s; DIE ends the process. Answers carry X-Backend: NAME.
+# --served ID: as the real server, a request that names another model gets 404 (without it any name is taken).
 import argparse, json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -12,6 +13,7 @@ ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--name", default="b")
 ap.add_argument("--key-file")
 ap.add_argument("--slow", type=float, default=1.5)
+ap.add_argument("--served")
 a = ap.parse_args()
 key = open(a.key_file).read().strip() if a.key_file else None
 
@@ -46,7 +48,7 @@ class H(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if not self._ok(): return
         if self.path == "/v1/models":
-            return self._json({"object": "list", "data": [{"id": "qwen4-35b-a3b", "object": "model", "owned_by": a.name}]})
+            return self._json({"object": "list", "data": [{"id": a.served or "qwen4-35b-a3b", "object": "model", "owned_by": a.name}]})
         self._json({"error": "nf"}, 404)
 
     def do_POST(self):
@@ -54,6 +56,8 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         if not self._ok(): return
         d = json.loads(body or b"{}")
+        if a.served and d.get("model") and d["model"] != a.served:
+            return self._json({"error": {"message": "The model `%s` does not exist." % d["model"], "type": "NotFoundError"}}, 404)
         text = json.dumps(d.get("messages", ""))
         if "DIE" in text: os._exit(1)
         if "SLOW" in text: time.sleep(a.slow)

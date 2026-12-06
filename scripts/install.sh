@@ -4,7 +4,7 @@
 #
 # install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 cards to a served Qwen4-35B-A3B.
 #
-#   scripts/install.sh [--dry-run] [--yes] [--sudo] [--cards N | --pci LIST] [--copies-of 1|2] [--model-dir PATH]...
+#   scripts/install.sh [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST] [--copies-of 1|2] [--model-dir PATH]...
 #                      [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve] [--force] [--from-source]
 #                      [--uninstall [--purge-models]]
 #
@@ -12,7 +12,7 @@
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
 #   1 checks   2 runtime   3 build   4 model   5 bake   6 serve   7 router + smoke test
 # Step 4 downloads our pre-baked 4-bit model (about 45 GB, every file checked against scripts/data/*.sha256), so step 5
-# (the bake) is skipped. --from-source downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
+# (the bake) is skipped; --bits 8 takes the 8-bit one (about 60 GB, 2 cards per copy). --from-source downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
 # See docs/install.md. --help lists every flag.
 set -euo pipefail
 
@@ -41,15 +41,25 @@ BAKED_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int4
 BAKED_REV=${BLINE_BAKED_REV:-52ea655bf0210a328e9f3c46fddcbbf1123c04f8}
 BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
 BAKED_MIN_COMMIT=8c9e28b                         # first B-Line commit that loads this format (the Qwen4 port, 4 Dec 2026)
-BAKED_DL_GIB=45 BAKED_NEED_GIB=60                # download size; disk wanted for it (a part folder, then a rename)
+BAKED_DL_GIB=45 BAKED_NEED_GIB=60 BAKE_NEED_GIB=80   # download size; disk wanted for it (a part folder, then a rename); bake disk
+# the pre-baked 8-bit model (--bits 8; built with BITS=8 scripts/b70/bake.sh; needs 2 cards). Pinned revision of that
+# repo (6 Dec 2026 upload); a value that is not a 40-hex commit falls back to --from-source with BITS=8, as above.
+# (BLINE_BAKED8_REV is for the tests only.)
+BAKED8_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int8
+BAKED8_REV=${BLINE_BAKED8_REV:-2cbb88a9619d1c8455d9f6b290d703a784acd087}
+BAKED8_MANIFEST=qwen4-35b-a3b-bline-int8.sha256
+BAKED8_MIN_COMMIT=7cf0ed9                        # the int8 experts with every W8 kernel fix (gates 628 / 628, 5 Dec 2026)
+BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65 BAKE8_NEED_GIB=107   # 56 GiB download + spare; bake: 86 output + 21 work
+SERVED_NAME=qwen4-35b-a3b                        # the name the copies answer to (the -w8 preset serves qwen4-35b-a3b-w8)
 ENGRAM_GIB=21          # the server copies this table into RAM at load, once per copy
 RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
 FROM_SOURCE=0
+unset BITS; BITS=4
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0
-CARDS_WANT= PCI_SEL= COPIES_OF=2 MODEL_DIRS=() PORT=8000 HOST=127.0.0.1
+CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 WAIT_S=${BLINE_WAIT:-900}
 
@@ -59,6 +69,8 @@ Flags:
   --dry-run          print every action, change nothing (reads the machine only)
   --yes              answer yes to downloads and disk questions (it never covers sudo; see --sudo)
   --sudo             allow the steps that need root (apt for oneAPI, card clocks) without asking each time
+  --bits 4|8         the experts: 4-bit (default, 1 or more cards) or 8-bit (2 cards per copy; downloads
+                     nxtlvltech/Qwen4-35B-A3B-B-Line-int8, about 60 GB; with --from-source BITS=8 bake.sh)
   --cards N          use the first N cards found (default: all, at most 8)
   --pci LIST         use exactly these cards, by PCI address, in this order (comma list: c3:00.0,cf:00.0 or
                      0000:c3:00.0,...). Instead of --cards. A card another program has open is refused.
@@ -67,8 +79,8 @@ Flags:
   --model-dir PATH   use model files already on disk: PATH and its sub-folders are searched by content
                      (the BF16 Qwen4-35B-A3B, the baked 4-bit model, the DFlash2 drafter). Give it more than once
                      for files in several places. With only the BF16 files on disk, they are baked here (no download). Files found this way are only read, never changed or deleted.
-  --models-dir PATH  where downloads and the baked model go: PATH/src and PATH/qwen4-35b-a3b-w4
-                     (default ~/models-src and ~/models/qwen4-35b-a3b-w4)
+  --models-dir PATH  where downloads and the baked model go: PATH/src and PATH/qwen4-35b-a3b-w4 (or -w8 with --bits 8)
+                     (default ~/models-src and ~/models/qwen4-35b-a3b-w4 or -w8)
   --port N           the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
   --host ADDR        IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
   --share-host       other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
@@ -89,12 +101,13 @@ EOF
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;;
+    --bits) BITS=${2:?--bits 4|8}; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
     --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;;
-    --copies-of) COPIES_OF=${2:?--copies-of 1|2}; shift ;;
+    --copies-of) COPIES_OF=${2:?--copies-of 1|2}; COPIES_OF_SET=1; shift ;;
     --model-dir) MODEL_DIRS+=("${2:?--model-dir PATH}"); shift ;;
-    --models-dir) m=${2:?--models-dir PATH}; shift; m=$(realpath -m "$m"); SRC_DIR=$m/src; MODEL_OUT=$m/qwen4-35b-a3b-w4 ;;
+    --models-dir) MODELS_ROOT=$(realpath -m "${2:?--models-dir PATH}"); shift ;;
     --port) PORT=${2:?--port N}; shift ;;
     --host) HOST=${2:?--host ADDR}; shift ;;
     --uninstall) UNINSTALL=1 ;; --purge-models) PURGE=1 ;;
@@ -103,7 +116,18 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+[[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
 [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
+if [ "$BITS" = 8 ] && [ $COPIES_OF_SET = 1 ] && [ "$COPIES_OF" = 1 ]; then
+  echo "install.sh: --bits 8 needs 2 cards per copy (cannot combine with --copies-of 1)" >&2; exit 2
+fi
+if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
+else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
+if [ "$BITS" = 8 ]; then
+  BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
+  BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
+  SERVED_NAME=qwen4-35b-a3b-w8
+fi
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
 [[ $HOST =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $HOST == localhost ]] || { echo "install.sh: --host takes an IPv4 address (127.0.0.1, 0.0.0.0, or one of this machine's)" >&2; exit 2; }
@@ -234,10 +258,10 @@ node_holders() {  # node_holders NODES : "PID COMM" of each process that has one
 hf_tool() { if command -v hf >/dev/null 2>&1; then echo hf; elif command -v huggingface-cli >/dev/null 2>&1; then echo huggingface-cli; fi; }
 
 # ---- what is a model folder? (by content, not by name) ----------------------------------------------------------
-classify() {  # prints: bf16 | baked | drafter | partial-<kind> | other-quant | none
-  python3 -I - "$1" <<'PY'
+classify() {  # prints: bf16 | baked | drafter | partial-<kind> | other-bits | other-quant | none
+  python3 -I - "$1" "$BITS" <<'PY'
 import json, os, sys
-d = sys.argv[1]
+d, want_bits = sys.argv[1], int(sys.argv[2])
 def big(p, n=1000):
     try: return os.path.getsize(p) > n
     except OSError: return False
@@ -250,7 +274,9 @@ if "Qwen4Moe" not in arch: print("none"); sys.exit()
 q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
 if q:
     # this port's bake (xenithium-bake assemble): no index file; experts-LNN, trunk-NN and ple-int8-* files instead
-    if q.get("quant_method") != "auto-round" or "xenithium_bake" not in q: print("other-quant"); sys.exit()
+    if q.get("quant_method") not in ("auto-round", "xenithium") or "xenithium_bake" not in q or q.get("bits") not in (4, 8):
+        print("other-quant"); sys.exit()
+    if q.get("bits") != want_bits: print("other-bits"); sys.exit()
     n = (c.get("text_config") or {}).get("num_hidden_layers") or c.get("num_hidden_layers") or 0
     try: names = os.listdir(d)
     except OSError: names = []
@@ -277,6 +303,9 @@ scan_dir() {  # scan_dir PATH : fills BF16_DIR / BAKED_DIR / DRAFTER_DIR with th
       baked)   [ -n "$BAKED_DIR" ]   || BAKED_DIR=$d ;;
       drafter) [ -n "$DRAFTER_DIR" ] || DRAFTER_DIR=$d ;;
       partial-*) info "found $d: looks like a $k, not all files are there; not used" ;;
+      other-bits)
+        if [ "$BITS" = 8 ]; then info "found $d: this port's 4-bit baked model; not used with --bits 8"
+        else info "found $d: this port's 8-bit baked model (pass --bits 8 to use it)"; fi ;;
       other-quant) info "found $d: a quantized Qwen4 that is not this port's baked format; not used" ;;
     esac
   done < <(find "$1" -maxdepth 3 -name config.json 2>/dev/null | sort)
@@ -332,7 +361,15 @@ layout_summary() {
     info "${LAY_NAME[$i]}: card(s) $(ze_list "${LAY_CARDS[$i]}")  port ${LAY_PORT[$i]}  log $BLINE_HOME/logs/${LAY_NAME[$i]}.log  KV spill $BLINE_HOME/spill/${LAY_NAME[$i]}"
   done
   [ -z "$ROUTER_PORT" ] || info "router: port $ROUTER_PORT (the one you use) -> least-busy copy, same conversation to the same copy"
-  if [ -z "$ROUTER_PORT" ]; then
+  if [ "$BITS" = 8 ]; then
+    if [ -z "$ROUTER_PORT" ]; then
+      info "speed (measured, 2 cards, 8-bit on a shared host): 1 user 364 tok/s (4-bit same session: 424); 16 users together 801 tok/s (4-bit: 839)"
+    else
+      info "speed: one user 364 tok/s on a 2-card 8-bit copy (measured on a shared host; 4-bit same session: 424)."
+      info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t2*801)) tok/s at 16 users per copy"
+      info "(per 2-card 8-bit copy measured on a shared host: 801 tok/s; the router and the copies sharing one host are not measured)"
+    fi
+  elif [ -z "$ROUTER_PORT" ]; then
     if [ $t2 = 1 ]; then info "speed (measured, 2 cards): 1 user 443 tok/s; 16 users together 1,122 tok/s"
     else info "speed (measured, 1 card): 1 user 334 tok/s; 16 users together 773 tok/s"; fi
   else
@@ -468,6 +505,14 @@ elif [ "$NC" -gt 8 ]; then
   USE_CARDS=8; warn "$NC cards found; using the first 8 (the layout is only thought through up to 8). Use --cards N to use more; not measured."
 fi
 [ "$USE_CARDS" -le 16 ] || die "--cards up to 16 only."
+if [ "$BITS" = 8 ]; then
+  [ "$USE_CARDS" -ge 2 ] || die "8-bit (--bits 8) needs 2 cards (Arc Pro B70 / B65 32 GB; one card cannot hold all 8-bit experts), only $USE_CARDS selected. Add a second card, or leave out --bits 8 for the 4-bit model."
+  if [ $((USE_CARDS % 2)) = 1 ]; then
+    warn "$USE_CARDS cards selected: 8-bit copies need 2 cards each, so card ${CARD_ADDR[$((USE_CARDS-1))]} stays unused."
+    USE_CARDS=$((USE_CARDS - 1))
+    [ "${#PCI_LIST[@]}" = 0 ] || POS=("${POS[@]:0:$USE_CARDS}")
+  fi
+fi
 # RAM
 RAM_TOT=$(meminfo_gib MemTotal); RAM_AV=$(meminfo_gib MemAvailable)
 [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { RAM_TOT=$BLINE_FAKE_RAM_GB; RAM_AV=$BLINE_FAKE_RAM_GB; }
@@ -533,21 +578,22 @@ fs_of() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p")
 if [ $FROM_SOURCE = 0 ] && [ -z "$BAKED_DIR" ] && [ -z "$BF16_DIR" ]; then
   if [[ $BAKED_REV =~ ^[0-9a-f]{40}$ ]]; then
     [ -f "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is missing, so the pre-baked model cannot be checked. Use --from-source."
+    [ -s "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is empty, so the pre-baked model cannot be checked. Use --from-source."
     USE_PREBAKED=1
   else
     info "the pre-baked model download is not available in this version yet (no published revision is pinned in install.sh): building it from Qwen's originals instead, as --from-source does"
   fi
 fi
 d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || [ $USE_PREBAKED = 1 ] || d_src=$(( 108 - $(du_gib "$SRC_DIR/Qwen4-35B-A3B") ))   # the BF16 download
-d_out=0; [ -n "$BAKED_DIR" ] || d_out=$(( 80 - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.work") ))     # bake: 58 output + 21 work
-[ $USE_PREBAKED = 0 ] || d_out=$(( BAKED_NEED_GIB - $(du_gib "$MODEL_OUT.part") ))                            # download: 45 + spare
+d_out=0; [ -n "$BAKED_DIR" ] || d_out=$(( BAKE_NEED_GIB - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.work") ))   # bake: 80 (4-bit) or 107 (8-bit)
+[ $USE_PREBAKED = 0 ] || d_out=$(( BAKED_NEED_GIB - $(du_gib "$MODEL_OUT.part") ))                            # download + spare
 [ "$d_src" -ge 0 ] || d_src=0; [ "$d_out" -ge 0 ] || d_out=0
 [ -n "$DRAFTER_DIR" ] || d_src=$((d_src+1))
 # the bake writes into MODEL_OUT: never into a folder that holds another model
 if [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/config.json" ]; then
   case $(classify "$MODEL_OUT") in
     partial-baked) ;;   # an earlier bake that stopped: it is redone in place
-    *) die "$MODEL_OUT holds another model (not this port's 4-bit bake), and the bake would write into it. Move it, or pick another place with --models-dir." ;;
+    *) die "$MODEL_OUT holds another model (not this port's ${BITS}-bit bake), and the bake would write into it. Move it, or pick another place with --models-dir." ;;
   esac
 fi
 # --model-dir folders are only read: a download or the bake never writes into one of them (or into a folder of yours
@@ -580,10 +626,12 @@ else
   fi
   ok "disk: enough room (need about $d_src GiB for downloads and $d_out GiB for $([ $USE_PREBAKED = 1 ] && echo "the pre-baked model" || echo baking); $disk_src / $disk_out GiB free)"
 fi
-if [ -n "$BAKED_DIR" ]; then ok "model: baked 4-bit model found: $BAKED_DIR"
-elif [ -n "$BF16_DIR" ]; then ok "model: BF16 source found: $BF16_DIR (will be baked, about 4 minutes)"
-elif [ $USE_PREBAKED = 1 ]; then info "model: none on disk: will download the pre-baked 4-bit model $BAKED_REPO (about $BAKED_DL_GIB GB); no bake"
-else info "model: none on disk: will download $QWEN_REPO (about 106 GB), then bake"; fi
+if [ -n "$BAKED_DIR" ]; then ok "model: baked ${BITS}-bit model found: $BAKED_DIR"
+elif [ -n "$BF16_DIR" ]; then
+  if [ "$BITS" = 8 ]; then ok "model: BF16 source found: $BF16_DIR (will be baked to 8-bit, about 2 minutes)"
+  else ok "model: BF16 source found: $BF16_DIR (will be baked, about 4 minutes)"; fi
+elif [ $USE_PREBAKED = 1 ]; then info "model: none on disk: will download the pre-baked ${BITS}-bit model $BAKED_REPO (about $BAKED_DL_GIB GB); no bake"
+else info "model: none on disk: will download $QWEN_REPO (about 106 GB), then bake$([ "$BITS" = 8 ] && echo " (8-bit, BITS=8)")"; fi
 if [ -n "$DRAFTER_DIR" ]; then ok "drafter: found $DRAFTER_DIR"; else info "drafter: not on disk: will download $DRAFT_REPO (about 0.8 GB)"; fi
 # the layout
 compute_layout
@@ -593,7 +641,7 @@ if [ "$NCOP" -lt "$WANT_COPIES" ]; then
 fi
 say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")"
 layout_summary
-[ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
+[ "$BITS" = 8 ] || [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
 if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
 pbusy=
 if ! sup_running; then
@@ -737,9 +785,9 @@ need_hf() {  # the hf command, or a plain way to get it
 # the pre-baked model: downloaded into MODEL_OUT.part (a folder the scans never take for a model), checked there, and only
 # then renamed to MODEL_OUT. So a stopped or damaged download is never taken for a finished model, and a rerun resumes.
 prebaked_checks() {  # prebaked_checks DIR : what must hold on top of the sha256 of every listed file
-  python3 -I - "$1" "$DATA/$BAKED_MANIFEST" <<'PY' || return 1
+  python3 -I - "$1" "$DATA/$BAKED_MANIFEST" "$BITS" <<'PY' || return 1
 import json, os, sys
-d, man = sys.argv[1:3]
+d, man, want_bits = sys.argv[1], sys.argv[2], int(sys.argv[3])
 want = set(l.split(None, 1)[1].strip().lstrip("*") for l in open(man) if l.strip())
 have, bad = set(), []
 for root, dirs, files in os.walk(d):
@@ -758,7 +806,10 @@ c = json.load(open(os.path.join(d, "config.json")))
 q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
 # the bake (xenithium-bake assemble) writes ple_embedding_dtype into text_config
 ple_dt = (c.get("text_config") or {}).get("ple_embedding_dtype") or c.get("ple_embedding_dtype")
-if q.get("xenithium_bake") != "rtn" or ple_dt != "int8":
+if want_bits == 8:
+    if q.get("bits") != 8 or q.get("xenithium_bake") != "rtn8" or q.get("xenithium_expert_format") != "w8r1" or ple_dt != "int8":
+        print("format: config.json is not this installer's 8-bit format (quantization_config bits 8, xenithium_bake rtn8, xenithium_expert_format w8r1, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
+elif q.get("xenithium_bake") != "rtn" or ple_dt != "int8":
     print("format: config.json is not this installer's 4-bit format (quantization_config.xenithium_bake rtn, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
 PY
 }
@@ -769,15 +820,15 @@ elif [ $USE_PREBAKED = 1 ]; then
     { git -C "$REPO" cat-file -e "$BAKED_MIN_COMMIT^{commit}" 2>/dev/null && git -C "$REPO" merge-base --is-ancestor "$BAKED_MIN_COMMIT" HEAD 2>/dev/null; } ||
       die "this B-Line checkout does not contain commit $BAKED_MIN_COMMIT (an older or a shallow clone), which the pre-baked model needs. Update it (git pull, or git fetch --unshallow), or use --from-source."
   fi
-  info "Downloads the pre-baked 4-bit model $BAKED_REPO at revision ${BAKED_REV:0:12} (about $BAKED_DL_GIB GB, resumable) to $MODEL_OUT."
-  info "It is Qwen4-35B-A3B quantized with scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
-  info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source."
+  info "Downloads the pre-baked ${BITS}-bit model $BAKED_REPO at revision ${BAKED_REV:0:12} (about $BAKED_DL_GIB GB, resumable) to $MODEL_OUT."
+  info "It is Qwen4-35B-A3B quantized with $([ "$BITS" = 8 ] && echo "BITS=8 ")scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
+  info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source$([ "$BITS" = 8 ] && echo " --bits 8")."
   need_hf
   # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)
   stale=0
   if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
     if [ "$(classify "$MODEL_OUT")" = partial-baked ] && is_added model "$MODEL_OUT"; then stale=1
-    else die "$MODEL_OUT already holds files that are not a finished 4-bit model. Move them, or pick another place with --models-dir."; fi
+    else die "$MODEL_OUT already holds files that are not a finished ${BITS}-bit model. Move them, or pick another place with --models-dir."; fi
   fi
   confirm "Download $BAKED_REPO (about $BAKED_DL_GIB GB)?" || die "download not confirmed."
   if [ $stale = 1 ]; then
@@ -791,7 +842,7 @@ elif [ $USE_PREBAKED = 1 ]; then
     # first what is cheap (only listed plain files, our SHA256SUMS, the format), then the hashes: nothing is read through a link
     prebaked_checks "$MODEL_OUT.part" || die "the download in $MODEL_OUT.part is not what this installer expects (named above). Nothing was used. Delete $MODEL_OUT.part and run again, or use --from-source."
     verify_sums "$MODEL_OUT.part" "$DATA/$BAKED_MANIFEST" "the pre-baked model" || die "a file does not match its sha256 (named above). Delete that file in $MODEL_OUT.part and run again: the download resumes and fetches it anew. Nothing was used."
-    valid_kind baked "$MODEL_OUT.part" || die "the download is not a complete 4-bit model folder (config.json, every layer's experts file, trunk and ple files)."
+    valid_kind baked "$MODEL_OUT.part" || die "the download is not a complete ${BITS}-bit model folder (config.json, every layer's experts file, trunk and ple files)."
     rm -rf -- "$MODEL_OUT.part/.cache" "$MODEL_OUT.part/.gitattributes"
     : > "$MODEL_OUT.part/.bline-baked"
     mkdir -p "$(dirname "$MODEL_OUT")"; mv -T -- "$MODEL_OUT.part" "$MODEL_OUT" || die "could not rename $MODEL_OUT.part to $MODEL_OUT."
@@ -832,15 +883,24 @@ conf_set BF16_DIR "$BF16_DIR"; conf_set DRAFTER_DIR "$DRAFTER_DIR"
 mark_done model
 
 # ---- 5 bake -----------------------------------------------------------------------------------------------------
-step 5 "bake (make the 4-bit model, CPU only)"
+step 5 "bake (make the ${BITS}-bit model, CPU only)"
 if [ -n "$BAKED_DIR" ]; then skip "baked model ready: $BAKED_DIR"
 else
-  info "Turns the BF16 weights into the 4-bit model the server loads (about 4 minutes, CPU only, about 80 GB of disk)."
-  if [ $DRY = 1 ]; then plan "bake"; info "(cd $REPO && SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"
+  if [ "$BITS" = 8 ]; then
+    info "Turns the BF16 weights into the 8-bit model the server loads (BITS=8, about 2 minutes, CPU only, about 107 GB of disk)."
+  else
+    info "Turns the BF16 weights into the 4-bit model the server loads (about 4 minutes, CPU only, about 80 GB of disk)."
+  fi
+  if [ $DRY = 1 ]; then
+    plan "bake"
+    if [ "$BITS" = 8 ]; then info "(cd $REPO && BITS=8 SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"
+    else info "(cd $REPO && SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"; fi
   else
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.work" ] || added model "$MODEL_OUT.work"
     mkhome; mkdir -p "$BLINE_HOME/logs"; plan "bake (log: $BLINE_HOME/logs/bake.log)"
-    ( cd "$REPO" && NEO_DIR="$NEO_DIR" SRC="$BF16_DIR" OUT="$MODEL_OUT" "$SCRIPTS/b70/bake.sh" ) > "$BLINE_HOME/logs/bake.log" 2>&1 \
+    bake_env=(env "NEO_DIR=$NEO_DIR" "SRC=$BF16_DIR" "OUT=$MODEL_OUT")
+    [ "$BITS" = 8 ] && bake_env=(env BITS=8 "NEO_DIR=$NEO_DIR" "SRC=$BF16_DIR" "OUT=$MODEL_OUT")
+    ( cd "$REPO" && "${bake_env[@]}" "$SCRIPTS/b70/bake.sh" ) > "$BLINE_HOME/logs/bake.log" 2>&1 \
       || { tail -n 20 "$BLINE_HOME/logs/bake.log" >&2; die "baking failed (last lines above; log $BLINE_HOME/logs/bake.log)."; }
     valid_kind baked "$MODEL_OUT" || die "baking ended but $MODEL_OUT is not a complete baked model."
     : > "$MODEL_OUT/.bline-baked"
@@ -1018,7 +1078,7 @@ write_layout() {
     [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; } > "$BLINE_HOME/layout.new"
 }
 CTL=$REPO/scripts/bline-ctl.sh
-envfile=$REPO/models/qwen4-35b-a3b.env
+envfile=$REPO/models/$SERVED_NAME.env   # the -w8 preset's copy is models/qwen4-35b-a3b-w8.env
 probe_map
 layout_summary
 spill_arg() { [ "$SPILL" = off ] || echo " --kv-spill-dir $BLINE_HOME/spill/$1 --kv-spill-gib $SPILL"; }
@@ -1087,7 +1147,7 @@ else
   ( umask 077; mkdir -p "$BLINE_HOME/hdr" ); chmod 700 "$BLINE_HOME/hdr"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$KEYFILE")" > "$BLINE_HOME/hdr/auth" )
   code=$(curl -s -m 180 -o "$BLINE_HOME/hdr/answer.json" -w '%{http_code}' -H @"$BLINE_HOME/hdr/auth" -H 'Content-Type: application/json' \
-    -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}' \
+    -d '{"model":"'"$SERVED_NAME"'","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}' \
     "$BASE/v1/chat/completions" || true)
   ans=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["choices"][0]["message"]["content"].strip()[:120])' "$BLINE_HOME/hdr/answer.json" 2>/dev/null || true)
   rm -rf "$BLINE_HOME/hdr"   # the header file holds the key: not kept
@@ -1101,7 +1161,7 @@ mark_done router
 
 say ""
 say "${B}$([ $DRY = 1 ] && echo "Dry run finished: nothing was changed. This is what the real run would end with." || echo Done.)${Z}"
-say "  URL        $BASE/v1   (model name: qwen4-35b-a3b; OpenAI API)"
+say "  URL        $BASE/v1   (model name: $SERVED_NAME; OpenAI API)"
 say "  API key    in the file $KEYFILE   (send it as: Authorization: Bearer <the file's content>)"
 say "  stop       $CTL stop"
 say "  start      $CTL start"

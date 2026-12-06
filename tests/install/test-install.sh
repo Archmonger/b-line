@@ -4,6 +4,7 @@
 # Tests for scripts/install.sh on fake machines (fake PCI tree, fake docker / hf / build / bake / serve; no GPU, no
 # downloads, no sudo). Host only.   tests/install/test-install.sh WORKDIR
 set -uo pipefail
+export no_proxy=127.0.0.1,127.0.0.2,localhost NO_PROXY=127.0.0.1,127.0.0.2,localhost
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 W=$(realpath -m "${1:?WORKDIR}"); [ -n "$W" ] && [ "$W" != / ] || exit 2; mkdir -p "$W"
 # whatever this run started (fake servers, supervisors) is stopped on any exit; only processes that name this WORKDIR
@@ -29,7 +30,7 @@ inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status
     BLINE_KERNEL="${KERNEL:-7.0.0-44-generic}" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$PATH" ONEAPI_ROOT="${ONEAPI:-$D/oneapi}" \
     XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="${LIBS-libze_loader.so.1 level_zero/ze_api.h}" \
     BLINE_FAKE_DISK_GB="${DISK:-500}" BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT="${WAIT:-60}" FAKE_FAIL_BUILD="${FAILB:-}" FAKE_CRASH="$D/crash" \
-    FAKE_HF_FAIL="$D/hf-fail" FAKE_HF_BAD="$D/hf-bad" BLINE_BAKED_REV="${BREV-PLACEHOLDER}" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
+    FAKE_HF_FAIL="$D/hf-fail" FAKE_HF_BAD="$D/hf-bad" BLINE_BAKED_REV="${BREV-PLACEHOLDER}" BLINE_BAKED8_REV="${BREV8-PLACEHOLDER}" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
     XEN_ONEAPI="${XONE:-/nonexistent}" XEN_DNNL_ROOT="${XDNNL:-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
 }
 calls() { [ -f "$D/calls.log" ] || { echo 0; return; }; grep -c "^$1" "$D/calls.log" || true; }
@@ -564,6 +565,84 @@ BREV=$REV inst --yes --no-serve --port $((BP+128))
 chk "pre-baked, our unfinished bake at the target, with the yes: replaced by the download" bash -c "[ $RC = 0 ] && [ -f '$MO/.bline-baked' ] && [ -f '$MO/SHA256SUMS' ] && [ ! -e '$MO.work' ]" _ "$OUT"
 chk "--help lists --from-source" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--from-source'"
 chk "the shipped checksum list has 63 entries and no path with .. or a leading /" bash -c "[ \$(wc -l < '$REPO/scripts/data/qwen4-35b-a3b-bline-int4.sha256') = 63 ] && ! awk '{print \$2}' '$REPO/scripts/data/qwen4-35b-a3b-bline-int4.sha256' | grep -E '(^/|\.\.)'"
+
+echo "== 8-bit experts (--bits 8)"
+chk "--help lists --bits" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--bits 4|8'"
+chk "the shipped int8 checksum list has 60 entries and no path with .. or a leading /" bash -c "[ \$(wc -l < '$REPO/scripts/data/qwen4-35b-a3b-bline-int8.sha256') = 60 ] && ! awk '{print \$2}' '$REPO/scripts/data/qwen4-35b-a3b-bline-int8.sha256' | grep -E '(^/|\.\.)'"
+chk "install.sh pins both pre-baked models to a 40-hex revision" bash -c "grep -Eq '^BAKED_REV=\\\$\\{BLINE_BAKED_REV:-[0-9a-f]{40}\\}$' '$REPO/scripts/install.sh' && grep -Eq '^BAKED8_REV=\\\$\\{BLINE_BAKED8_REV:-[0-9a-f]{40}\\}$' '$REPO/scripts/install.sh'"
+machine b8bad 2
+inst --dry-run --bits 16
+chk "--bits 16: refused (exit 2)" bash -c "[ $RC = 2 ] && grep -q -- '--bits must be 4 or 8' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --bits 8 --copies-of 1
+chk "--bits 8 --copies-of 1: refused (exit 2)" bash -c "[ $RC = 2 ] && grep -q -- '--bits 8 needs 2 cards per copy' <<<\"\$1\"" _ "$OUT"
+# --bits 4 is byte-for-byte unchanged from the default (1, 2 and 3 cards; both placeholder and pinned revision)
+for n in 1 2 3; do
+  machine "b4cmp$n" "$n"
+  inst --dry-run --port $BP; out_def=$OUT; rc_def=$RC
+  inst --dry-run --port $BP --bits 4; out_b4=$OUT; rc_b4=$RC
+  chk "--bits 4 dry-run ($n cards, fallback): byte-for-byte identical to default" bash -c "[ '$rc_def' = 0 ] && [ '$rc_b4' = 0 ] && [ \"\$1\" = \"\$2\" ]" _ "$out_def" "$out_b4"
+  BREV=$REV inst --dry-run --port $BP; out_def=$OUT; rc_def=$RC
+  BREV=$REV inst --dry-run --port $BP --bits 4; out_b4=$OUT; rc_b4=$RC
+  chk "--bits 4 dry-run ($n cards, pre-baked): byte-for-byte identical to default" bash -c "[ '$rc_def' = 0 ] && [ '$rc_b4' = 0 ] && [ \"\$1\" = \"\$2\" ]" _ "$out_def" "$out_b4"
+done
+machine b4run 2; inst --yes --no-serve --bits 4 --port $((BP+130))
+chk "--bits 4 run: bakes into -w4 without BITS=8" bash -c "[ $RC = 0 ] && grep -q '^bake SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w4 BUILD=$D/build$' '$D/calls.log'"
+# --bits 8 refuses fewer than 2 cards with a plain message
+machine b8one 1; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 on 1 card (dry-run): refuses with a plain message, writes nothing" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+inst --yes --bits 8 --port $BP
+chk "--bits 8 on 1 card (real run): stops in checks, nothing fetched or built" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ] && [ '$(calls build)' = 0 ]" _ "$OUT"
+machine b8c1 2; inst --dry-run --bits 8 --cards 1 --port $BP
+chk "--bits 8 --cards 1 on a 2-card machine: refuses" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --bits 8 --pci 03:00.0 --port $BP
+chk "--bits 8 --pci with 1 card: refuses" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\"" _ "$OUT"
+# --bits 8 dry-run writes nothing (2, 3 and 4 cards)
+for n in 2 3 4; do
+  machine "b8dry$n" "$n"; inst --dry-run --bits 8 --port $BP
+  chk "--bits 8 dry-run $n cards: exit 0, writes nothing" bash -c "[ $RC = 0 ] && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]"
+done
+machine b8dry2check 2; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 dry-run: shows BITS=8 bake into qwen4-35b-a3b-w8 and 8-bit measured speeds (364 / 801)" bash -c "grep -q 'BITS=8 SRC=.* OUT=.*/qwen4-35b-a3b-w8 .*bake.sh' <<<\"\$1\" && grep -q '1 user 364 tok/s' <<<\"\$1\" && grep -q '801 tok/s' <<<\"\$1\"" _ "$OUT"
+machine b8dry3check 3; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 on 3 cards: pairs cards 0,1 and warns the 3rd card stays unused (no 1-card copy)" bash -c "grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q '0000:05:00.0 stays unused' <<<\"\$1\"" _ "$OUT"
+# --bits 8 with a placeholder BAKED8_REV (BREV8 unset in these tests) falls back to from-source with BITS=8
+machine b8fb 2; inst --yes --bits 8 --port $((BP+132))
+chk "--bits 8 with placeholder BAKED8_REV: plain message, falls back to from-source with BITS=8, serves -w8" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log' && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8: the smoke test and the summary use the -w8 preset's served name (qwen4-35b-a3b-w8)" bash -c "grep -q 'smoke test: the model answered: \"hello from 2c-0,1-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
+inst --yes --bits 8 --port $((BP+132))
+chk "--bits 8 rerun: idempotent (no second download or bake, server kept running)" bash -c "[ $RC = 0 ] && [ '$(calls bake)' = 1 ] && [ \$(grep -c '^hf ' '$D/calls.log') = 2 ] && grep -q 'already serving with this layout' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# disk checks for --bits 8: ~65 GB pre-baked, ~215 GB from source
+machine b8dsk 2
+DISK=220 inst --dry-run --bits 8 --from-source --port $BP
+chk "--bits 8 --from-source disk: 220 GiB free is too little (109 + 107 + 5 spare)" bash -c "[ $RC != 0 ] && grep -q 'about 216 GiB are needed (BF16 source 109 GiB, baking 107 GiB)' <<<\"\$1\"" _ "$OUT"
+DISK=221 inst --dry-run --bits 8 --from-source --port $BP
+chk "--bits 8 --from-source disk: 221 GiB free is enough" bash -c "[ $RC = 0 ] && grep -q 'disk: enough room' <<<\"\$1\"" _ "$OUT"
+DISK=70 BREV8=$REV inst --dry-run --bits 8 --port $BP
+chk "--bits 8 pre-baked disk: 70 GiB free is too little (~65 GB + 1 drafter + 5 spare)" bash -c "[ $RC != 0 ] && grep -q 'about 66 GiB are needed (pre-baked model 65 GiB, drafter 1 GiB)' <<<\"\$1\"" _ "$OUT"
+DISK=71 BREV8=$REV inst --dry-run --bits 8 --port $BP
+chk "--bits 8 pre-baked disk: 71 GiB free is enough, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'will download the pre-baked 8-bit model nxtlvltech/Qwen4-35B-A3B-B-Line-int8' <<<\"\$1\" && [ -z \"\$(find '$D/home' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+# with BAKED8_REV pinned: an empty list is refused; the download is checked as the 4-bit one; --from-source bakes BITS=8
+machine b8emp 2; : > "$D/data/qwen4-35b-a3b-bline-int8.sha256"
+BREV8=$REV inst --dry-run --bits 8 --port $BP
+chk "--bits 8 with pinned rev but empty int8 manifest: stops cleanly and suggests --from-source" bash -c "[ $RC != 0 ] && grep -q 'qwen4-35b-a3b-bline-int8.sha256 is empty' <<<\"\$1\" && grep -q -- '--from-source' <<<\"\$1\"" _ "$OUT"
+machine b8pb 2; BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134))
+chk "--bits 8 with pinned rev: downloads B-Line-int8, verifies sha256 + rtn8 format, skips bake" bash -c "[ $RC = 0 ] && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int8 --revision $REV --local-dir $D/home/models/qwen4-35b-a3b-w8.part' '$D/calls.log' && [ '$(calls bake)' = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w8/.bline-baked' ]" _ "$OUT"
+for mode in bad:"does not match its sha256" sums:"differs from the one shipped" format:"not this installer's 8-bit format"; do
+  k=${mode%%:*}; want=${mode#*:}
+  machine "b8x$k" 2; echo "$k" > "$D/hf-bad"
+  BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134))
+  chk "--bits 8 pre-baked, $k: stops with the reason ($want); nothing in place, no bake" bash -c "[ $RC != 0 ] && grep -qF -- \"\$2\" <<<\"\$1\" && grep -q 'Nothing was used' <<<\"\$1\" && [ ! -e '$D/home/models/qwen4-35b-a3b-w8' ] && [ '$(calls bake)' = 0 ]" _ "$OUT" "$want"
+done
+machine b8git 2; mkdir -p "$RR/.git"; printf '#!/bin/sh\n[ "$3" = cat-file ] && exit 1\nexit 0\n' > "$D/bin/git"; chmod +x "$D/bin/git"
+BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134)); rmdir "$RR/.git"
+chk "--bits 8 pre-baked, a checkout without the int8 commit: stops before any download, names 7cf0ed9" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit 7cf0ed9' <<<\"\$1\" && ! grep -q 'B-Line-int8' '$D/calls.log'" _ "$OUT"
+machine b8fs 2; BREV8=$REV inst --yes --no-serve --from-source --bits 8 --port $((BP+135))
+chk "--from-source --bits 8 with pinned rev: runs BITS=8 bake.sh, no pre-baked download" bash -c "[ $RC = 0 ] && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log'" _ "$OUT"
+# --model-dir with a 4-bit baked model is not mistaken for an 8-bit model under --bits 8
+machine b8mix 2; mkdir -p "$D/home/m4"; ( cd "$D/home/m4"; OUT=$PWD FAKE_CALLS=/dev/null "$D/scripts/b70/bake.sh" )
+inst --dry-run --bits 8 --model-dir "$D/home/m4" --port $BP
+chk "--bits 8 with a 4-bit model in --model-dir: skips the 4-bit model and plans an 8-bit build" bash -c "[ $RC = 0 ] && grep -q '4-bit baked model; not used with --bits 8' <<<\"\$1\" && ! grep -q 'baked 8-bit model found' <<<\"\$1\"" _ "$OUT"
 
 echo
 echo "$PASS passed, $FAIL failed"
