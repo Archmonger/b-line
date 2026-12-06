@@ -74,8 +74,26 @@ echo "hf $*" >> "$FAKE_CALLS"
 repo=$2; while [ $# -gt 0 ]; do case $1 in --local-dir) dir=$2; shift ;; esac; shift; done
 mkdir -p "$dir"
 # FAKE_HF_FAIL=FILE: when FILE exists, stop half way once (a part file written, exit 1), as a cut connection does
-if [ -n "${FAKE_HF_FAIL:-}" ] && [ -e "$FAKE_HF_FAIL" ]; then rm -f "$FAKE_HF_FAIL"; head -c 4096 /dev/zero > "$dir/part.incomplete"; exit 1; fi
+if [ -n "${FAKE_HF_FAIL:-}" ] && [ -e "$FAKE_HF_FAIL" ]; then rm -f "$FAKE_HF_FAIL"; pf=$dir/part.incomplete
+  case $repo in */Qwen4-35B-A3B-B-Line-int4) mkdir -p "$dir/.cache/huggingface/download"; pf=$dir/.cache/huggingface/download/trunk-00.safetensors.incomplete ;; esac   # the real hf keeps partial files under .cache
+  head -c 4096 /dev/zero > "$pf"; exit 1; fi
 case $repo in
+  */Qwen4-35B-A3B-B-Line-int4)
+    # the pre-baked model: the layout of the real repo (experts-LNN, trunk-NN, ple-int8-NN, config with xenithium_bake, a
+    # subfolder, the list, the hub's .gitattributes). FAKE_HF_BAD=FILE: while FILE exists, its first word breaks the
+    # download: bad (a changed weight), extra (a file not in the list), link (a symlink), sums (another SHA256SUMS), format.
+    mode=; [ -n "${FAKE_HF_BAD:-}" ] && [ -e "$FAKE_HF_BAD" ] && mode=$(cat "$FAKE_HF_BAD")
+    fmt=rtn; [ "$mode" = format ] && fmt=other
+    printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2},"ple_embedding_dtype":"int8","quantization_config":{"quant_method":"auto-round","bits":4,"xenithium_bake":"%s"}}' "$fmt" > "$dir/config.json"
+    for f in experts-L00 experts-L01 trunk-00 ple-int8-00; do { echo "$f"; head -c 4096 /dev/zero; } > "$dir/$f.safetensors"; done
+    mkdir -p "$dir/runtime/mtp-int4-vhead" "$dir/.cache/huggingface"; echo mtp > "$dir/runtime/mtp-int4-vhead/mtp-dense.safetensors"; echo card > "$dir/README.md"
+    echo '* filter=lfs' > "$dir/.gitattributes"; echo meta > "$dir/.cache/huggingface/x"
+    [ "$mode" != bad ] || echo changed >> "$dir/trunk-00.safetensors"
+    [ "$mode" != extra ] || echo evil > "$dir/evil.safetensors"
+    [ "$mode" != link ] || ln -sf /etc/passwd "$dir/link.safetensors"
+    m=$(dirname "$0")/../data/qwen4-35b-a3b-bline-int4.sha256
+    if [ "$mode" = sums ]; then echo "0000000000000000000000000000000000000000000000000000000000000000  other" > "$dir/SHA256SUMS"
+    elif [ -f "$m" ]; then cp "$m" "$dir/SHA256SUMS"; fi ;;
   */Qwen4-35B-A3B)
     printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"num_hidden_layers":2}}' > "$dir/config.json"
     echo '{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}' > "$dir/model.safetensors.index.json"
@@ -122,5 +140,9 @@ while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-d
 exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "${c}c-\$$n-\$PORT" --key-file "\$K"
 X
 done
+chmod +x "$D"/bin/*
+# the checksum list of the fake pre-baked model (what the shipped scripts/data/qwen4-35b-a3b-bline-int4.sha256 is for the real one)
+T=$(mktemp -d); ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int4 --local-dir "$T/m" && cd "$T/m" &&
+  find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int4.sha256" ); rm -rf "$T"
 chmod +x "$S"/*.sh "$D"/bin/* "$D"/oneapi/compiler/2026.2.0/bin/icpx
 echo "$D"

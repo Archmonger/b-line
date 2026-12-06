@@ -5,12 +5,14 @@
 # install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 cards to a served Qwen4-35B-A3B.
 #
 #   scripts/install.sh [--dry-run] [--yes] [--sudo] [--cards N | --pci LIST] [--copies-of 1|2] [--model-dir PATH]...
-#                      [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve] [--force]
+#                      [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve] [--force] [--from-source]
 #                      [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
 #   1 checks   2 runtime   3 build   4 model   5 bake   6 serve   7 router + smoke test
+# Step 4 downloads our pre-baked 4-bit model (about 45 GB, every file checked against scripts/data/*.sha256), so step 5
+# (the bake) is skipped. --from-source downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
 # See docs/install.md. --help lists every flag.
 set -euo pipefail
 
@@ -32,12 +34,22 @@ QWEN_REPO=Qwen/Qwen4-35B-A3B
 QWEN_REV=849378c8db0d4537b7c6731738147378729d8920
 DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2
 DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+# the pre-baked 4-bit model (built from Qwen's originals with scripts/b70/bake.sh; --from-source rebuilds it yourself)
+BAKED_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int4
+# TODO(release): the upload is done (private repo). Replace PLACEHOLDER with the full 40-hex commit of that repo (the upload
+# report names it), make the repo public, then run tests/install/test-install.sh. Until then the installer refuses the
+# download path with a plain message and falls back to --from-source. (BLINE_BAKED_REV is for the tests only.)
+BAKED_REV=${BLINE_BAKED_REV:-PLACEHOLDER}
+BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
+BAKED_MIN_COMMIT=8c9e28b                         # first B-Line commit that loads this format (the Qwen4 port, 4 Dec 2026)
+BAKED_DL_GIB=45 BAKED_NEED_GIB=60                # download size; disk wanted for it (a part folder, then a rename)
 ENGRAM_GIB=21          # the server copies this table into RAM at load, once per copy
 RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
+FROM_SOURCE=0
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
-DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0
+DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0
 CARDS_WANT= PCI_SEL= COPIES_OF=2 MODEL_DIRS=() PORT=8000 HOST=127.0.0.1
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 WAIT_S=${BLINE_WAIT:-900}
@@ -55,7 +67,7 @@ Flags:
                      (more users in total). Odd counts add one 1-card copy.
   --model-dir PATH   use model files already on disk: PATH and its sub-folders are searched by content
                      (the BF16 Qwen4-35B-A3B, the baked 4-bit model, the DFlash2 drafter). Give it more than once
-                     for files in several places. Files found this way are only read, never changed or deleted.
+                     for files in several places. With only the BF16 files on disk, they are baked here (no download). Files found this way are only read, never changed or deleted.
   --models-dir PATH  where downloads and the baked model go: PATH/src and PATH/qwen4-35b-a3b-w4
                      (default ~/models-src and ~/models/qwen4-35b-a3b-w4)
   --port N           the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
@@ -65,6 +77,9 @@ Flags:
   --no-serve         stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
                      that are busy now are only warned about. Run again without it to serve.
   --force            run the driver and build steps again (model files and the bake are found by content)
+  --from-source      do not download the pre-baked 4-bit model (about 45 GB): download Qwen's BF16 originals (about
+                     106 GB) and bake them here with scripts/b70/bake.sh (about 4 minutes, about 190 GB of disk in all).
+                     Use it to check our files, or when the pre-baked download is not wanted.
   --uninstall        stop the servers and remove only what this installer added; model files stay
   --purge-models     with --uninstall: also delete the model files this installer downloaded or baked
 Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GIB (KV spill cap per copy, or off),
@@ -74,7 +89,7 @@ EOF
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;;
+    --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
     --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;;
@@ -515,8 +530,18 @@ if [ "${#MODEL_DIRS[@]}" = 0 ]; then scan_dir "$SRC_DIR"; scan_dir "$MODEL_OUT";
 [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/.bline-baked" ] && valid_kind baked "$MODEL_OUT" && BAKED_DIR=$MODEL_OUT
 fs_of() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done; stat -c %d "$p" 2>/dev/null || echo 0; }
 # what is still to come (a download or bake that stopped half way already holds part of it)
-d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || d_src=$(( 108 - $(du_gib "$SRC_DIR/Qwen4-35B-A3B") ))   # the BF16 download
+# pre-baked download (default) or from source? A BF16 source already on disk is baked, not downloaded around.
+if [ $FROM_SOURCE = 0 ] && [ -z "$BAKED_DIR" ] && [ -z "$BF16_DIR" ]; then
+  if [[ $BAKED_REV =~ ^[0-9a-f]{40}$ ]]; then
+    [ -f "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is missing, so the pre-baked model cannot be checked. Use --from-source."
+    USE_PREBAKED=1
+  else
+    info "the pre-baked model download is not available in this version yet (no published revision is pinned in install.sh): building it from Qwen's originals instead, as --from-source does"
+  fi
+fi
+d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || [ $USE_PREBAKED = 1 ] || d_src=$(( 108 - $(du_gib "$SRC_DIR/Qwen4-35B-A3B") ))   # the BF16 download
 d_out=0; [ -n "$BAKED_DIR" ] || d_out=$(( 80 - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.work") ))     # bake: 58 output + 21 work
+[ $USE_PREBAKED = 0 ] || d_out=$(( BAKED_NEED_GIB - $(du_gib "$MODEL_OUT.part") ))                            # download: 45 + spare
 [ "$d_src" -ge 0 ] || d_src=0; [ "$d_out" -ge 0 ] || d_out=0
 [ -n "$DRAFTER_DIR" ] || d_src=$((d_src+1))
 # the bake writes into MODEL_OUT: never into a folder that holds another model
@@ -534,7 +559,8 @@ w_into() {  # w_into TARGET MODEL_DIR : writing TARGET would change MODEL_DIR's 
 for md in "${MODEL_DIRS[@]}"; do
   tgt=()
   [ -n "$BAKED_DIR" ] || tgt+=("$MODEL_OUT" "$MODEL_OUT.work")
-  [ -n "$BAKED_DIR" ] || [ -n "$BF16_DIR" ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B")
+  [ $USE_PREBAKED = 0 ] || tgt+=("$MODEL_OUT.part")
+  [ -n "$BAKED_DIR" ] || [ -n "$BF16_DIR" ] || [ $USE_PREBAKED = 1 ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B")
   [ -n "$DRAFTER_DIR" ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B-Dflash2")
   for t in "${tgt[@]}"; do
     if w_into "$t" "$md"; then
@@ -548,15 +574,16 @@ if [ $((d_src+d_out)) -le 1 ]; then
   ok "disk: nothing big to download or bake ($disk_src GiB free)"
 else
   if [ "$(fs_of "$SRC_DIR")" = "$(fs_of "$MODEL_OUT")" ]; then
-    [ "$disk_src" -ge $((d_src+d_out+5)) ] || die "disk: about $((d_src+d_out)) GiB are needed (BF16 source $d_src GiB, baking $d_out GiB) and $disk_src GiB are free at $SRC_DIR. Free space, point --models-dir at a bigger disk, or use --model-dir for files you already have."
+    [ "$disk_src" -ge $((d_src+d_out+5)) ] || die "disk: about $((d_src+d_out)) GiB are needed ($( [ $USE_PREBAKED = 1 ] && echo "pre-baked model $d_out GiB, drafter 1 GiB" || echo "BF16 source $d_src GiB, baking $d_out GiB")) and $disk_src GiB are free at $SRC_DIR. Free space, point --models-dir at a bigger disk, or use --model-dir for files you already have."
   else
     [ "$disk_src" -ge $((d_src+5)) ] || die "disk: $d_src GiB are needed for the download at $SRC_DIR and $disk_src GiB are free. Free space or use --models-dir."
     [ "$disk_out" -ge $((d_out+5)) ] || die "disk: $d_out GiB are needed for the baked model at $MODEL_OUT and $disk_out GiB are free. Free space or use --models-dir."
   fi
-  ok "disk: enough room (need about $d_src GiB for downloads and $d_out GiB for baking; $disk_src / $disk_out GiB free)"
+  ok "disk: enough room (need about $d_src GiB for downloads and $d_out GiB for $([ $USE_PREBAKED = 1 ] && echo "the pre-baked model" || echo baking); $disk_src / $disk_out GiB free)"
 fi
 if [ -n "$BAKED_DIR" ]; then ok "model: baked 4-bit model found: $BAKED_DIR"
 elif [ -n "$BF16_DIR" ]; then ok "model: BF16 source found: $BF16_DIR (will be baked, about 4 minutes)"
+elif [ $USE_PREBAKED = 1 ]; then info "model: none on disk: will download the pre-baked 4-bit model $BAKED_REPO (about $BAKED_DL_GIB GB); no bake"
 else info "model: none on disk: will download $QWEN_REPO (about 106 GB), then bake"; fi
 if [ -n "$DRAFTER_DIR" ]; then ok "drafter: found $DRAFTER_DIR"; else info "drafter: not on disk: will download $DRAFT_REPO (about 0.8 GB)"; fi
 # the layout
@@ -691,12 +718,7 @@ check_found() {  # check_found DIR MANIFEST NAME REV : files found on disk
   is_added model "$1" && die "a file in $1 does not match its sha256 (named above). Delete that file and run again: the download resumes and fetches it anew."
   warn "these files differ from revision ${4:0:12}, the one we measured. They may be another revision or damaged. Continuing."
 }
-if [ -n "$BAKED_DIR" ]; then skip "baked model on disk: $BAKED_DIR (no BF16 source needed)"
-elif [ -n "$BF16_DIR" ]; then
-  skip "BF16 source on disk: $BF16_DIR"
-  check_found "$BF16_DIR" "$DATA/qwen4-35b-a3b.sha256" "the Qwen4-35B-A3B files" "$QWEN_REV"
-else
-  info "Downloads $QWEN_REPO at revision ${QWEN_REV:0:12} (about 106 GB, resumable) to $SRC_DIR/Qwen4-35B-A3B."
+need_hf() {  # the hf command, or a plain way to get it
   HF=$(hf_tool)
   if [ -z "$HF" ]; then
     info "The Hugging Face command (hf) is not installed. It comes with: pipx install huggingface_hub (no sudo; needs pipx)."
@@ -711,6 +733,76 @@ else
     elif [ $DRY = 1 ]; then info "(would stop here: pipx is missing; sudo apt install pipx, then pipx install huggingface_hub)"
     else die "pipx is missing: sudo apt install pipx, then pipx install huggingface_hub, then run again (or use --model-dir for files you already have)."; fi
   fi
+}
+
+# the pre-baked model: downloaded into MODEL_OUT.part (a folder the scans never take for a model), checked there, and only
+# then renamed to MODEL_OUT. So a stopped or damaged download is never taken for a finished model, and a rerun resumes.
+prebaked_checks() {  # prebaked_checks DIR : what must hold on top of the sha256 of every listed file
+  python3 -I - "$1" "$DATA/$BAKED_MANIFEST" <<'PY' || return 1
+import json, os, sys
+d, man = sys.argv[1:3]
+want = set(l.split(None, 1)[1].strip().lstrip("*") for l in open(man) if l.strip())
+have, bad = set(), []
+for root, dirs, files in os.walk(d):
+    dirs[:] = [x for x in dirs if not (root == d and x == ".cache")]
+    for f in files + [x for x in dirs if os.path.islink(os.path.join(root, x))]:
+        p = os.path.join(root, f); rel = os.path.relpath(p, d)
+        if os.path.islink(p): bad.append(rel); continue
+        have.add(rel)
+have -= {".gitattributes", "SHA256SUMS"}   # the hub's own file, and the list (compared below)
+if bad: print("not a plain file: " + ", ".join(sorted(bad))); sys.exit(1)
+if have - want: print("files that are not in the checksum list: " + ", ".join(sorted(have - want))); sys.exit(1)
+try:
+    if open(os.path.join(d, "SHA256SUMS"), "rb").read() != open(man, "rb").read(): print("the downloaded SHA256SUMS differs from the one shipped with this installer"); sys.exit(1)
+except OSError: print("SHA256SUMS missing in the download"); sys.exit(1)
+c = json.load(open(os.path.join(d, "config.json")))
+q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
+if q.get("xenithium_bake") != "rtn" or c.get("ple_embedding_dtype") != "int8":
+    print("format: config.json is not this installer's 4-bit format (quantization_config.xenithium_bake rtn, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
+PY
+}
+if [ -n "$BAKED_DIR" ]; then skip "baked model on disk: $BAKED_DIR (no BF16 source needed)"
+elif [ $USE_PREBAKED = 1 ]; then
+  # the engine must know the format: this repo must contain the commit that added it (checked when this is a git checkout)
+  if [ -e "$REPO/.git" ] && command -v git >/dev/null 2>&1; then   # a tarball has no history to ask: its files are this version's
+    { git -C "$REPO" cat-file -e "$BAKED_MIN_COMMIT^{commit}" 2>/dev/null && git -C "$REPO" merge-base --is-ancestor "$BAKED_MIN_COMMIT" HEAD 2>/dev/null; } ||
+      die "this B-Line checkout does not contain commit $BAKED_MIN_COMMIT (an older or a shallow clone), which the pre-baked model needs. Update it (git pull, or git fetch --unshallow), or use --from-source."
+  fi
+  info "Downloads the pre-baked 4-bit model $BAKED_REPO at revision ${BAKED_REV:0:12} (about $BAKED_DL_GIB GB, resumable) to $MODEL_OUT."
+  info "It is Qwen4-35B-A3B quantized with scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
+  info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source."
+  need_hf
+  # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)
+  stale=0
+  if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
+    if [ "$(classify "$MODEL_OUT")" = partial-baked ] && is_added model "$MODEL_OUT"; then stale=1
+    else die "$MODEL_OUT already holds files that are not a finished 4-bit model. Move them, or pick another place with --models-dir."; fi
+  fi
+  confirm "Download $BAKED_REPO (about $BAKED_DL_GIB GB)?" || die "download not confirmed."
+  if [ $stale = 1 ]; then
+    info "removing the unfinished bake at $MODEL_OUT (made by an earlier run of this installer)"
+    act "remove $MODEL_OUT" rm -rf -- "$MODEL_OUT" "$MODEL_OUT.work"
+  fi
+  [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
+  act "download the pre-baked model (resumes where it stopped)" "${HF:-hf}" download "$BAKED_REPO" --revision "$BAKED_REV" --local-dir "$MODEL_OUT.part"
+  if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
+  else
+    # first what is cheap (only listed plain files, our SHA256SUMS, the format), then the hashes: nothing is read through a link
+    prebaked_checks "$MODEL_OUT.part" || die "the download in $MODEL_OUT.part is not what this installer expects (named above). Nothing was used. Delete $MODEL_OUT.part and run again, or use --from-source."
+    verify_sums "$MODEL_OUT.part" "$DATA/$BAKED_MANIFEST" "the pre-baked model" || die "a file does not match its sha256 (named above). Delete that file in $MODEL_OUT.part and run again: the download resumes and fetches it anew. Nothing was used."
+    valid_kind baked "$MODEL_OUT.part" || die "the download is not a complete 4-bit model folder (config.json, every layer's experts file, trunk and ple files)."
+    rm -rf -- "$MODEL_OUT.part/.cache" "$MODEL_OUT.part/.gitattributes"
+    : > "$MODEL_OUT.part/.bline-baked"
+    mkdir -p "$(dirname "$MODEL_OUT")"; mv -T -- "$MODEL_OUT.part" "$MODEL_OUT" || die "could not rename $MODEL_OUT.part to $MODEL_OUT."
+    mark_verified "$MODEL_OUT"
+  fi
+  BAKED_DIR=$MODEL_OUT
+elif [ -n "$BF16_DIR" ]; then
+  skip "BF16 source on disk: $BF16_DIR"
+  check_found "$BF16_DIR" "$DATA/qwen4-35b-a3b.sha256" "the Qwen4-35B-A3B files" "$QWEN_REV"
+else
+  info "Downloads $QWEN_REPO at revision ${QWEN_REV:0:12} (about 106 GB, resumable) to $SRC_DIR/Qwen4-35B-A3B."
+  need_hf
   confirm "Download $QWEN_REPO (about 106 GB)?" || die "download not confirmed."
   [ -e "$SRC_DIR/Qwen4-35B-A3B" ] || added model "$SRC_DIR/Qwen4-35B-A3B"
   act "download Qwen4-35B-A3B (resumes where it stopped)" "${HF:-hf}" download "$QWEN_REPO" --revision "$QWEN_REV" --local-dir "$SRC_DIR/Qwen4-35B-A3B"

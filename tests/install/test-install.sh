@@ -29,7 +29,7 @@ inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status
     BLINE_KERNEL="${KERNEL:-7.0.0-44-generic}" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$PATH" ONEAPI_ROOT="${ONEAPI:-$D/oneapi}" \
     XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="${LIBS-libze_loader.so.1 level_zero/ze_api.h}" \
     BLINE_FAKE_DISK_GB="${DISK:-500}" BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT="${WAIT:-60}" FAKE_FAIL_BUILD="${FAILB:-}" FAKE_CRASH="$D/crash" \
-    FAKE_HF_FAIL="$D/hf-fail" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
+    FAKE_HF_FAIL="$D/hf-fail" FAKE_HF_BAD="$D/hf-bad" BLINE_BAKED_REV="${BREV-}" BLINE_PROBE_CMD="${BLINE_PROBE_CMD:-}" BLINE_SPILL_GIB="${SPILLG-}" BLINE_DEV_DRI="$D/dev/dri" \
     XEN_ONEAPI="${XONE:-/nonexistent}" XEN_DNNL_ROOT="${XDNNL:-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
 }
 calls() { [ -f "$D/calls.log" ] || { echo 0; return; }; grep -c "^$1" "$D/calls.log" || true; }
@@ -496,6 +496,74 @@ chk "...once it is gone: --uninstall removes everything it added" bash -c "[ $RC
 # the one multi-copy layout we measured is labelled measured, the others stay estimates
 machine m21 2; inst --dry-run --port $BP --copies-of 1
 chk "2 cards as 2 x 1: the measured total, not an estimate" bash -c "grep -q '1,557-1,570 tok/s at 16 users per copy (measured' <<<\"\$1\" && ! grep -q 'ESTIMATE ONLY' <<<\"\$1\"" _ "$OUT"
+
+echo "== pre-baked download (default once a revision is pinned), --from-source"
+REV=0123456789abcdef0123456789abcdef01234567
+machine pb0 2; inst --yes --no-serve --port $((BP+120))
+chk "placeholder revision: plain message, falls back to the from-source path (Qwen download + bake)" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision' '$D/calls.log' && ! grep -q 'B-Line-int4' '$D/calls.log' && [ '$(calls bake)' = 1 ]" _ "$OUT"
+machine pb1 2; BREV=not-a-commit inst --dry-run --port $((BP+120))
+chk "a revision that is not 40 hex digits counts as not set (falls back)" has "not available in this version yet"
+machine pb2 2; BREV=$REV inst --dry-run --port $((BP+120))
+chk "dry-run with a revision: plans the pre-baked download, no BF16 download, no bake, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'will download the pre-baked 4-bit model nxtlvltech/Qwen4-35B-A3B-B-Line-int4' <<<\"\$1\" && grep -q 'revision 0123456789ab' <<<\"\$1\" && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision $REV --local-dir .*qwen4-35b-a3b-w4.part' <<<\"\$1\" && ! grep -q 'download Qwen4-35B-A3B' <<<\"\$1\" && ! grep -q 'plan.*bake\|+ bake' <<<\"\$1\" && [ -z \"\$(find '$D/home' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "dry-run with a revision: the checks are announced (sha256, listed files only, rename)" bash -c "grep -q 'check sha256 of the pre-baked model files against qwen4-35b-a3b-bline-int4.sha256' <<<\"\$1\" || grep -q 'sha256 of every file' <<<\"\$1\"" _ "$OUT"
+DISK=65 BREV=$REV inst --dry-run --port $((BP+120))
+chk "disk, pre-baked: 65 GiB free is too little (60 for the model + 1 drafter + 5 spare), numbers named" bash -c "[ $RC != 0 ] && grep -q 'about 61 GiB are needed (pre-baked model 60 GiB, drafter 1 GiB)' <<<\"\$1\"" _ "$OUT"
+DISK=66 BREV=$REV inst --dry-run --port $((BP+120))
+chk "disk, pre-baked: 66 GiB free is enough (not the 194 of the from-source path)" bash -c "[ $RC = 0 ] && grep -q 'disk: enough room (need about 1 GiB for downloads and 60 GiB for the pre-baked model' <<<\"\$1\"" _ "$OUT"
+DISK=193 BREV=$REV inst --dry-run --port $((BP+120)) --from-source
+chk "disk, --from-source: unchanged (193 GiB is too little)" bash -c "[ $RC != 0 ] && grep -q 'BF16 source 109 GiB, baking 80 GiB' <<<\"\$1\"" _ "$OUT"
+BREV=$REV inst --yes --no-serve --port $((BP+120))
+chk "pre-baked: model downloaded at the pinned revision, checked, in place; no BF16 download, no bake" bash -c "[ $RC = 0 ] && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision $REV --local-dir $D/home/models/qwen4-35b-a3b-w4.part' '$D/calls.log' && ! grep -q 'hf download Qwen/' '$D/calls.log' && [ '$(calls bake)' = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4/.cache' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4/.gitattributes' ] && grep -qx done:bake '$D/home/.bline/state'" _ "$OUT"
+chk "pre-baked: the drafter still comes from RadixArk at its pinned revision" grep -q 'hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7' "$D/calls.log"
+chk "pre-baked: step 5 is skipped" has "baked model ready"
+n0=$(calls "hf download nxtlvltech"); BREV=$REV inst --yes --no-serve --port $((BP+120)); n1=$(calls "hf download nxtlvltech")
+chk "pre-baked: a rerun finds the model and downloads nothing" bash -c "[ $RC = 0 ] && [ '$n0' = 1 ] && [ '$n1' = 1 ]"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# files that must stop the install: nothing is renamed into place, nothing is baked, and a fixed rerun finishes
+for mode in bad:"does not match its sha256" extra:"files that are not in the checksum list: evil.safetensors" link:"not a plain file: link.safetensors" sums:"differs from the one shipped" format:"not this installer's 4-bit format"; do
+  k=${mode%%:*}; want=${mode#*:}
+  machine "pbx$k" 2; echo "$k" > "$D/hf-bad"
+  BREV=$REV inst --yes --no-serve --port $((BP+121))
+  chk "pre-baked, $k: stops with the reason ($want); nothing in place, no bake, the part folder kept" bash -c "[ $RC != 0 ] && grep -qF -- \"\$2\" <<<\"\$1\" && grep -q 'Nothing was used' <<<\"\$1\" && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ] && [ -d '$D/home/models/qwen4-35b-a3b-w4.part' ] && [ '$(calls bake)' = 0 ] && ! grep -qx done:bake '$D/home/.bline/state'" _ "$OUT" "$want"
+  rm -f "$D/hf-bad"; case $k in extra|link) rm -rf "$D/home/models/qwen4-35b-a3b-w4.part" ;; esac   # a stray file stays until you delete the part folder, as the message says
+  BREV=$REV inst --yes --no-serve --port $((BP+121))
+  chk "pre-baked, $k: after the cause is gone, the same command finishes (resumes in the part folder)" bash -c "[ $RC = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
+done
+# ...and a stray file left in the part folder keeps stopping the install (it is never deleted for you)
+machine pbstray 2; echo extra > "$D/hf-bad"; BREV=$REV inst --yes --no-serve --port $((BP+121)); rm -f "$D/hf-bad"; BREV=$REV inst --yes --no-serve --port $((BP+121))
+chk "pre-baked, a stray file in the part folder: still stops after the cause is gone (delete the folder, as told)" bash -c "[ $RC != 0 ] && grep -q 'evil.safetensors' <<<\"\$1\" && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ]" _ "$OUT"
+machine pbcut 2; touch "$D/hf-fail"; BREV=$REV inst --yes --no-serve --port $((BP+122))
+chk "pre-baked, connection cut half way: stops, the half download is not taken for a model" bash -c "[ $RC != 0 ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ] && [ -d '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
+BREV=$REV inst --dry-run --port $((BP+122))
+chk "...a dry run then still plans the download (the part folder is not a model)" has "will download the pre-baked 4-bit model"
+BREV=$REV inst --yes --no-serve --port $((BP+122))
+chk "...the rerun finishes it (hf resumes)" bash -c "[ $RC = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
+machine pbfs 2; BREV=$REV inst --yes --no-serve --port $((BP+123)) --from-source
+chk "--from-source with a revision pinned: today's path (Qwen BF16 download + bake), no pre-baked download" bash -c "[ $RC = 0 ] && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int4' '$D/calls.log' && [ '$(calls bake)' = 1 ] && ! grep -q 'pre-baked model download is not available' <<<\"\$1\"" _ "$OUT"
+machine pbmine 2; mkdir -p "$D/home/a"; ( cd "$D/home/a"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B --local-dir bf )
+BREV=$REV inst --yes --no-serve --port $((BP+124)) --model-dir "$D/home/a"
+chk "pre-baked default, BF16 files already on disk: baked from them, nothing downloaded for the model" bash -c "[ $RC = 0 ] && [ '$(calls bake)' = 1 ] && ! grep -q 'B-Line-int4' '$D/calls.log' && ! grep -q 'hf download Qwen/' '$D/calls.log'" _ "$OUT"
+machine pbown 2; mkdir -p "$D/home/models/qwen4-35b-a3b-w4"; echo x > "$D/home/models/qwen4-35b-a3b-w4/mine.txt"
+BREV=$REV inst --yes --no-serve --port $((BP+125))
+chk "pre-baked, a folder of yours at the target: stops, nothing deleted or downloaded" bash -c "[ $RC != 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/mine.txt' ] && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
+machine pbhave 2; mkdir -p "$D/home/b"; ( cd "$D/home/b"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B-B-Line-int4 --local-dir m; cd m && rm -rf .cache .gitattributes && : )
+BREV=$REV inst --yes --no-serve --port $((BP+126)) --model-dir "$D/home/b"
+chk "a baked model given with --model-dir is used as before: no download, no bake" bash -c "[ $RC = 0 ] && ! grep -q 'B-Line-int4' '$D/calls.log' && [ '$(calls bake)' = 0 ]" _ "$OUT"
+# the checkout must contain the commit that added the format (a git checkout is asked; the fake git answers for the test)
+machine pbgit 2; mkdir -p "$RR/.git"; printf '#!/bin/sh\n[ "$3" = cat-file ] && exit 1\nexit 0\n' > "$D/bin/git"; chmod +x "$D/bin/git"
+BREV=$REV inst --yes --no-serve --port $((BP+127))
+chk "pre-baked, a checkout without the format's commit: stops before any download, names --from-source" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit 8c9e28b' <<<\"\$1\" && grep -q -- '--from-source' <<<\"\$1\" && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
+printf '#!/bin/sh\nexit 0\n' > "$D/bin/git"; BREV=$REV inst --yes --no-serve --port $((BP+127)); rmdir "$RR/.git"
+chk "pre-baked, a checkout that has the commit: goes on" bash -c "[ $RC = 0 ] && grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
+# an unfinished bake of ours at the target is removed only after the yes to the download
+machine pbstale 2; MO=$D/home/models/qwen4-35b-a3b-w4; mkdir -p "$D/home/.bline"; ( cd "$D/home" && mkdir -p models && cd models && OUT=$MO FAKE_CALLS=/dev/null "$D/scripts/b70/bake.sh" ); rm -f "$MO/experts-L01.safetensors"
+printf 'model\t%s\n' "$MO" > "$D/home/.bline/added.list"
+BREV=$REV inst --port $((BP+128))
+chk "pre-baked, our unfinished bake at the target, no yes given (no terminal, no --yes): stops, the bake is kept" bash -c "[ $RC != 0 ] && [ -f '$MO/config.json' ] && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
+BREV=$REV inst --yes --no-serve --port $((BP+128))
+chk "pre-baked, our unfinished bake at the target, with the yes: replaced by the download" bash -c "[ $RC = 0 ] && [ -f '$MO/.bline-baked' ] && [ -f '$MO/SHA256SUMS' ] && [ ! -e '$MO.work' ]" _ "$OUT"
+chk "--help lists --from-source" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--from-source'"
+chk "the shipped checksum list has 63 entries and no path with .. or a leading /" bash -c "[ \$(wc -l < '$REPO/scripts/data/qwen4-35b-a3b-bline-int4.sha256') = 63 ] && ! awk '{print \$2}' '$REPO/scripts/data/qwen4-35b-a3b-bline-int4.sha256' | grep -E '(^/|\.\.)'"
 
 echo
 echo "$PASS passed, $FAIL failed"

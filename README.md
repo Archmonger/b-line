@@ -95,7 +95,8 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 
 ```bash
 scripts/install.sh --dry-run     # shows every step, changes nothing
-scripts/install.sh               # checks, GPU driver, build, download, bake, serve; asks before downloads and sudo
+scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked), serve;
+                                 # asks before downloads and sudo. --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
 ```
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a

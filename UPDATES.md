@@ -17,6 +17,18 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-05: the installer downloads a pre-baked 4-bit model
+
+- What changed: `scripts/install.sh` step 4 now downloads the pre-baked 4-bit model (`nxtlvltech/Qwen4-35B-A3B-B-Line-int4`,
+  about 45 GB) at a pinned revision and checks every file against `scripts/data/qwen4-35b-a3b-bline-int4.sha256`; step 5
+  (the bake) is skipped. The files were built from Qwen's originals with `scripts/b70/bake.sh` (round-to-nearest, no
+  calibration data). To rebuild them yourself and verify, run the installer with `--from-source` (Qwen's BF16 originals,
+  about 106 GB, then the bake). The drafter still comes from RadixArk's page. Disk wanted: about 60 GB + 1 GB instead of about 190 GB.
+- Measured on: the installer's fake-machine tests only (`tests/install/`); not run against the real repo yet.
+- Result: no speed or quality change (the same files). Download and check time on a real connection: not measured.
+- Raw logs: not published
+- Replaces: nothing
+
 ## 2026-12-05: the installer's first run on real cards (two Arc Pro B70, beside other servers)
 
 - What changed: `scripts/install.sh` gained `--pci`, `--share-host`, `--no-serve` and a busy-card check; then fixes from
