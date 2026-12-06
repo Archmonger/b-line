@@ -249,7 +249,10 @@ systemd user units). Every process it starts carries a tag in its environment, a
 `stop` only signals tagged processes, so a pid file left from before a reboot never hits another program.
 
 The copies do not read the repo's `server.env` (an upstream launcher file for other models). They run the cookbook's
-settings; `XEN_*` lines in `~/.local/share/bline/copies.env` override them for every copy.
+settings; `XEN_*` lines in `~/.local/share/bline/copies.env` override them for every copy. For example, when sharing one
+OpenAI-compatible gateway across multiple backends or models, add `XEN_SERVED_NAME=<your-gateway-model-id>` to
+`~/.local/share/bline/copies.env` so `/v1/models` and request matching use that exact name (otherwise requests for another
+model name return 404).
 
 Use it (the header comes from the key file, so the key stays off the command line):
 
@@ -293,7 +296,9 @@ stops there and removes nothing, so `bline-ctl.sh` can still find and stop it. T
 
 ## Not covered
 
-Docker mode (use the README's compose path), ModelScope downloads, other models (this installer is for Qwen4-35B-A3B on the
+Docker mode (use the README's compose path — also the supported route on **Ubuntu 24.04**, because Intel's oneAPI 2026.2
+apt packages require `glibc 2.43` from Ubuntu 26.04; native Ubuntu 24.04.5 builds have been reported working by testers,
+exact install details unknown), ModelScope downloads, other models (this installer is for Qwen4-35B-A3B on the
 Arc Pro B70 / B65 / B60), distributions without `dpkg-deb`, and any layout of more than 8 cards that we have measured.
 
 ## Tests

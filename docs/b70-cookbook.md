@@ -97,6 +97,13 @@ first of these, then the lib folder beside the `icpx` on your PATH, that holds `
 chose. Set `ONEAPI_LIB=<the folder with libsycl.so>` to pick another; it must hold `libsycl.so*` or the script stops
 and names `ONEAPI_LIB`.
 
+**Ubuntu 24.04 hosts.** Intel's oneAPI 2026.2 apt packages require `glibc 2.43` (Ubuntu 26.04; Ubuntu 24.04 ships
+`glibc 2.39`). On Ubuntu 24.04 with a Linux 7.0+ kernel (`xe` driver), use the **Docker image** (`docker/Dockerfile`,
+`compose.yaml`, or `scripts/docker.sh`), which runs Ubuntu 26.04 and oneAPI 2026.2 inside the container over the host's
+kernel and `/dev/dri` (see [README: Run with Docker Compose](../README.md#run-with-docker-compose)). Testers have also
+run natively on Ubuntu 24.04.5 with kernel 7.0 (see [README Replications](../README.md#replications)), but that native
+24.04 path is **reported working only — exact oneAPI install details are unknown and not verified by us**.
+
 ### 2. The 26.44 GPU runtime (no sudo)
 
 ```bash
@@ -124,10 +131,20 @@ before the port) and sometimes `launch-host` on a fresh tree ("MoE ranking none 
 
 ### 4. Weights
 
-(`scripts/install.sh` downloads our pre-baked 4-bit model, `nxtlvltech/Qwen4-35B-A3B-B-Line-int4`, instead of the BF16 download here and the bake in step 5; this section and step 5 are what `--from-source` runs, and how those files are built.)
+**Faster / smaller download (recommended on slow connections):** download our pre-baked 4-bit model (~45 GB instead of
+the ~106 GB BF16 source, and skip step 5; this is what `scripts/install.sh` downloads by default) plus the 0.8 GB drafter:
 
 ```bash
 pipx install huggingface_hub && pipx ensurepath     # the `hf` command; open a new shell after ensurepath
+hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision 52ea655bf0210a328e9f3c46fddcbbf1123c04f8 \
+  --local-dir ~/models/qwen4-35b-a3b-w4             # pre-baked 4-bit, ~45 GB; verify with scripts/data/qwen4-35b-a3b-bline-int4.sha256
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 \
+  --local-dir ~/models-src/Qwen4-35B-A3B-Dflash2    # 395M params, BF16, ~0.8 GB
+```
+
+**Or from Qwen's BF16 originals** (`scripts/install.sh --from-source`, then bake in step 5; ~106 GB download, ~190 GB disk):
+
+```bash
 hf download Qwen/Qwen4-35B-A3B --local-dir ~/models-src/Qwen4-35B-A3B                    # BF16, ~106 GB
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 \
   --local-dir ~/models-src/Qwen4-35B-A3B-Dflash2                                         # 395M params, BF16
@@ -226,7 +243,15 @@ What the settings are:
 | `XEN_PF_*`, `XEN_PREFILL_CHUNK`, `XEN_RESERVE` | 2 cards: see [6a](#6a-prompt-read-switches-two-cards) | the prompt-read switches (`serve-2card.sh` only) |
 
 The server listens on `127.0.0.1:8000` and serves the name `qwen4-35b-a3b`. It has no API key by default: add
-`--api-key-file FILE` or put an authenticating proxy in front before you open it to a network. Try it:
+`--api-key-file FILE` or put an authenticating proxy in front before you open it to a network.
+
+**Sharing one gateway (`XEN_SERVED_NAME`):** requests naming a different `"model"` get HTTP 404. When putting multiple
+instances or models behind one OpenAI-compatible gateway (e.g. LiteLLM, Open WebUI, or nginx), set `XEN_SERVED_NAME`
+before starting the serve script (for example `XEN_SERVED_NAME=qwen4-int4 CARDS=0,1 ... scripts/b70/serve-2card.sh`, or
+in `~/.local/share/bline/copies.env` when using `install.sh`) so `/v1/models` and request routing use the exact ID your
+gateway expects. Pass `--model-alias name1,name2` if one server should accept additional model names.
+
+Try it:
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \

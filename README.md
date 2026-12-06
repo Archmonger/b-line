@@ -124,10 +124,16 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 
 ```bash
 scripts/install.sh --dry-run     # shows every step, changes nothing
-scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked), serve;
-                                 # asks before downloads and sudo. --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
+scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked — avoids
+                                 # the ~106 GB BF16 download on slow lines), serve; asks before downloads and sudo.
+                                 # --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
 scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~142 tok/s; ~60 GB download, sha256 checked)
 ```
+
+**On Ubuntu 24.04?** Intel's oneAPI 2026.2 apt packages need `glibc 2.43` (Ubuntu 26.04; 24.04 has `glibc 2.39`). With a
+Linux 7.0+ kernel (`xe` driver) on Ubuntu 24.04, use the [Docker image](#-deployment--execution) (Ubuntu 26.04 inside
+the container, no oneAPI on the host). Testers have also reported native runs on Ubuntu 24.04.5 (see
+[Replications](#replications)), though that native path is reported-working only with exact install details unknown.
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
 small router. Every step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
@@ -416,7 +422,7 @@ scripts/start-server.sh
 <summary><b>Method 4: Production Docker Containerization</b></summary>
 <br>
 
-Containers share the host's `/dev/dri` and networking interfaces, eliminating containerization latency penalties:
+Containers share the host's `/dev/dri` and networking interfaces, eliminating containerization latency penalties. The host needs only Docker with Compose v2, the `xe` kernel driver (Linux 7.0+) and `/dev/dri` (no oneAPI), so this is also the supported route on **Ubuntu 24.04** hosts (where `glibc 2.39` cannot install oneAPI 2026.2 apt packages directly):
 
 ```bash
 # Start server in detached mode
