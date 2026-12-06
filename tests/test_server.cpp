@@ -4232,6 +4232,24 @@ void test_reasoning_wiring(const std::string &tokdir) {
   post(r.base + "/v1/chat/completions",
        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"chat_template_kwargs\":{\"enable_thinking\":false}}", &st);
   expect(st == 200 && last() == 0, "server: enable_thinking:false leaves reasoning_open off (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"enable_thinking\":false}", &st);
+  expect(st == 200 && last() == 0, "server: top-level enable_thinking:false leaves reasoning_open off (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"enable_thinking\":true}", &st);
+  expect(st == 200 && last() == 1, "server: top-level enable_thinking:true sets reasoning_open on (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"enable_thinking\":false,\"chat_template_kwargs\":{\"enable_thinking\":true}}", &st);
+  expect(st == 200 && last() == 1, "server: explicit chat_template_kwargs.enable_thinking:true wins over top-level false (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}", &st);
+  expect(st == 200 && last() == 0, "server: explicit chat_template_kwargs.enable_thinking:false wins over top-level true (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"enable_thinking\":\"false\"}", &st);
+  expect(st == 400, "server: non-bool top-level enable_thinking returns 400 (got " + std::to_string(st) + ")");
+  post(r.base + "/v1/responses",
+       "{\"input\":\"hi\",\"max_output_tokens\":8,\"enable_thinking\":false}", &st);
+  expect(st == 200 && last() == 0, "server: /v1/responses forwards top-level enable_thinking:false (" + std::to_string(last()) + ")");
   post(r.base + "/v1/completions", "{\"prompt\":\"hi\",\"max_tokens\":8}", &st);
   expect(st == 200 && last() == 0, "server: /v1/completions leaves reasoning_open off (" + std::to_string(last()) + ")");
   r.srv->stop();

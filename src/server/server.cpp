@@ -1408,9 +1408,12 @@ struct Server::Impl final : core::EventSink {
       if (!chat_fmt) return send_error({400, "this model has no chat format; use /v1/completions"});
       const Value* messages = r.get("messages");
       if (!messages) return send_error({400, "messages is required", "BadRequestError", "messages"});
-      // request-level fields override chat_template_kwargs unless null / "auto"; a top-level
-      // reasoning_effort also sets enable_thinking = (effort != "none") when the user did not
-      // pass enable_thinking. The output parser sees the same merged kwargs.
+      // request-level fields override chat_template_kwargs unless null / "auto" (except
+      // enable_thinking, where an explicit chat_template_kwargs.enable_thinking wins over the
+      // top-level boolean); a top-level reasoning_effort also sets enable_thinking = (effort != "none")
+      // when the user did not pass enable_thinking. The output parser sees the same merged kwargs.
+      bool top_et_unused = false;
+      if (!read_bool(r, "enable_thinking", top_et_unused, err)) return send_error(err);
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
       Value alias_effort;  // shared with the offline token tool (server/chat_request.hpp)

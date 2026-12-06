@@ -9,7 +9,7 @@ only because the model writes more thinking.
 
 1. **API:** send `"reasoning_effort": "xhigh"` in the request.
 2. **Or the system prompt:** add the line `Reasoning effort is set to xhigh.`
-3. **Turning thinking off:** `"reasoning_effort": "off"` (or `chat_template_kwargs: {"enable_thinking": false}`).
+3. **Turning thinking off:** `"enable_thinking": false` (top-level or inside `chat_template_kwargs`; an explicit `chat_template_kwargs.enable_thinking` wins if both are sent) or `"reasoning_effort": "off"`.
 4. **Server default in this fork:** `XEN_EFFORT_RAISE=1` (or `--effort-raise 1`) raises `high` and an unset effort
    to `xhigh`, the same rule Qwen3.8's template applies; `medium` stays `high`; `low` and `off` are kept.
    `scripts/b70/serve-1card.sh` and `serve-2card.sh` turn it on, together with `XEN_THINKING_BUDGET=8192`: a reasoning

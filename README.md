@@ -474,6 +474,8 @@ curl -s http://localhost:8000/v1/chat/completions \
 
 *Vision input:* Enable with `XEN_VISION=1`. Accepts base64 `data:` and HTTP URLs for images, or video files parsed directly via FFmpeg (`XEN_VISION_FFMPEG`).
 
+*Thinking toggle:* Chat requests accept top-level `"enable_thinking": true|false` (same meaning as `chat_template_kwargs.enable_thinking`; if both are sent, `chat_template_kwargs.enable_thinking` wins), as well as `"reasoning_effort": "off"`.
+
 ---
 
 ## 📚 Documentation Index

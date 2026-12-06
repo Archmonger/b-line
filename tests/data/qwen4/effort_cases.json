@@ -627,5 +627,51 @@
    }
   },
   "expect_effort": "ERROR"
+ },
+ {
+  "name": "top-enable-thinking-false",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "top-enable-thinking-false+effort-high",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "enable_thinking": false,
+   "reasoning_effort": "high"
+  },
+  "expect_effort": "off"
+ },
+ {
+  "name": "top-enable-thinking-false+kw-true",
+  "request": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "enable_thinking": false,
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "expect_effort": "high"
  }
 ]

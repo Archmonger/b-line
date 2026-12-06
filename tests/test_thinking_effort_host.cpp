@@ -102,6 +102,15 @@ int main() {
   expect(thinking(R"({"reasoning":{"effort":"high"}})") == "on/high", "alias high: thinking on, effort high");
   // kept on purpose (the reference template's rule, "off wins"): enable_thinking true + effort off renders off, no 400
   expect(thinking(R"({"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"off"}})") == "off/off", "enable_thinking true + effort off: off wins (reference template rule)");
+  // top-level enable_thinking (bool): same meaning as chat_template_kwargs.enable_thinking; explicit kwargs wins
+  expect(thinking(R"({"enable_thinking":false})") == "off/-", "top-level enable_thinking=false -> off");
+  expect(thinking(R"({"enable_thinking":true})") == "on/-", "top-level enable_thinking=true -> on");
+  expect(thinking(R"({"enable_thinking":null})") == "unset/-", "top-level enable_thinking=null -> unset");
+  expect(thinking(R"({"enable_thinking":false,"reasoning_effort":"high"})") == "off/high", "top-level enable_thinking=false beats reasoning_effort=high");
+  expect(thinking(R"({"enable_thinking":true,"reasoning_effort":"off"})") == "off/off", "top-level enable_thinking=true + effort off: off wins");
+  expect(thinking(R"({"enable_thinking":false,"chat_template_kwargs":{"preserve_thinking":true}})") == "off/-", "top-level enable_thinking=false applies when kwargs omits it");
+  expect(thinking(R"({"enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true}})") == "on/-", "explicit chat_template_kwargs.enable_thinking=true wins over top-level false");
+  expect(thinking(R"({"enable_thinking":true,"chat_template_kwargs":{"enable_thinking":false}})") == "off/-", "explicit chat_template_kwargs.enable_thinking=false wins over top-level true");
 
   sv::ThinkingTable nodef;
   expect(sv::parse_thinking_table("low=100,high=900", nodef, err) && nodef.def == -1 && sv::thinking_table_engine_default(nodef) == 900, "no default entry: engine default = the largest entry");

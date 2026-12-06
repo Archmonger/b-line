@@ -45,7 +45,7 @@ Effort names clients send are mapped to Qwen4's four efforts by both renderers:
 | medium | high |
 | max, ultra | xhigh |
 
-An explicit `enable_thinking=false` wins over any effort. `--effort-raise 1` renders `high` and an unset effort as
+An explicit `enable_thinking=false` (top-level or inside `chat_template_kwargs`; explicit `chat_template_kwargs.enable_thinking` wins) wins over any effort. `--effort-raise 1` renders `high` and an unset effort as
 `xhigh`.
 
 **Tokenizer.**

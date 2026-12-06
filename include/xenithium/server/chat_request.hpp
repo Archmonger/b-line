@@ -1,5 +1,7 @@
 // How a chat request's reasoning fields become the template's options, shared by the server and the offline
 // token-comparison tool (xenithium-render-tokens) so both run exactly the same code.
+//   * top-level enable_thinking (bool) has the same meaning as chat_template_kwargs.enable_thinking; an explicit
+//     chat_template_kwargs.enable_thinking wins over the top-level field;
 //   * request-level reasoning_effort overrides chat_template_kwargs.reasoning_effort unless null / "auto";
 //   * {"reasoning":{"effort":X}} (OpenRouter style) stands in for it when it is not set;
 //   * a top-level effort also sets enable_thinking = (effort != "none") when the request did not pass enable_thinking;
@@ -20,6 +22,9 @@ inline const json::Value *chat_reasoning_options(const json::Value &r, const jso
   using json::Value;
   static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
   const Value *et = kw ? kw->get("enable_thinking") : nullptr;
+  if (!et) {
+    if (const Value *top_et = r.get("enable_thinking"); top_et && top_et->is_bool()) et = top_et;
+  }
   opt.reasoning_effort = kw ? kw->get("reasoning_effort") : nullptr;
   const Value *top = r.get("reasoning_effort");
   if (!top || top->is_null() || (top->is_string() && top->str == "auto")) {

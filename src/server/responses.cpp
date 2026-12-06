@@ -1,5 +1,6 @@
 // Xenithium · the Responses API over the chat path: the input-item -> message rules, the output
 // items, the streaming state machine.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/server/responses.hpp"
 
 #include <random>
@@ -256,7 +257,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
   }
   for (const char *k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                         "repetition_penalty", "seed", "stop", "ignore_eos", "logit_bias", "parallel_tool_calls",
-                        "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens"})
+                        "chat_template_kwargs", "enable_thinking", "skip_special_tokens", "include_stop_str_in_output", "min_tokens"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
 }
