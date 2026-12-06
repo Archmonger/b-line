@@ -573,8 +573,8 @@ chk "install.sh pins both pre-baked models to a 40-hex revision" bash -c "grep -
 machine b8bad 2
 inst --dry-run --bits 16
 chk "--bits 16: refused (exit 2)" bash -c "[ $RC = 2 ] && grep -q -- '--bits must be 4 or 8' <<<\"\$1\"" _ "$OUT"
-inst --dry-run --bits 8 --copies-of 1
-chk "--bits 8 --copies-of 1: refused (exit 2)" bash -c "[ $RC = 2 ] && grep -q -- '--bits 8 needs 2 cards per copy' <<<\"\$1\"" _ "$OUT"
+machine b8c1x 2; inst --dry-run --bits 8 --copies-of 1 --port $BP
+chk "--bits 8 --copies-of 1 on 2 cards: two 1-card copies (cards 0 and 1), serve-1card, the measured one-card speeds in a warning, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'copy2: card(s) 1 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && ! grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'warn.*8-bit on one card per copy: about 142 tok/s' <<<\"\$1\" && grep -q '183 tok/s together for 4 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 # --bits 4 is byte-for-byte unchanged from the default (1, 2 and 3 cards; both placeholder and pinned revision)
 for n in 1 2 3; do
   machine "b4cmp$n" "$n"
@@ -587,15 +587,27 @@ for n in 1 2 3; do
 done
 machine b4run 2; inst --yes --no-serve --bits 4 --port $((BP+130))
 chk "--bits 4 run: bakes into -w4 without BITS=8" bash -c "[ $RC = 0 ] && grep -q '^bake SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w4 BUILD=$D/build$' '$D/calls.log'"
-# --bits 8 refuses fewer than 2 cards with a plain message
+# --bits 8 on one card: allowed, one 1-card copy with XEN_W8_ONE_CARD=1 and the -w8 name
 machine b8one 1; inst --dry-run --bits 8 --port $BP
-chk "--bits 8 on 1 card (dry-run): refuses with a plain message, writes nothing" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
-inst --yes --bits 8 --port $BP
-chk "--bits 8 on 1 card (real run): stops in checks, nothing fetched or built" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ] && [ '$(calls build)' = 0 ]" _ "$OUT"
+chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (142 / 183, 16 users not measured), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 142 tok/s for one user' <<<\"\$1\" && grep -q '16 users not measured' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+inst --yes --bits 8 --port $((BP+136))
+chk "--bits 8 on 1 card (real run): serve-1card with XEN_W8_ONE_CARD=1 on the w8 model, the smoke test and summary use qwen4-35b-a3b-w8" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+136)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 .*W8ONE=1 ' '$D/calls.log' && ! grep -q '^serve-2card' '$D/calls.log' && grep -q 'smoke test: the model answered: \"hello from 1c-0-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine b8c1 2; inst --dry-run --bits 8 --cards 1 --port $BP
-chk "--bits 8 --cards 1 on a 2-card machine: refuses" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8 --cards 1 on a 2-card machine: one 1-card copy" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --bits 8 --pci 03:00.0 --port $BP
-chk "--bits 8 --pci with 1 card: refuses" bash -c "[ $RC != 0 ] && grep -q 'needs 2 cards' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8 --pci with 1 card: one 1-card copy" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
+# the RAM check for a 1-card 8-bit copy: 30 GB of experts + the 21 GB table + 8 GiB spare = 59 GiB
+machine b8ram1 1 58; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 on 1 card with 58 GiB RAM: refused, plain message (about 30 GB of experts in RAM + 21 GB table, needs 59 GiB)" bash -c "[ $RC != 0 ] && grep -q 'keeps about 30 GB of experts in RAM' <<<\"\$1\" && grep -q 'at least 59 GiB free' <<<\"\$1\" && grep -q 'use 2 cards per copy' <<<\"\$1\"" _ "$OUT"
+machine b8ram2 1 59; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 on 1 card with 59 GiB RAM: enough" bash -c "[ $RC = 0 ] && grep -q 'enough for a 1-card 8-bit copy' <<<\"\$1\"" _ "$OUT"
+machine b8ram3 2 58; inst --dry-run --bits 8 --copies-of 1 --port $BP
+chk "--bits 8 --copies-of 1 on 2 cards with 58 GiB RAM: refused (each 1-card copy needs the experts in RAM)" bash -c "[ $RC != 0 ] && grep -q 'at least 59 GiB free' <<<\"\$1\"" _ "$OUT"
+machine b8ram4 2 100; inst --dry-run --bits 8 --copies-of 1 --port $BP
+chk "--bits 8 --copies-of 1 on 2 cards with 100 GiB RAM: only one 1-card copy fits (59 + 51 = 110 needed for two), the rest said plainly" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'RAM allows only 1 of 2 copies' <<<\"\$1\"" _ "$OUT"
+machine b8ram5 2 30; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 on 2 cards with 30 GiB RAM: the 2-card copy needs only the table (21 + 8 = 29 GiB): enough" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\"" _ "$OUT"
 # --bits 8 dry-run writes nothing (2, 3 and 4 cards)
 for n in 2 3 4; do
   machine "b8dry$n" "$n"; inst --dry-run --bits 8 --port $BP
@@ -604,7 +616,9 @@ done
 machine b8dry2check 2; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 dry-run: shows BITS=8 bake into qwen4-35b-a3b-w8 and 8-bit measured speeds (364 / 801)" bash -c "grep -q 'BITS=8 SRC=.* OUT=.*/qwen4-35b-a3b-w8 .*bake.sh' <<<\"\$1\" && grep -q '1 user 364 tok/s' <<<\"\$1\" && grep -q '801 tok/s' <<<\"\$1\"" _ "$OUT"
 machine b8dry3check 3; inst --dry-run --bits 8 --port $BP
-chk "--bits 8 on 3 cards: pairs cards 0,1 and warns the 3rd card stays unused (no 1-card copy)" bash -c "grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q '0000:05:00.0 stays unused' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8 on 3 cards: a 2-card copy (cards 0,1) plus a 1-card copy (card 2), one router, both speeds shown" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && grep -q 'copy2: card(s) 2 ' <<<\"\$1\" && grep -q 'router: port' <<<\"\$1\" && grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && grep -q 'one user 364 tok/s' <<<\"\$1\" && grep -q 'about 142 tok/s' <<<\"\$1\"" _ "$OUT"
+machine b8ram6 3 79; inst --dry-run --bits 8 --port $BP
+chk "--bits 8 on 3 cards with 79 GiB RAM: the 2-card copy fits, the 1-card copy (needs 51 more) does not: said plainly" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'RAM allows only 1 of 2 copies' <<<\"\$1\"" _ "$OUT"
 # --bits 8 with a placeholder BAKED8_REV (BREV8 unset in these tests) falls back to from-source with BITS=8
 machine b8fb 2; inst --yes --bits 8 --port $((BP+132))
 chk "--bits 8 with placeholder BAKED8_REV: plain message, falls back to from-source with BITS=8, serves -w8" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log' && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"

@@ -39,7 +39,7 @@ The full proof image, with the greedy rows, min-max ranges and the one-card evid
 ### 8-bit experts (`--bits 8`)
 
 An optional build with the routed experts in int8 (one scale per output row, bf16 activations) instead of 4-bit:
-answers closer to the BF16 model, at some speed and half the KV room. It needs 2 cards. The pre-baked files:
+answers closer to the BF16 model, at some speed and half the KV room. 2 cards per copy are recommended; one card works at about 142 tok/s for one user (183 tok/s together for 4 users; 16 users not measured; 4-bit on one card: 334). The pre-baked files:
 [nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8) (about 60 GB).
 
 ```bash
@@ -207,7 +207,7 @@ sets. Each preset in `models/presets/` starts its model with the settings it was
 scripts/install.sh --dry-run     # shows every step, changes nothing
 scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked), serve;
                                  # asks before downloads and sudo. --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
-scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy; ~60 GB download, sha256 checked)
+scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~142 tok/s; ~60 GB download, sha256 checked)
 ```
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a

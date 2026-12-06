@@ -152,12 +152,12 @@ for c in 1 2; do
   n=$([ $c = 1 ] && echo CARD || echo CARDS)
   cat > "$S/serve-${c}card.sh" <<X
 #!/usr/bin/env bash
-echo "serve-${c}card $n=\$$n PORT=\$PORT HOST=\$HOST MODEL=\$MODEL DRAFTER=\$DRAFTER OK=\${XEN_OTHER_SERVER_OK:-} HOT=\${XEN_HOT_RANK:-} SERVE_ENV=\${SERVE_ENV:-} NEO_DIR=\${NEO_DIR:-} args=\$*" >> "\$FAKE_CALLS"
-[ ! -e "\${FAKE_CRASH:-/nonexistent}" ] || { echo "fake crash at start" >&2; exit 3; }
-# as the real serve scripts: an 8-bit bake (w8r1) is refused on one card, and on two it is served as qwen4-35b-a3b-w8
-served=qwen4-35b-a3b
+# as the real serve scripts: an 8-bit bake (w8r1) is served as qwen4-35b-a3b-w8, on one card too (serve-1card.sh sets XEN_W8_ONE_CARD=1 itself)
+served=qwen4-35b-a3b; w8tag=
 if grep -Eq '"xenithium_expert_format": *"w8r1"' "\$MODEL/config.json" 2>/dev/null; then
-  [ ${c} = 2 ] || { echo "fake serve-1card: 8-bit experts need two cards" >&2; exit 1; }; served=qwen4-35b-a3b-w8; fi
+  served=qwen4-35b-a3b-w8; [ ${c} = 1 ] && { export XEN_W8_ONE_CARD=1; w8tag="W8ONE=\$XEN_W8_ONE_CARD "; }; fi
+echo "serve-${c}card $n=\$$n PORT=\$PORT HOST=\$HOST MODEL=\$MODEL DRAFTER=\$DRAFTER OK=\${XEN_OTHER_SERVER_OK:-} HOT=\${XEN_HOT_RANK:-} SERVE_ENV=\${SERVE_ENV:-} NEO_DIR=\${NEO_DIR:-} \${w8tag}args=\$*" >> "\$FAKE_CALLS"
+[ ! -e "\${FAKE_CRASH:-/nonexistent}" ] || { echo "fake crash at start" >&2; exit 3; }
 while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-dir) mkdir -p "\$2" ;; esac; shift; done
 exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "${c}c-\$$n-\$PORT" --key-file "\$K" --served "\$served"
 X
