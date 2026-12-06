@@ -36,10 +36,9 @@ DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2
 DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
 # the pre-baked 4-bit model (built from Qwen's originals with scripts/b70/bake.sh; --from-source rebuilds it yourself)
 BAKED_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int4
-# TODO(release): the upload is done (private repo). Replace PLACEHOLDER with the full 40-hex commit of that repo (the upload
-# report names it), make the repo public, then run tests/install/test-install.sh. Until then the installer refuses the
-# download path with a plain message and falls back to --from-source. (BLINE_BAKED_REV is for the tests only.)
-BAKED_REV=${BLINE_BAKED_REV:-PLACEHOLDER}
+# Pinned revision of that repo (5 Dec 2026 upload). A value that is not a 40-hex commit makes the installer fall back to
+# --from-source with a plain message. (BLINE_BAKED_REV is for the tests only.)
+BAKED_REV=${BLINE_BAKED_REV:-52ea655bf0210a328e9f3c46fddcbbf1123c04f8}
 BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
 BAKED_MIN_COMMIT=8c9e28b                         # first B-Line commit that loads this format (the Qwen4 port, 4 Dec 2026)
 BAKED_DL_GIB=45 BAKED_NEED_GIB=60                # download size; disk wanted for it (a part folder, then a rename)
