@@ -305,6 +305,8 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     in.close();
     return false;
   }
+  // Drain compute queues before transient zeMemAllocHost / VM_BIND so host pinning cannot race active GPU work.
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
   for (int c = 0; c < nc_; ++c) {
     const size_t n = snap_bytes(c);
     r.host[c] = try_alloc_host(fab_, std::max<size_t>(n, 4096));
@@ -327,7 +329,10 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
   const int n = std::min(model::KvPages::pages_for(tokens), kvp_.held_pages(slot));
   if (n <= 0) return 0;
   const bool async = spill_writer_.running();
-  if (!spill_bounce_ && !(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) return 0;
+  if (!spill_bounce_) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+    if (!(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) return 0;
+  }
   sp::Meta m;
   m.key = spill_.next_key();  // the store's (above every key on disk)
   m.kind = sp::kSlotKv;

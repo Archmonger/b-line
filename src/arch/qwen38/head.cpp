@@ -74,7 +74,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
       if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
       static_assert(kernels::kPickWireWords4 * 4 <= 4096, "the pick inbox holds both hops' regions");
       std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), 4096).wait();  // empty is stack-local: finish copy before scope exit
+      q.memcpy(k.wire.inbox, empty.data(), 4096).wait_and_throw();  // empty is stack-local: finish copy before scope exit
       q.memset(k.wire.step, 0, 4);
       q.memset(k.wire.error, 0, 4);
     }

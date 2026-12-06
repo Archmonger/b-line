@@ -10,6 +10,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -54,13 +55,18 @@ size_t Model::snap_bytes(int c) const {
 }
 
 void Model::snap_wait(SnapRec &r, bool throw_err) {
+  std::exception_ptr first_err;
   for (int c = 0; c < nc_; ++c) {
     if (!r.ev_valid[c]) continue;
     r.ev_valid[c] = false;
     sycl::event e = std::move(r.ev[c]);
     r.ev[c] = sycl::event{};
     if (throw_err) {
-      e.wait_and_throw();
+      try {
+        e.wait_and_throw();
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
     } else {
       try {
         e.wait();
@@ -68,6 +74,7 @@ void Model::snap_wait(SnapRec &r, bool throw_err) {
       }
     }
   }
+  if (first_err) std::rethrow_exception(first_err);
 }
 
 void Model::snap_copy(int slot, SnapRec &r, bool save) {
@@ -161,9 +168,9 @@ void Model::snap_sync() {
 void Model::snap_free(int id) {
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  r.used = false;
-  // Wait on this snapshot's last GPU copy event before returning so eviction never leaves a queued copy touching r.host[c].
+  // Wait on every card's last GPU copy event before marking the record free so eviction never leaves a queued copy touching r.host[c].
   snap_wait(r);
+  r.used = false;
 }
 
 void Model::snap_apply(int slot, SnapRec &r) {

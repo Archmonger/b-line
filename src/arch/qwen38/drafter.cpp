@@ -457,8 +457,8 @@ void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden
   if (pass < 0 || pass >= Mtp::kPasses || rows < 1 || rows > Head::kRows || ns < 1 || ns > k::kMaxSegs || seg_rows == 0 || !layout_ok)
     throw std::invalid_argument("qwen38 mtp: pass / rows / segments out of range");
   // Segment records (rows.hpp): position and slot per segment, device words (outside any graph;
-  // the source lives in the Mtp state)
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // do not overwrite pinned M.seg_host while a prior copy reads it
+  // the source lives in the Mtp state). Wait only on this pass's prior memcpy before reusing seg_host[pass].
+  M.wait_seg(pass, nc_);
   int32_t *w = M.seg_host + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec;
   std::fill(w, w + k::kMaxSegs * k::kSegRec, 0);
   int64_t need = 0;
@@ -473,8 +473,11 @@ void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden
     w[i * k::kSegRec + k::kSegSlot] = slot;
     need = std::max(need, pos + nr);
   }
-  for (int c = 0; c < nc_; ++c)
-    fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].seg + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec, w, static_cast<size_t>(ns) * k::kSegRec * 4);
+  for (int c = 0; c < nc_; ++c) {
+    M.seg_ev[pass][c] = fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].seg + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec, w,
+                                               static_cast<size_t>(ns) * k::kSegRec * 4);
+    M.seg_ev_valid[pass][c] = true;
+  }
   if (!kv_only) mtp_noise_upload();
   if (!opt_.graphs || profiling_) {
     mtp_submit(pass, rows, hidden, ids, static_cast<int>(need), seg_rows, kv_only);
@@ -674,33 +677,18 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
   if (m < 1 || static_cast<int>(next.size()) != m || m > M.next_rows) throw std::invalid_argument("qwen38 mtp: prefill rows");
   (void)per;
   std::vector<k::HcState> ds(static_cast<size_t>(nc_));
-  // image positions -> image rows, into the pinned source M.next_host (upstream d0752b9); wait on the per-card H2D
-  // copy events before returning on any path so M.next_host is never overwritten while a prior card's DMA is queued.
+  // image positions -> image rows, into the pinned source M.next_host (upstream d0752b9); wait on any prior
+  // per-card copy event from M.next_host before overwriting it (zero exit stall, zero overwrite race).
+  M.wait_next(nc_);
   std::copy_n(vis_map(next.data(), m, vis_next_), m, M.next_host);
-  sycl::event ids_ev[kMaxCards];
-  bool ids_ev_valid[kMaxCards] = {};
-  struct IdsWaitGuard {
-    sycl::event *ev;
-    bool *valid;
-    int nc;
-    ~IdsWaitGuard() {
-      for (int c = 0; c < nc; ++c) {
-        if (!valid[c]) continue;
-        try {
-          ev[c].wait();
-        } catch (...) {
-        }
-      }
-    }
-  } ids_guard{ids_ev, ids_ev_valid, nc_};
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Card &K = *cards_[static_cast<size_t>(c)];
     Mtp::Card &X = M.cards[static_cast<size_t>(c)];
     k::HcState &st = cs[static_cast<size_t>(c)];
     k::hc_combine(q, hs_.shape, m, st, K.pf.ym);  // the target's hidden of every row -> st.residual()
-    ids_ev[c] = q.memcpy(K.pf.ids, M.next_host, static_cast<size_t>(m) * 4);
-    ids_ev_valid[c] = true;
+    M.next_ev[c] = q.memcpy(K.pf.ids, M.next_host, static_cast<size_t>(m) * 4);
+    M.next_ev_valid[c] = true;
     embed_rows(q, c, K.pf.ids, m, 1, K.pf.xa);
     k::mtp_front_norm(q, H, S, m, K.pf.xa, st.residual(), X.norm_e, X.norm_h, hs_.shape.eps, K.pf.xm, K.pf.hc.xn);
     k::pf_dense(q, m, X.fe, K.pf.xm, H, k::PfOut{K.pf.hc.part, nullptr, H}, K.pf.a8.on());
@@ -796,9 +784,12 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
     }
   const int rows = final_slice(slices - 1);
   // The state draft_after_prefill / draft_chain continue from: the last slice as one pass-1 segment.
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // pinned M.ids_host must not be overwritten while a prior copy reads it
+  M.wait_ids(nc_);  // wait only on prior memcpy reading M.ids_host before overwriting
   for (int r = 0; r < rows; ++r) M.ids_host[r] = next[static_cast<size_t>(4 * (slices - 1) + r)];
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
+  for (int c = 0; c < nc_; ++c) {
+    M.ids_ev[c] = fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
+    M.ids_ev_valid[c] = true;
+  }
   M.p1_segs = {{slot_, pos0 + 4 * (slices - 1)}};
   M.p1_seg_rows = rows;
   M.last_rows = rows;
@@ -823,9 +814,12 @@ void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
   Mtp &M = *mtp_;
   std::vector<std::pair<int, int64_t>> segs;
   for (int s : run_slots_) segs.push_back({s, seqs_[static_cast<size_t>(s)].run_pos});
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // pinned M.ids_host must not be overwritten while a prior copy reads it
+  M.wait_ids(nc_);  // wait only on prior memcpy reading M.ids_host before overwriting
   std::memcpy(M.ids_host, next, static_cast<size_t>(rows) * 4);
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
+  for (int c = 0; c < nc_; ++c) {
+    M.ids_ev[c] = fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
+    M.ids_ev_valid[c] = true;
+  }
   mtp_pass(0, rows, per_card([&](int c) -> const bf16 * { return head_->residual(c); }),
            per_card([&](int c) -> const int32_t * { return M.cards[static_cast<size_t>(c)].ids; }), segs, batch_code_, kv_only);
   // a KV-only pass leaves no picks or chain state: nothing may draft from it

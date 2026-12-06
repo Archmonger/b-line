@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <functional>
 #include <limits>
@@ -1488,15 +1489,23 @@ void Model::snap_sync() {
 void Model::snap_free(int id) {
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen35 model: no such snapshot");
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  r.used = false;  // wait on any queued save/restore copy before returning so r.host cannot be reused/unpinned mid-DMA
-  for (sycl::event &e : r.saved) {
-    e.wait_and_throw();
-    e = sycl::event{};
-  }
-  for (sycl::event &e : r.read) {
-    e.wait_and_throw();
-    e = sycl::event{};
-  }
+  // Wait on every queued save/restore copy before marking the record free so r.host cannot be reused/unpinned mid-DMA.
+  std::exception_ptr first_err;
+  auto drain = [&](std::vector<sycl::event> &evs) {
+    for (sycl::event &e : evs) {
+      sycl::event cur = std::move(e);
+      e = sycl::event{};
+      try {
+        cur.wait_and_throw();
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
+    }
+  };
+  drain(r.saved);
+  drain(r.read);
+  if (first_err) std::rethrow_exception(first_err);
+  r.used = false;
 }
 
 void Model::snap_restore(int slot, int id) {
@@ -2988,6 +2997,29 @@ bool Model::pf_step(int layers) {
   const int H = cfg_.hidden, S = (m + 3) / 4;
   const size_t sl = static_cast<size_t>(4) * H;  // elements per slice
   std::vector<int32_t> pos(static_cast<size_t>(S)), acc(static_cast<size_t>(S));
+  // Declared after pos/acc so any exception unwind drains queued async memcpys before stack-local pos/acc are destroyed,
+  // without stalling the normal hot path (every normal return path drains compute/side queues before exiting).
+  bool pf_drained = true;
+  struct DrainGuard {
+    Fabric &fab;
+    std::vector<std::unique_ptr<Card>> &cards;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (size_t c = 0; c < cards.size(); ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+        if (cards[c]->side) {
+          try {
+            cards[c]->side->wait();
+          } catch (...) {
+          }
+        }
+      }
+    }
+  } pf_guard{fab_, cards_, pf_drained};
   std::vector<int> par(static_cast<size_t>(S)), rows(static_cast<size_t>(S));
   int p = parity_;
   for (int s = 0; s < S; ++s) {
@@ -3055,37 +3087,17 @@ bool Model::pf_step(int layers) {
         fab_.compute(c).memcpy(cards_[c]->pf_res + s * sl, head_->card(static_cast<int>(c)).res, static_cast<size_t>(rows[s]) * H * 2);
     }
   }
-  {
-    // Wait for the small pageable host->device copies (pos, acc, pf_rope_host_) before running layers, so an
-    // exception during layer submission can never destroy stack-local pos/acc while DMA is queued.
-    bool drained = false;
-    struct DrainGuard {
-      Fabric &fab;
-      size_t nc;
-      bool &done;
-      ~DrainGuard() {
-        if (done) return;
-        for (size_t c = 0; c < nc; ++c) {
-          try {
-            fab.compute(c).wait();
-          } catch (...) {
-          }
-        }
-      }
-    } guard{fab_, C, drained};
-    for (size_t c = 0; c < C; ++c) {
-      auto &q = fab_.compute(c);
-      q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
-      q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
-      if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);
-      if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
-                            // takes no image row): position + delta, as their attention rope rows
-        const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
-        trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
-      }
+  pf_drained = false;
+  for (size_t c = 0; c < C; ++c) {
+    auto &q = fab_.compute(c);
+    q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
+    q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
+    if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);
+    if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
+                          // takes no image row): position + delta, as their attention rope rows
+      const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
+      trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
     }
-    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
-    drained = true;
   }
   mark(pf_prof_.embed);
   if (lh_.level > 0)  // the embedded rows, and the slices' position / accept words as the kernels will read them (host copies above)
@@ -3524,6 +3536,7 @@ bool Model::pf_step(int layers) {
       fab_.compute(c).wait_and_throw();
       if (cards_[c]->side) cards_[c]->side->wait_and_throw();
     }
+    pf_drained = true;
     lh_flush();
     pf_prof_.split += split_ms;
     return false;
@@ -3532,6 +3545,7 @@ bool Model::pf_step(int layers) {
   pf_wait_pending();  // the head (and the next chunk's first norm) read every row of the last MLP sum
   if (multi) {
     pf_tail_many(split_ms);
+    pf_drained = true;
     return true;
   }
   // the head: every slice (scoring) or the prompt's last slice
@@ -3604,6 +3618,7 @@ bool Model::pf_step(int layers) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  pf_drained = true;
   lh_flush();
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;
@@ -3847,10 +3862,21 @@ void Model::prefill_abort() {
     qsa_covered_[pf_.slot]=-1;qsa_invalidate_snapshots(pf_.slot,from);
     for(const auto &sg:pf_.segs){qsa_covered_[sg.slot]=-1;qsa_invalidate_snapshots(sg.slot,keep?sg.pos:-1); }
   }
-  pf_wait_pending();
+  try {
+    pf_wait_pending();
+  } catch (...) {
+  }
   for (size_t c = 0; c < cards_.size(); ++c) {
-    fab_.compute(c).wait();
-    if (cards_[c]->side) cards_[c]->side->wait();
+    try {
+      fab_.compute(c).wait();
+    } catch (...) {
+    }
+    if (cards_[c]->side) {
+      try {
+        cards_[c]->side->wait();
+      } catch (...) {
+      }
+    }
   }
   pf_.active = false;  // the slot's state is undefined: reset() before reuse
   save_seq();
@@ -4206,7 +4232,10 @@ void Model::logits(int rows, std::vector<float> &out) {
   if (rows < 0 || rows > head_->rows()) throw std::invalid_argument("model logits: rows 0..rows_cap");
   out.resize(static_cast<size_t>(rows) * V);
   if (!lg_host_) {
-    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // avoid runtime VM_BIND racing active GPU queues
+    for (size_t c = 0; c < C; ++c) {
+      fab_.compute(c).wait_and_throw();  // avoid runtime VM_BIND racing active GPU queues
+      if (cards_[c]->side) cards_[c]->side->wait_and_throw();
+    }
     lg_host_ = static_cast<float *>(fab_.alloc_host(C * per * 4));
   }
   std::vector<sycl::event> ev(C);

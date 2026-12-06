@@ -75,7 +75,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     if (C > 1) {
       k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
       std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), 4096).wait();  // empty is stack-local: finish copy before scope exit
+      q.memcpy(k.wire.inbox, empty.data(), 4096).wait_and_throw();  // empty is stack-local: finish copy before scope exit
       q.memset(k.wire.step, 0, 4);
       q.memset(k.wire.error, 0, 4);
     }

@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -184,6 +185,59 @@ struct Model::Mtp {
   int32_t *ids_host = nullptr;
   int32_t *next_host = nullptr;
   int next_rows = 0;  // next_host's capacity in rows
+  // Per-slot/per-buffer memcpy completion events so overwriting seg_host[pass], ids_host, or next_host only waits for
+  // the prior DMA reading that exact host slice instead of draining the whole compute queue on every pass.
+  sycl::event seg_ev[kPasses][kMaxCards];
+  bool seg_ev_valid[kPasses][kMaxCards] = {};
+  sycl::event ids_ev[kMaxCards];
+  bool ids_ev_valid[kMaxCards] = {};
+  sycl::event next_ev[kMaxCards];
+  bool next_ev_valid[kMaxCards] = {};
+  void wait_seg(int pass, int nc) {
+    std::exception_ptr first_err;
+    for (int c = 0; c < nc; ++c) {
+      if (!seg_ev_valid[pass][c]) continue;
+      seg_ev_valid[pass][c] = false;
+      sycl::event e = std::move(seg_ev[pass][c]);
+      seg_ev[pass][c] = sycl::event{};
+      try {
+        e.wait_and_throw();
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+  }
+  void wait_ids(int nc) {
+    std::exception_ptr first_err;
+    for (int c = 0; c < nc; ++c) {
+      if (!ids_ev_valid[c]) continue;
+      ids_ev_valid[c] = false;
+      sycl::event e = std::move(ids_ev[c]);
+      ids_ev[c] = sycl::event{};
+      try {
+        e.wait_and_throw();
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+  }
+  void wait_next(int nc) {
+    std::exception_ptr first_err;
+    for (int c = 0; c < nc; ++c) {
+      if (!next_ev_valid[c]) continue;
+      next_ev_valid[c] = false;
+      sycl::event e = std::move(next_ev[c]);
+      next_ev[c] = sycl::event{};
+      try {
+        e.wait_and_throw();
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+  }
   kernels::DraftNoiseRec *noise_pin = nullptr;
   std::vector<kernels::DraftNoiseRec> noise_host;  // [slots] the host values of cards[].noise
   bool noise_dirty = true;                             // noise_host changed since the last upload
