@@ -163,7 +163,8 @@ Details, CPU quality numbers and estimates: `docs/qwen4-quant.md` ("Q8 experts o
   fixed since, not yet rerun: the decode gate_up k split (16 at 1-8 rows, 8 at 16-32 broke "16 rows == 8 + 8"), the
   prefill y check (it read h back after a second call, whose list order can differ; now the first call's h, and the
   rerun is compared per assignment), and the h-vs-reference bound for W8 (elements past 4 ulps are held to the fp32
-  summation error bound: near-cancelling g / u, see `tests/test_moe.cpp` `h_ok`).
+  summation error bound: near-cancelling g / u, see `tests/test_moe.cpp` `h_ok`). The bit-exact sections also run gate_up
+  k split 8, the default now.
 
 ## Tools
 
