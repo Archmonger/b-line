@@ -439,6 +439,7 @@ class Backend final : public serve::Backend {
   double prefill_part_ms() const override { return 25; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    be.set_warmup_pending(true);
     if (warmup) {
       const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs));
       std::fprintf(stderr, "server: warm-up took %.0f ms; VRAM free %.2f GiB\n", ms, serve::vram_free_gib(*loader_, *fab_));
@@ -453,6 +454,7 @@ class Backend final : public serve::Backend {
                    gib_per_card().c_str(), res, serve::vram_free_gib(*loader_, *fab_));
     }
     std::fprintf(stderr, "server: KV lending %s\n", model_->kv_lend_note().c_str());  // --kv-lend
+    be.set_warmup_pending(false);
   }
 
  private:

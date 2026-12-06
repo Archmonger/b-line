@@ -249,6 +249,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
   std::memset(seg_pin_, 0, sizeof(seg_words_));
+  // Pre-pin fetch_tok_ (4 KiB) at load so verify_batch() never calls zeMemAllocHost / VM_BIND mid-step.
+  fetch_tok_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(static_cast<size_t>(k::kPickMaxRows) * 4, 4096)));
+  std::memset(fetch_tok_, 0, std::max<size_t>(static_cast<size_t>(k::kPickMaxRows) * 4, 4096));
   if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen38 model: prefill_chunk must be a positive multiple of 4");
   if (opt.prefill_dense_onednn >= 0) k::pf_dense_set_onednn(opt.prefill_dense_onednn);  // (process-wide)
   pf_ple_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2));
@@ -2649,7 +2652,10 @@ void Model::logits(int rows, std::vector<float> &out) {
   const int V = head_->vocab_per_card();
   if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("model logits: rows 0..kRows");
   const size_t n = static_cast<size_t>(rows) * V, per = static_cast<size_t>(Head::kRows) * V;
-  if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
+  if (!lg_host_) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // avoid runtime VM_BIND racing active GPU queues
+    lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
+  }
   sycl::event ev[kMaxCards];
   for (int c = 0; c < nc_; ++c) ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(c).logits, n * 4);
   out.resize(static_cast<size_t>(rows) * nc_ * V);

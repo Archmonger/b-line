@@ -4168,7 +4168,10 @@ void Model::logits(int rows, std::vector<float> &out) {
   const size_t C = cards_.size(), V = static_cast<size_t>(vpc) * C, per = static_cast<size_t>(Head::kRows) * vpc;
   if (rows < 0 || rows > head_->rows()) throw std::invalid_argument("model logits: rows 0..rows_cap");
   out.resize(static_cast<size_t>(rows) * V);
-  if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(C * per * 4));
+  if (!lg_host_) {
+    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // avoid runtime VM_BIND racing active GPU queues
+    lg_host_ = static_cast<float *>(fab_.alloc_host(C * per * 4));
+  }
   std::vector<sycl::event> ev(C);
   for (size_t c = 0; c < C; ++c)
     ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(static_cast<int>(c)).logits, static_cast<size_t>(rows) * vpc * 4);
@@ -4186,12 +4189,12 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   if (rows < 1 || rows > k::kLpMaxRows || rows > head_->rows()) throw std::invalid_argument("qwen35 model: logprob rows 1..32");
   const int V = head_->vocab_per_card();
   const size_t C = cards_.size();
+  for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();  // the head's rows written (and idle before any lazy alloc_host)
   if (lp_dev_.empty())
     for (size_t c = 0; c < C; ++c) {
       lp_dev_.push_back(static_cast<float *>(fab_.alloc(c, static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4)));
       lp_raw_.push_back(static_cast<float *>(fab_.alloc_host(static_cast<size_t>(k::kLpMaxRows) * 4)));
     }
-  for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();  // the head's rows written
   std::vector<sycl::event> ev;
   for (int r = 0; r < rows; ++r) {
     const int32_t t = targets[r];

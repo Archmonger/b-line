@@ -4358,6 +4358,58 @@ void test_health_readiness(const std::string &tokdir) {
     r.th.join();
     be.stop();
   }
+  {
+    // /health must remain 503 during warm_up() even AFTER snap_prepin finishes, and during post-warm_up startup work
+    // (set_warmup_pending, e.g. record_buckets_ahead / kv_fit), even when prefix_cache is off.
+    FakeModel fm(2, 4096, 16, kVocab);
+    fm.snap_cap = 2;
+    fm.prepin_total = 2;
+    fm.pf_us_once = 150000;  // keep warm-up prefill active for 150 ms after snap_prepin finishes
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {tok.token_id("<|im_end|>")};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    core::BatchEngine be(fm, bc);
+
+    xenithium::server::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    xenithium::server::Server srv(cfg, be, tok, chat.get());
+    std::string lerr;
+    expect(srv.listen(lerr), "readiness: warm-up health server listens (" + lerr + ")");
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port());
+    std::thread srv_th([&] { srv.run(); });
+
+    be.set_warmup_pending(true);
+    core::SamplingParams sp;
+    sp.temperature = 0;
+    sp.max_tokens = 2;
+    std::thread warm_th([&] { be.warm_up({{{tok.encode("hello world"), sp}}}); });
+
+    // Wait until snap_prepin has completed while warm_up prefill is still executing.
+    const auto t0 = std::chrono::steady_clock::now();
+    while (fm.prepin_done.load() < 2 &&
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 2000)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto hw = xenithium::http::request("GET", base + "/health", "", 10);
+    const auto pw = xenithium::http::request("GET", base + "/ping", "", 10);
+    expect(fm.prepin_done.load() == 2 && !be.ready() && hw.status == 503 && pw.status == 503,
+           "readiness: /health and /ping stay 503 after snap_prepin while warm_up is still running (health=" +
+               std::to_string(hw.status) + ", ping=" + std::to_string(pw.status) + ")");
+    warm_th.join();
+    // warm_up finished, but backend post-warm-up phase (set_warmup_pending) is still active: must remain 503.
+    const auto hp = xenithium::http::request("GET", base + "/health", "", 10);
+    expect(!be.ready() && hp.status == 503,
+           "readiness: /health stays 503 during post-warm_up startup work (status " + std::to_string(hp.status) + ")");
+    be.set_warmup_pending(false);
+    const auto hok = xenithium::http::request("GET", base + "/health", "", 10);
+    expect(be.ready() && hok.status == 200,
+           "readiness: /health returns 200 only after snap_prepin, warm_up, and post-warm_up work finish (status " +
+               std::to_string(hok.status) + ")");
+    srv.stop();
+    srv_th.join();
+  }
 }
 
 void test_server(const std::string &tokdir) {

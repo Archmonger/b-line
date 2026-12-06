@@ -342,6 +342,7 @@ class Backend final : public serve::Backend {
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     if (!warmup) return;
+    be.set_warmup_pending(true);
     Model &m = *model_;
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
@@ -360,6 +361,7 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    be.set_warmup_pending(false);
   }
 
  private:
