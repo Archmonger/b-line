@@ -106,10 +106,15 @@ bool Model::prefill_advance(int layers) {
 }
 
 void Model::prefill_abort() {
-  if (pf_run_) {
-    seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
-    for (const PfRun::Lane &ln : pf_run_->merged ? pf_run_->members : pf_run_->lanes) seqs_[static_cast<size_t>(ln.slot)].broken = true;  // (a merged call: every member)
+  if (!pf_run_) return;
+  // Drain every card's compute and side queues before releasing pf_run_ (R.tokens) or allowing the next
+  // pf_start() / pf_ple_rows() to mutate pf_words_, vis_ids_, pf_rope_host_, or pf_ple_.
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(c).wait();
+    if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
   }
+  seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
+  for (const PfRun::Lane &ln : pf_run_->merged ? pf_run_->members : pf_run_->lanes) seqs_[static_cast<size_t>(ln.slot)].broken = true;  // (a merged call: every member)
   pf_run_.reset();
 }
 
@@ -328,13 +333,38 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
     dev_ids = vis_map(tk, m, vis_ids_);
     if (mrope_on_ && !mg) pf_rope_rows(tk, m);  // image rows' 3-D rope (R.mrope_rows); sq.mrope_d moves to the chunk's end
   }
+  {
+    // Copy pageable host inputs (pf_words_, dev_ids, pf_rope_host_) and wait before launching kernels or returning,
+    // so reallocation, prefill_abort(), or exception unwind can never unmap/free them while GPU DMA is queued.
+    bool drained = false;
+    struct DrainGuard {
+      Fabric &fab;
+      int nc;
+      bool &done;
+      ~DrainGuard() {
+        if (done) return;
+        for (int c = 0; c < nc; ++c) {
+          try {
+            fab.compute(c).wait();
+          } catch (...) {
+          }
+        }
+      }
+    } guard{fab_, nc_, drained};
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[static_cast<size_t>(c)];
+      if (lane_words_at) q.memcpy(K.pf.words, pf_words_.data(), lane_words_at * 4);
+      if (pf_words_.size() > lane_words_at) q.memcpy(K.pf.lane_words, pf_words_.data() + lane_words_at, (pf_words_.size() - lane_words_at) * 4);
+      q.memcpy(K.pf.ids, dev_ids, static_cast<size_t>(m) * 4);
+      if (R.mrope_rows) q.memcpy(K.pf.rope_rows, pf_rope_host_.data(), static_cast<size_t>(m) * kMropeRow * 2);
+    }
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+    drained = true;
+  }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Card &K = *cards_[static_cast<size_t>(c)];
-    if (lane_words_at) q.memcpy(K.pf.words, pf_words_.data(), lane_words_at * 4);
-    if (pf_words_.size() > lane_words_at) q.memcpy(K.pf.lane_words, pf_words_.data() + lane_words_at, (pf_words_.size() - lane_words_at) * 4);
-    q.memcpy(K.pf.ids, dev_ids, static_cast<size_t>(m) * 4);
-    if (R.mrope_rows) q.memcpy(K.pf.rope_rows, pf_rope_host_.data(), static_cast<size_t>(m) * kMropeRow * 2);
     const k::HcState &hst = head_->state(c);
     k::HcState &st = R.cs[static_cast<size_t>(c)];
     st = hst;
@@ -2264,6 +2294,13 @@ void Model::calib_logits(const int32_t *tokens, int m, const CalibState &in, con
       sink(g0, gr, joined.data());
     }
   } catch (...) {
+    for (int c = 0; c < nc_; ++c) {
+      try {
+        fab_.compute(c).wait();
+        if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+      } catch (...) {
+      }
+    }
     pf_skip_ple_ = false;
     pf_run_.reset();
     throw;
