@@ -75,7 +75,7 @@ repo=$2; while [ $# -gt 0 ]; do case $1 in --local-dir) dir=$2; shift ;; esac; s
 mkdir -p "$dir"
 # FAKE_HF_FAIL=FILE: when FILE exists, stop half way once (a part file written, exit 1), as a cut connection does
 if [ -n "${FAKE_HF_FAIL:-}" ] && [ -e "$FAKE_HF_FAIL" ]; then rm -f "$FAKE_HF_FAIL"; pf=$dir/part.incomplete
-  case $repo in */Qwen4-35B-A3B-B-Line-int4) mkdir -p "$dir/.cache/huggingface/download"; pf=$dir/.cache/huggingface/download/trunk-00.safetensors.incomplete ;; esac   # the real hf keeps partial files under .cache
+  case $repo in */Qwen4-35B-A3B-B-Line-int4|*/Qwen4-35B-A3B-B-Line-int8) mkdir -p "$dir/.cache/huggingface/download"; pf=$dir/.cache/huggingface/download/trunk-00.safetensors.incomplete ;; esac   # the real hf keeps partial files under .cache
   head -c 4096 /dev/zero > "$pf"; exit 1; fi
 case $repo in
   */Qwen4-35B-A3B-B-Line-int4)
@@ -93,6 +93,19 @@ case $repo in
     [ "$mode" != extra ] || echo evil > "$dir/evil.safetensors"
     [ "$mode" != link ] || ln -sf /etc/passwd "$dir/link.safetensors"
     m=$(dirname "$0")/../data/qwen4-35b-a3b-bline-int4.sha256
+    if [ "$mode" = sums ]; then echo "0000000000000000000000000000000000000000000000000000000000000000  other" > "$dir/SHA256SUMS"
+    elif [ -f "$m" ]; then cp "$m" "$dir/SHA256SUMS"; fi ;;
+  */Qwen4-35B-A3B-B-Line-int8)
+    mode=; [ -n "${FAKE_HF_BAD:-}" ] && [ -e "$FAKE_HF_BAD" ] && mode=$(cat "$FAKE_HF_BAD")
+    fmt=rtn8; [ "$mode" = format ] && fmt=other
+    printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2,"ple_embedding_dtype":"int8"},"quantization_config":{"quant_method":"xenithium","bits":8,"xenithium_expert_format":"w8r1","xenithium_bake":"%s"}}' "$fmt" > "$dir/config.json"
+    for f in experts-L00 experts-L01 trunk-00 ple-int8-00; do { echo "$f-int8"; head -c 4096 /dev/zero; } > "$dir/$f.safetensors"; done
+    mkdir -p "$dir/tokenizer-compat" "$dir/.cache/huggingface"; echo tok > "$dir/tokenizer-compat/tokenizer.json"; echo card8 > "$dir/README.md"   # (no MTP layer in the 8-bit repo)
+    echo '* filter=lfs' > "$dir/.gitattributes"; echo meta > "$dir/.cache/huggingface/x"
+    [ "$mode" != bad ] || echo changed >> "$dir/trunk-00.safetensors"
+    [ "$mode" != extra ] || echo evil > "$dir/evil.safetensors"
+    [ "$mode" != link ] || ln -sf /etc/passwd "$dir/link.safetensors"
+    m=$(dirname "$0")/../data/qwen4-35b-a3b-bline-int8.sha256
     if [ "$mode" = sums ]; then echo "0000000000000000000000000000000000000000000000000000000000000000  other" > "$dir/SHA256SUMS"
     elif [ -f "$m" ]; then cp "$m" "$dir/SHA256SUMS"; fi ;;
   */Qwen4-35B-A3B)
@@ -125,10 +138,14 @@ X
 cat > "$S/bake.sh" <<'X'
 #!/usr/bin/env bash
 # the layout xenithium-bake assemble writes: no index file; experts-LNN, trunk-NN, ple-int8-* and a config with
-# quantization_config (auto-round, xenithium_bake)
-echo "bake SRC=$SRC OUT=$OUT BUILD=${BUILD:-unset}" >> "$FAKE_CALLS"
+# quantization_config (auto-round for 4-bit, xenithium w8r1 for BITS=8, xenithium_bake)
+echo "bake ${BITS:+BITS=$BITS }SRC=$SRC OUT=$OUT BUILD=${BUILD:-unset}" >> "$FAKE_CALLS"
 mkdir -p "$OUT" "$OUT.work/ple"
-printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2},"quantization_config":{"quant_method":"auto-round","bits":4,"xenithium_bake":"rtn"}}' > "$OUT/config.json"
+if [ "${BITS:-4}" = 8 ]; then
+  printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2,"ple_embedding_dtype":"int8"},"quantization_config":{"quant_method":"xenithium","bits":8,"xenithium_expert_format":"w8r1","xenithium_bake":"rtn8"}}' > "$OUT/config.json"
+else
+  printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"num_hidden_layers":2},"quantization_config":{"quant_method":"auto-round","bits":4,"xenithium_bake":"rtn"}}' > "$OUT/config.json"
+fi
 for f in experts-L00 experts-L01 trunk-00 ple-int8-00; do head -c 4096 /dev/zero > "$OUT/$f.safetensors"; done
 X
 for c in 1 2; do
@@ -137,13 +154,19 @@ for c in 1 2; do
 #!/usr/bin/env bash
 echo "serve-${c}card $n=\$$n PORT=\$PORT HOST=\$HOST MODEL=\$MODEL DRAFTER=\$DRAFTER OK=\${XEN_OTHER_SERVER_OK:-} HOT=\${XEN_HOT_RANK:-} SERVE_ENV=\${SERVE_ENV:-} NEO_DIR=\${NEO_DIR:-} args=\$*" >> "\$FAKE_CALLS"
 [ ! -e "\${FAKE_CRASH:-/nonexistent}" ] || { echo "fake crash at start" >&2; exit 3; }
+# as the real serve scripts: an 8-bit bake (w8r1) is refused on one card, and on two it is served as qwen4-35b-a3b-w8
+served=qwen4-35b-a3b
+if grep -Eq '"xenithium_expert_format": *"w8r1"' "\$MODEL/config.json" 2>/dev/null; then
+  [ ${c} = 2 ] || { echo "fake serve-1card: 8-bit experts need two cards" >&2; exit 1; }; served=qwen4-35b-a3b-w8; fi
 while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-dir) mkdir -p "\$2" ;; esac; shift; done
-exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "${c}c-\$$n-\$PORT" --key-file "\$K"
+exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "${c}c-\$$n-\$PORT" --key-file "\$K" --served "\$served"
 X
 done
 chmod +x "$D"/bin/*
 # the checksum list of the fake pre-baked model (what the shipped scripts/data/qwen4-35b-a3b-bline-int4.sha256 is for the real one)
 T=$(mktemp -d); ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int4 --local-dir "$T/m" && cd "$T/m" &&
-  find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int4.sha256" ); rm -rf "$T"
+  find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int4.sha256" )
+( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int8 --local-dir "$T/m8" && cd "$T/m8" &&
+  find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int8.sha256" ); rm -rf "$T"
 chmod +x "$S"/*.sh "$D"/bin/* "$D"/oneapi/compiler/2026.2.0/bin/icpx
 echo "$D"
