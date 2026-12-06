@@ -151,14 +151,19 @@ Details, CPU quality numbers and estimates: `docs/qwen4-quant.md` ("Q8 experts o
   (`pack_dense_i8` tiles + fp32 row scales; 1,583,104 bytes per expert per card at TP2), `moe_tp_layout` / `moe_split_tp`
   / `moe_tp_content` take the format.
 - Kernels: `MoeShape::wfmt`; decode W8 bodies for gate_up / down (every row shape 1-32, row tiers, two- / four-block
-  bodies, the verify and multi-stream steps; one fp32 chain per k part, the row scale once: `dense_gemm`'s int8 sums);
+  bodies, the verify and multi-stream steps; one fp32 chain per k part, the row scale once: `dense_gemm`'s int8 sums;
+  gate_up k split 8 at every row shape, as int4, so a row's bits do not depend on its step's row count);
   prefill W8 blocks (`moe_rows_gate_up_w8_blk` / `moe_rows_down_w8_blk`, 256 GRF); the test helper `moe_swiglu_rows`.
   Refused with int8 experts: W4A8, rotation, the CPU expert path, 64-row steps, segment kernels.
 - Server: `--decode-moe` / `--prefill-moe` take `w8a16` (on an int8 bake `auto` and `w4a16` mean it); one card refused
   unless `XEN_W8_ONE_CARD=1`; four cards, `--moe-cpu`, the MTP drafter refused. Presets `qwen4-35b-a3b-w8.env` /
   `.tp2.env`; `serve-2card.sh` takes an int8 bake, `serve-1card.sh` refuses it.
-- Tests: host `moe-w8-host` (new), `qwen4-host` and `quant-host` extended; GPU `moe` W8 sections written (bit-exact
-  against `dense_gemm` int8 and exact sums, prefill against decode), not yet run.
+- Tests: host `moe-w8-host` (new), `qwen4-host` and `quant-host` extended; GPU `moe` W8 sections (bit-exact against
+  `dense_gemm` int8 and exact sums, prefill against decode). First card run (W1, 5 Dec): 468 checks passed, 14 failed;
+  fixed since, not yet rerun: the decode gate_up k split (16 at 1-8 rows, 8 at 16-32 broke "16 rows == 8 + 8"), the
+  prefill y check (it read h back after a second call, whose list order can differ; now the first call's h, and the
+  rerun is compared per assignment), and the h-vs-reference bound for W8 (elements past 4 ulps are held to the fp32
+  summation error bound: near-cancelling g / u, see `tests/test_moe.cpp` `h_ok`).
 
 ## Tools
 
