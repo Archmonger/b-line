@@ -1607,8 +1607,17 @@ void Model::pf_finish() {
       hst.cur = v.cur ^ shift_cur[c];
       hst.lcur = v.lcur ^ shift_lcur[c];
       hst.lora_ld = v.lora_ld;
-      q.memcpy(hst.res[hst.cur], v.res[v.cur], static_cast<size_t>(k::kDecodeRows) * W * 2);
-      q.memcpy(hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
+      // copy kernel, not d2d q.memcpy: final_mix right behind reads both (a d2d memcpy was seen overtaken on B60 / L0 v2)
+      auto *dr = reinterpret_cast<uint16_t *>(hst.res[hst.cur]);
+      const auto *sr = reinterpret_cast<const uint16_t *>(v.res[v.cur]);
+      float *dl = hst.lora[hst.lcur];
+      const float *sl = v.lora[v.lcur];
+      const size_t nr = static_cast<size_t>(k::kDecodeRows) * W, nl = static_cast<size_t>(k::kDecodeRows) * v.lora_ld;
+      q.parallel_for(sycl::range<1>(std::max(nr, nl)), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        if (i < nr) dr[i] = sr[i];
+        if (i < nl) dl[i] = sl[i];
+      });
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
     head_->lm_pick(rows);
@@ -1906,9 +1915,20 @@ void Model::pf_finish_merged() {
     hst.lora_ld = v.lora_ld;
     for (int i = 0; i < K; ++i) {
       const size_t row = static_cast<size_t>(R.members[static_cast<size_t>(i)].r0 + R.members[static_cast<size_t>(i)].m - 1);
-      q.memcpy(hst.res[hst.cur] + static_cast<size_t>(i) * W, v.res[v.cur] + row * W, static_cast<size_t>(W) * 2);
-      q.memcpy(hst.lora[hst.lcur] + static_cast<size_t>(i) * v.lora_ld, v.lora[v.lcur] + row * v.lora_ld, static_cast<size_t>(v.lora_ld) * 4);
-      q.memcpy(Kc.pf.xa + static_cast<size_t>(i) * H, Kc.pf.ym + row * H, static_cast<size_t>(H) * 2);  // the last layer's pending sum (shared by pf_owner_state)
+      // copy kernel, not d2d q.memcpy: final_mix right behind reads all three (a d2d memcpy was seen overtaken on B60 / L0 v2)
+      auto *dr = reinterpret_cast<uint16_t *>(hst.res[hst.cur] + static_cast<size_t>(i) * W);
+      const auto *sr = reinterpret_cast<const uint16_t *>(v.res[v.cur] + row * W);
+      float *dl = hst.lora[hst.lcur] + static_cast<size_t>(i) * v.lora_ld;
+      const float *sl = v.lora[v.lcur] + row * v.lora_ld;
+      auto *dy = reinterpret_cast<uint16_t *>(Kc.pf.xa + static_cast<size_t>(i) * H);
+      const auto *sy = reinterpret_cast<const uint16_t *>(Kc.pf.ym + row * H);  // the last layer's pending sum (shared by pf_owner_state)
+      const size_t nr = static_cast<size_t>(W), nl = static_cast<size_t>(v.lora_ld), ny = static_cast<size_t>(H);
+      q.parallel_for(sycl::range<1>(std::max(nr, std::max(nl, ny))), [=](sycl::id<1> idx) {
+        const size_t j = idx[0];
+        if (j < nr) dr[j] = sr[j];
+        if (j < nl) dl[j] = sl[j];
+        if (j < ny) dy[j] = sy[j];
+      });
     }
   }
   head_->final_mix(K, per_card([&](int c) { return cards_[static_cast<size_t>(c)]->pf.xa; }));

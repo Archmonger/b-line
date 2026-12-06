@@ -751,8 +751,17 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
       X.st.cur = d.cur;
       X.st.lcur = d.lcur;
       X.st.lora_ld = d.lora_ld;
-      q.memcpy(X.st.res[X.st.cur], d.res[d.cur] + static_cast<size_t>(s) * 4 * W, static_cast<size_t>(k::kDecodeRows) * W * 2);
-      q.memcpy(X.st.lora[X.st.lcur], d.lora[d.lcur] + static_cast<size_t>(s) * 4 * d.lora_ld, static_cast<size_t>(k::kDecodeRows) * d.lora_ld * 4);
+      // copy kernel, not d2d q.memcpy: hc_mixer right behind reads both (a d2d memcpy was seen overtaken on B60 / L0 v2)
+      auto *dr = reinterpret_cast<uint16_t *>(X.st.res[X.st.cur]);
+      const auto *sr = reinterpret_cast<const uint16_t *>(d.res[d.cur] + static_cast<size_t>(s) * 4 * W);
+      float *dl = X.st.lora[X.st.lcur];
+      const float *sl = d.lora[d.lcur] + static_cast<size_t>(s) * 4 * d.lora_ld;
+      const size_t nr = static_cast<size_t>(k::kDecodeRows) * W, nl = static_cast<size_t>(k::kDecodeRows) * d.lora_ld;
+      q.parallel_for(sycl::range<1>(std::max(nr, nl)), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        if (i < nr) dr[i] = sr[i];
+        if (i < nl) dl[i] = sl[i];
+      });
       k::hc_mixer(q, hs_.shape, rows, X.st, K.pf.ym + static_cast<size_t>(s) * 4 * H, X.fin, head_->scratch(c), X.out);
     }
     mtp_lm_pick(rows, per_card([&](int c) -> const bf16 * { return M.cards[static_cast<size_t>(c)].out; }),
@@ -867,8 +876,16 @@ std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &ro
       const Mtp::Card &X = M.cards[static_cast<size_t>(c)];
       for (size_t j = 0; j < live.size(); ++j) {
         const Chain &h = ch[static_cast<size_t>(live[j])];
-        q.memcpy(X.gh + j * W, X.st.res[X.st.cur] + static_cast<size_t>(h.src) * W, static_cast<size_t>(W) * 2);
-        q.memcpy(X.gid + j, X.tok + (kk - 2) * Mtp::kTokStride + h.src, 4);
+        // copy kernel, not d2d q.memcpy: mtp_pass right behind reads both (a d2d memcpy was seen overtaken on B60 / L0 v2)
+        auto *dh = reinterpret_cast<uint16_t *>(X.gh + j * W);
+        const auto *sh = reinterpret_cast<const uint16_t *>(X.st.res[X.st.cur] + static_cast<size_t>(h.src) * W);
+        int32_t *di = X.gid + j;
+        const int32_t *si = X.tok + (kk - 2) * Mtp::kTokStride + h.src;
+        q.parallel_for(sycl::range<1>(static_cast<size_t>(W)), [=](sycl::id<1> idx) {
+          const size_t i = idx[0];
+          dh[i] = sh[i];
+          if (i == 0) *di = *si;
+        });
       }
     }
     for (int i : live) segs.push_back({ch[static_cast<size_t>(i)].slot, ch[static_cast<size_t>(i)].pos1 + kk - 1});
