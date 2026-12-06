@@ -141,6 +141,10 @@ struct DFlashOptions {
   // (ModelOptions::seg_rows 16).
   int wide = 0;
   int tree_wide = 15;
+  // Optional tighter-card free VRAM query (MiB; < 0 = unknown) and headroom floor (MiB) below which pass graphs evict
+  // LRU entries before recording a new one (matching Model::graph_room). 0 = count cap (XEN_DRAFT_GRAPHS) only.
+  std::function<double()> vram_free_mib;
+  double graph_room_mib = 0;
 };
 
 // --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
@@ -360,6 +364,7 @@ class DFlash {
   std::map<GraphKey, Graph> graphs_;
   uint64_t graph_tick_ = 0;
   int graphs_n_ = 0, graphs_evicted_ = 0;
+  int graph_keep_ = -1, graphs_eager_ = 0;
   double graphs_ms_ = 0;
   void submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree = 0);
   double stage_ms_[kStages] = {};

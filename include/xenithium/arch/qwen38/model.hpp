@@ -761,6 +761,9 @@ class Model {
   // returns the graphs recorded.
   int record_layout_graphs(std::span<const std::pair<int, int>> layouts, int64_t max_bound, double min_free_mib);
   std::vector<int64_t> bound_buckets() const;  // every bucket a need up to the capacity maps to, ascending
+  bool kv_lend_on() const { return lend_st_.on; }
+  // Free VRAM headroom (MiB) below which new graphs evict LRU entries (XEN_GRAPH_ROOM_MIB, else 256 with kv-lend, 64 without).
+  double graph_room_mib() const;
   // Card 0's GPU span of the last step: embed start -> pick end (ms).
   double gpu_span_ms() const;
   // Collect card 0's per-module events in the following steps (profile() reads the last one).
@@ -1050,6 +1053,7 @@ class Model {
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
   uint32_t *ple_words_ = nullptr;
   uint32_t ple_seq_ = 0;
+  uint64_t ple_wait_cycles_[kMaxCards] = {};  // calibrated ~1 s GT cycles per card (strictly < xe 5 s job_timeout_ms)
   int64_t bound_bucket(int64_t need) const;  // the QSA grid bound a graph is recorded for (>= need)
   void load_mtp(const std::string &dir);
   // One drafter pass of `rows` rows at position pos: hidden[c] the input states (rows of hc x hidden),

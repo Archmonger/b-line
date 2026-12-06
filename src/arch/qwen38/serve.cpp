@@ -374,13 +374,15 @@ class Backend final : public serve::Backend {
   // placement budget. Buckets past the floor record on first use.
   void record_buckets_ahead(std::span<const int64_t> buckets) {
     if (buckets.empty()) return;
-    // XEN_GRAPH_FLOOR_GIB overrides the 0.125 GiB default (a headroom the graphs must leave on the tighter card)
-    static const double kGraphVramFloorGiB = [] {
+    // XEN_GRAPH_FLOOR_GIB overrides the headroom floor on the tighter card (0.125 GiB default; 0.5 GiB when kv-lend
+    // keeps all KV pool BOs actively lent so pre-recorded bucket graphs do not push them into TTM eviction).
+    static const double env_floor = [] {
       const char *e = std::getenv("XEN_GRAPH_FLOOR_GIB");
       const double v = e && *e ? std::atof(e) : 0.0;
-      return v > 0 ? v : 0.125;
+      return v > 0 ? v : 0.0;
     }();
     Model &m = *model_;
+    const double kGraphVramFloorGiB = env_floor > 0 ? env_floor : (m.kv_lend_on() ? 0.5 : 0.125);
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
     const auto tb = std::chrono::steady_clock::now();
@@ -409,13 +411,8 @@ class Backend final : public serve::Backend {
   // is not taken). They stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use
   // recordings keep (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
   void record_conf_layouts() {
-    // (the room XEN_GRAPH_ROOM_MIB sets when given: Model's graph eviction reads the same variable)
-    static const double kLayoutGraphFloorMiB = [] {
-      const char *e = std::getenv("XEN_GRAPH_ROOM_MIB");
-      const double v = e && *e ? std::atof(e) : 0.0;
-      return (v > 0 ? v : static_cast<double>(kGraphRoomMiB)) + 32;
-    }();
     Model &m = *model_;
+    const double kLayoutGraphFloorMiB = m.graph_room_mib() + 32;
     const auto layouts = adapter_->conf_graph_layouts();
     if (layouts.empty()) {
       std::fprintf(stderr, "server: rows by the drafts' confidence: off (it needs the DFlash drafter alone and steps of 4-row blocks)\n");

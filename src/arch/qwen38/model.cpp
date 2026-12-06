@@ -246,6 +246,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
+  for (int c = 0; c < nc_; ++c) {
+    // Calibrate ple_wait_rows spin bound to ~1 s at reported GT clock (clamped [500M, 2.8B] cycles) so a stall
+    // always times out cleanly inside the kernel well before Linux xe's 5 s job_timeout_ms.
+    const uint32_t mhz = loader_ ? loader_->info(fab_.rank_index(static_cast<size_t>(c))).clock_mhz : 0;
+    const uint64_t cyc = mhz > 0 ? static_cast<uint64_t>(mhz) * 1000000ull : 2800000000ull;
+    ple_wait_cycles_[c] = std::clamp<uint64_t>(cyc, 500000000ull, 2800000000ull);
+  }
   std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
   std::memset(seg_pin_, 0, sizeof(seg_words_));
@@ -754,6 +761,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (opt.dflash_tree > 0 && !opt.mtp_dir.empty()) throw std::invalid_argument("qwen38 model: DFlash draft trees beside the MTP layer (drafters: one with trees)");
     dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
     dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
+    dop.vram_free_mib = [this] { return vram_free_mib(); };
+    dop.graph_room_mib = graph_room_mib();
     arch::DFlashTarget tg;  // the target's sizes, its pinned embedding table, its int8 lm_head rows per card
     tg.hidden = cfg_.hidden, tg.layers = L, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < nc_; ++c) {
@@ -1462,7 +1471,9 @@ void Model::kv_pool_alloc(int pool_pages) {
     auto &q = fab_.compute(c);
     auto dev = [&](size_t bytes, std::vector<void *> &mem) {
       bytes = std::max<size_t>(bytes, 64);
-      void *ptr = fab_.alloc(c, bytes);
+      // When kv-lend is enabled, allocate KV pool BOs uncompressed (honoring XEN_UNCOMPRESSED) so aliasing lent
+      // expert blobs at non-64 KiB offsets with QSA writes and ESIMD uncached loads avoids Battlemage FlatCCS hangs.
+      void *ptr = opt_.kv_lend ? fab_.alloc_uncompressed(c, bytes) : fab_.alloc(c, bytes);
       q.memset(ptr, 0, bytes);
       mem.push_back(ptr);
       return ptr;
@@ -1728,8 +1739,28 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   }
   // Wait for any prior async GPU work before mutating pinned ple_words_[0], seg_pin_, or ids_host_.
   head_->set_ids(tokens, rows);
+  for (int c = 0; c < nc_; ++c) __atomic_store_n(&ple_words_[32 + 16 * c], 0u, __ATOMIC_RELEASE);
   const uint32_t ple_n = ++ple_seq_;
   __atomic_store_n(&ple_words_[0], ple_n, __ATOMIC_RELEASE);  // the step's number, before the submission
+  // Guarantee ple_words_[16] is published even if run_graph()/submit_step() throws after partially submitting
+  // ple_wait_rows on a card, so a host exception can never hang ccs until GuC timeout (DEVICE_LOST).
+  bool ple_published = false;
+  struct PlePublishGuard {
+    uint32_t *words;
+    uint32_t seq;
+    bool &published;
+    Head *head;
+    ~PlePublishGuard() {
+      if (published) return;
+      published = true;
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      __atomic_store_n(&words[16], seq, __ATOMIC_RELEASE);
+      try {
+        head->wait();
+      } catch (...) {
+      }
+    }
+  } ple_guard{ple_words_, ple_n, ple_published, head_.get()};
   const auto t1 = std::chrono::steady_clock::now();
   // Segment records (rows.hpp): position, accept, GDN parity, slot.
   int64_t need = 0;
@@ -1789,6 +1820,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
+    ple_published = true;
     t_.ple_read = since_ms(t2);
     if (err) {
       head_->wait();
@@ -2068,6 +2100,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         // the rows are published by the host while the first layers run (verify_batch)
         k::PleWait pw;
         pw.want = ple_words_, pw.word = ple_words_ + 16, pw.error = ple_words_ + 32 + 16 * c;
+        pw.wait_cycles = ple_wait_cycles_[c];
         const auto w = k::ple_wait_rows(q, pw, rows, ps_.shape.emb, reinterpret_cast<const bf16 *>(ple_pinned_), K.ple_sc.emb);
         auto e = k::ple_decode(q, ps_.shape, rows, nullptr, ps_.w[c], K.ple_st, K.seg, K.ple_sc, st.residual(), 0, k::kSegRec, seg_rows, tree);
         e.up = w;
@@ -2202,13 +2235,20 @@ int Model::graphs_alive() const {
   return static_cast<int>((graphs_ ? graphs_->map.size() : 0) + (mtp_ ? mtp_->graphs.size() : 0) + (pf_graphs_ ? pf_graphs_->map.size() : 0));
 }
 
-int Model::graph_room(bool all) {
-  // XEN_GRAPH_ROOM_MIB (default kGraphRoomMiB): the free VRAM on the tighter card below which new graphs replace old ones
-  static const double kRoom = [] {
+double Model::graph_room_mib() const {
+  // XEN_GRAPH_ROOM_MIB overrides the default headroom on the tighter card below which new graphs evict LRU entries.
+  // When kv-lend is on, keep 256 MiB free so active lent KV BOs are not pushed into TTM eviction; off keeps 64 MiB.
+  static const double env_room = [] {
     const char *e = std::getenv("XEN_GRAPH_ROOM_MIB");
     const double v = e && *e ? std::atof(e) : 0.0;
-    return v > 0 ? v : static_cast<double>(kGraphRoomMiB);
+    return v > 0 ? v : 0.0;
   }();
+  if (env_room > 0) return env_room;
+  return opt_.kv_lend ? 256.0 : static_cast<double>(kGraphRoomMiB);
+}
+
+int Model::graph_room(bool all) {
+  const double kRoom = graph_room_mib();
   const double f0 = vram_free_mib();
   if (!all && (f0 < 0 || f0 >= kRoom)) return 0;
   // A destroyed graph's memory goes back to the driver's pool, which the next recording reuses, not to what sysman

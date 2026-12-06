@@ -46,6 +46,9 @@ class Fabric {
   l0::Queue &copy(size_t r) { return copy_.at(r); }
 
   void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
+  // Device memory allocated with ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED (honoring XEN_UNCOMPRESSED=peer|all|none),
+  // without peer residency or IPC export. Used for KV pool BOs when kv-lend aliases expert blobs at non-64 KiB offsets.
+  void *alloc_uncompressed(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::DevicePeer, devs_.at(r)); }
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: allocated uncompressed (l0::MemKind::DevicePeer), made resident on every rank, then exported (an IPC handle,

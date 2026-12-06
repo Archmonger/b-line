@@ -946,6 +946,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     // per-pass input is in the pinned words / device records.
     const GraphKey key{ns, ctx_rows, block_rows, ctx_row0, par_, tree};
     auto it = graphs_.find(key);
+    bool ran_eager = false;
     if (it == graphs_.end()) {
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
       // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass ends with
@@ -957,47 +958,94 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         const char *sg = std::getenv("XEN_STEP_GRAPHS");
         return sg && sg[0] == '1' ? size_t{72} : size_t{96};
       }();
-      while (graphs_.size() >= cap) {
+      auto evict_one = [&] {
+        if (graphs_.empty()) return false;
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
           if (g->second.used < lru->second.used) lru = g;
         graphs_.erase(lru);
-        if (graphs_evicted_++ == 0)
+        ++graphs_evicted_;
+        return true;
+      };
+      while (graphs_.size() >= cap) {
+        const bool first_cap = graphs_evicted_ == 0;
+        evict_one();
+        if (first_cap)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
       }
-      namespace sx = sycl::ext::oneapi::experimental;
-      const auto tr = std::chrono::steady_clock::now();
-      std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
-      for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
-      const int p0 = par_;
-      for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
-      try {
-        submit(ns, ctx_rows, block_rows, ctx_row0, tree);
-      } catch (...) {
-        for (size_t c = 0; c < C; ++c) g[c].end_recording();
-        par_ = p0;
-        throw;
-      }
-      for (size_t c = 0; c < C; ++c) g[c].end_recording();
-      Graph e;
-      e.end_par = par_;
-      par_ = p0;
-      for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
-      it = graphs_.emplace(key, std::move(e)).first;
-      ++graphs_n_;
-      const double rec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-      graphs_ms_ += rec_ms;
-      // XEN_GRAPH_LOG=1: every pass graph recorded (a recording while serving costs about a pass or more)
+      // VRAM headroom budget (matching Model::graph_room): stop DFlash graphs from pushing active lent KV BOs into TTM
+      // eviction when free VRAM drops below opt_.graph_room_mib.
       static const bool rec_log = util::env_flag("XEN_GRAPH_LOG");
-      if (rec_log)
-        std::fprintf(stderr, "dflash-graph-record at %.1f segs %d ctx %d block %d row0 %d par %d tree %d took %.1f ms (alive %zu, recorded %d, evicted %lld)\n",
-                     std::chrono::duration<double, std::milli>(tr.time_since_epoch()).count(), ns, ctx_rows, block_rows, ctx_row0, p0, tree, rec_ms, graphs_.size(),
-                     graphs_n_, static_cast<long long>(graphs_evicted_));
+      if (opt_.vram_free_mib && opt_.graph_room_mib > 0 && !graphs_.empty()) {
+        const double f0 = opt_.vram_free_mib();
+        if (f0 >= 0 && f0 < opt_.graph_room_mib) {
+          const int alive = static_cast<int>(graphs_.size());
+          const bool first = graph_keep_ < 0;
+          if (first) graph_keep_ = std::max(4, alive * 3 / 4);
+          const int want = alive > graph_keep_ ? std::min(2, alive - graph_keep_ + 1) : alive == graph_keep_ ? 1 : 0;
+          int n = 0;
+          while (n < want && evict_one()) ++n;
+          if (first && n > 0)
+            std::fprintf(stderr, "dflash: pass graphs: below %.0f MiB of free VRAM (%.0f) with %d graphs: new graphs replace LRU, %d kept\n",
+                         opt_.graph_room_mib, f0, alive, graph_keep_);
+          else if (rec_log && n > 0)
+            std::fprintf(stderr, "dflash-graph-evict %d, %zu alive, %.0f MiB free\n", n, graphs_.size(), f0);
+        }
+      }
+      auto try_record = [&]() -> bool {
+        namespace sx = sycl::ext::oneapi::experimental;
+        const auto tr = std::chrono::steady_clock::now();
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+        for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
+        const int p0 = par_;
+        for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
+        try {
+          submit(ns, ctx_rows, block_rows, ctx_row0, tree);
+        } catch (...) {
+          for (size_t c = 0; c < C; ++c) g[c].end_recording();
+          par_ = p0;
+          throw;
+        }
+        for (size_t c = 0; c < C; ++c) g[c].end_recording();
+        Graph e;
+        e.end_par = par_;
+        par_ = p0;
+        try {
+          for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
+        } catch (const std::exception &) {
+          return false;
+        }
+        it = graphs_.emplace(key, std::move(e)).first;
+        ++graphs_n_;
+        const double rec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+        graphs_ms_ += rec_ms;
+        // XEN_GRAPH_LOG=1: every pass graph recorded (a recording while serving costs about a pass or more)
+        if (rec_log)
+          std::fprintf(stderr, "dflash-graph-record at %.1f segs %d ctx %d block %d row0 %d par %d tree %d took %.1f ms (alive %zu, recorded %d, evicted %lld)\n",
+                       std::chrono::duration<double, std::milli>(tr.time_since_epoch()).count(), ns, ctx_rows, block_rows, ctx_row0, p0, tree, rec_ms, graphs_.size(),
+                       graphs_n_, static_cast<long long>(graphs_evicted_));
+        return true;
+      };
+      if (!try_record()) {
+        // Recording failed (likely tight VRAM): evict all cached pass graphs and retry once, then fall back to eager.
+        const int alive = static_cast<int>(graphs_.size());
+        graphs_evicted_ += alive;
+        graphs_.clear();
+        if (graph_keep_ > 0 || alive > 0) graph_keep_ = std::max(4, std::min(graph_keep_ > 0 ? graph_keep_ : alive, alive) * 3 / 4);
+        if (!try_record()) {
+          if (graphs_eager_++ == 0)
+            std::fprintf(stderr, "dflash: pass graph finalize failed after evicting %d graphs; this pass runs without a graph\n", alive);
+          submit(ns, ctx_rows, block_rows, ctx_row0, tree);
+          ran_eager = true;
+        }
+      }
     }
-    it->second.used = ++graph_tick_;
-    // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
-    for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
-    par_ = it->second.end_par;
+    if (!ran_eager) {
+      it->second.used = ++graph_tick_;
+      // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
+      for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
+      par_ = it->second.end_par;
+    }
   }
   const auto tw = std::chrono::steady_clock::now();
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
