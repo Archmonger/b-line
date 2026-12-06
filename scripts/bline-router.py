@@ -24,11 +24,16 @@
 #
 # GET /health on the router: 200 when at least one copy is healthy, else 503 (no key needed).
 # GET /router/status (key needed): the copies' state as JSON.
+# GET /ui and /ui/ (no key): the dashboard shell from --ui-path, with the UI security headers.
+# GET /ui/api/status (key needed): the section 2.4 status JSON, built by bline_ui_lib.py.
+# --no-ui turns both off; without scripts/bline_ui_lib.py next to this script they do not exist.
 import argparse
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
+import os
 import sys
 import threading
 import time
@@ -42,9 +47,30 @@ DROP_REQ = HOP | {"host", "content-length", "expect"}   # Expect: 100-continue w
 DROP_RESP = HOP | {"content-length", "date", "server"}  # send_response() writes its own Date and Server
 MAX_BODY = 256 * 1024 * 1024
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_ui_lib():
+    """bline_ui_lib.py from this script's own directory, via importlib.util: the rooting that works under
+    `python3 -I`, where sys.path cannot find repo-local modules. None when it is not installed; every UI
+    route then degrades to the ordinary 404."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_ui_lib.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_ui_lib", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+UI = load_ui_lib()
+
 
 class Backend:
-    def __init__(self, url):
+    def __init__(self, url, name=None):
         u = urllib.parse.urlparse(url)
         if u.scheme != "http" or not u.hostname:
             raise SystemExit("bline-router: backend must be http://host:port, got %r" % url)
@@ -55,6 +81,8 @@ class Backend:
         self.up = True          # optimistic until the first check
         self.fails = 0
         self.last_error = ""
+        self.name = name or url
+        self.metrics = None     # last /metrics scrape (dict); None when it failed or never ran
 
     def public(self):
         return {"url": self.url, "up": self.up, "inflight": self.inflight, "served": self.served,
@@ -177,7 +205,9 @@ def sticky_key(path, body):
     return hashlib.sha256("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
 
 
-def make_handler(pool, key, args):
+def make_handler(pool, key, args, tracker=None):
+    ui_on = UI is not None and not getattr(args, "no_ui", False)
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         # TCP_NODELAY towards the client: a stream is many small writes, and Nagle's algorithm held some of them back
@@ -215,6 +245,27 @@ def make_handler(pool, key, args):
             got = self.headers.get("Authorization", "")
             return hmac.compare_digest(got.encode(), ("Bearer " + key).encode())
 
+        def _serve_ui(self, t0):
+            # No key needed: the shell is static and carries no secrets. Cache-Control: no-store,
+            # X-Content-Type-Options: nosniff and the CSP come from UI.UI_SECURITY_HEADERS as landed.
+            try:
+                raw = UI.load_ui_html(args.ui_path)
+            except OSError:
+                self._err(404, "the UI shell is not installed at --ui-path", "NotFoundError")
+                return self._log(404, None, t0)
+            self._send(200, raw=raw, ctype="text/html; charset=utf-8", extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _serve_status(self, t0):
+            # key_file_display is a path string only; metrics=None is what drives metrics_ok:false.
+            copies = [{"name": b.name, "url": b.url, "up": b.up, "inflight": b.inflight,
+                       "served": b.served, "last_error": b.last_error, "metrics": b.metrics}
+                      for b in pool.backends]
+            payload = UI.build_status_payload("router", args.api_base, args.key_file_display, copies,
+                                              pool.waiting, tracker=tracker, sysfs_root=args.sysfs)
+            self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_HEAD(self): self._handle()
@@ -245,6 +296,14 @@ def make_handler(pool, key, args):
                 return self._log(200 if up else 503, None, t0)
             if self.command == "OPTIONS" and not path.startswith("/v1/"):
                 return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
+            if path in ("/ui", "/ui/", "/ui/api/status") and ui_on and self.command in ("GET", "HEAD"):
+                if path == "/ui/api/status":
+                    if not self._authorized():   # the payload names the key's path, never its content
+                        self._err(401, "invalid or missing API key", "authentication_error",
+                                  {"WWW-Authenticate": "Bearer"})
+                        return self._log(401, None, t0)
+                    return self._serve_status(t0)
+                return self._serve_ui(t0)        # before the key check: the shell itself holds no secrets
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
@@ -359,7 +418,7 @@ def make_handler(pool, key, args):
     return H
 
 
-def health_loop(pool, interval, stop):
+def health_loop(pool, interval, stop, tracker=None):
     while not stop.is_set():
         for b in pool.backends:
             try:
@@ -368,8 +427,19 @@ def health_loop(pool, interval, stop):
                 r = c.getresponse()
                 r.read()
                 c.close()
-                pool.health_result(b, r.status == 200, "health %d" % r.status)
+                healthy = r.status == 200
+                pool.health_result(b, healthy, "health %d" % r.status)
+                if not healthy:
+                    b.metrics = None
+                elif tracker is not None:
+                    # a copy answering /health without /metrics (a 404) is still healthy: the scrape just
+                    # reports failure, its metric fields go null, nothing here changes its health
+                    ok, metrics = UI.scrape_copy_metrics(b.host, b.port)
+                    b.metrics = metrics if ok else None
+                    if ok:
+                        tracker.update(b.name, metrics, time.monotonic())
             except (OSError, http.client.HTTPException) as e:
+                b.metrics = None
                 pool.health_result(b, False, type(e).__name__)
         stop.wait(interval)
 
@@ -390,7 +460,18 @@ def main():
     ap.add_argument("--read-timeout", type=float, default=3600.0, help="seconds a copy may stay silent mid-answer")
     ap.add_argument("--client-timeout", type=float, default=120.0,
                     help="seconds a client may stay silent while sending, or not read while we write")
+    ap.add_argument("--ui-path", default=os.path.join(HERE, "ui", "index.html"),
+                    help="the dashboard shell served on /ui (default: the repo's scripts/ui/index.html)")
+    ap.add_argument("--key-file-display", default=None,
+                    help="key file path shown by /ui/api/status (the path only, never its content); default --key-file")
+    ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
+    ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and /ui/api/status")
     args = ap.parse_args()
+    if args.key_file_display is None:
+        args.key_file_display = args.key_file
+    if args.api_base is None:
+        args.api_base = "http://%s/v1" % args.listen
     if not args.backend:
         ap.error("at least one --backend")
     key = None
@@ -408,13 +489,15 @@ def main():
         ap.error("--listen HOST:PORT with an IPv4 address or name, e.g. 127.0.0.1:8000")
     if key is None and host not in ("127.0.0.1", "localhost"):
         ap.error("--no-auth only on 127.0.0.1 (anything else would be open to the network without a key)")
-    pool = Pool([Backend(u) for u in args.backend], args.max_inflight, args.max_queue, args.sticky_max,
-                args.health_fails)
+    pool = Pool([Backend(u, "copy%d" % (i + 1)) for i, u in enumerate(args.backend)],
+                args.max_inflight, args.max_queue, args.sticky_max, args.health_fails)
+    # the same id ("copy1"...) keys the tracker samples and the /ui/api/status copies, so decode_tps lines up
+    tracker = UI.MetricsTracker() if UI is not None else None
     stop = threading.Event()
-    threading.Thread(target=health_loop, args=(pool, args.health_interval, stop), daemon=True).start()
+    threading.Thread(target=health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
-    srv = ThreadingHTTPServer((host, int(port)), make_handler(pool, key, args))
+    srv = ThreadingHTTPServer((host, int(port)), make_handler(pool, key, args, tracker))
     sys.stderr.write("bline-router: listening on %s, %d copies, key %s\n"
                      % (args.listen, len(pool.backends), "on" if key else "OFF"))
     sys.stderr.flush()
