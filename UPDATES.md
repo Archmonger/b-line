@@ -17,6 +17,19 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-06: serve scripts think at xhigh with an 8,192-token thinking budget by default
+
+- What changed: `scripts/b70/serve-1card.sh` and `serve-2card.sh` now set `XEN_EFFORT_RAISE=1` (`high` and an unset
+  effort think at `xhigh`) and `XEN_THINKING_BUDGET=8192` (a reasoning block that runs past 8,192 tokens is closed so
+  the model answers; a request's own `thinking_token_budget` wins). Set either to 0 for the official behaviour. The
+  engine is unchanged. Why: a tester saw long reasoning loops at `medium` (which Qwen4's template treats as `high`),
+  and this is the setting that scored best in [docs/qwen4-best-answers.md](docs/qwen4-best-answers.md).
+- Measured on: 2 x Arc Pro B70, our question bank (315) and coding set (108), temperature 0.6 (the 4 Dec runs in
+  qwen4-best-answers.md; not re-measured for this change).
+- Result: `xhigh` + budget 8,192 scored 265 / 102 against 261 / 96 for plain `high`. Speed per token is unchanged; hard
+  questions take longer because the model writes more reasoning.
+- Replaces: the old serve-script defaults (`XEN_EFFORT_RAISE=0`, no thinking budget).
+
 ## 2026-12-05: the installer downloads a pre-baked 4-bit model
 
 - What changed: `scripts/install.sh` step 4 now downloads the pre-baked 4-bit model (`nxtlvltech/Qwen4-35B-A3B-B-Line-int4`,

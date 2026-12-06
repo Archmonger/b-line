@@ -35,7 +35,8 @@ export ZE_AFFINITY_MASK=$CARD ZE_FLAT_DEVICE_HIERARCHY=FLAT XEN_Q38_TP=1
 export XEN_MODEL_ENV=qwen4-35b-a3b XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
 export XEN_KV=${XEN_KV:-int8-v4} XEN_VISION=${XEN_VISION:-1} XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto} XEN_SLOTS=${XEN_SLOTS:-16}
 export XEN_DRAFTER_MODEL=$DRAFTER XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0} XEN_QWEN38_MROPE=${XEN_QWEN38_MROPE:-1}
-export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-0}
+export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-1}   # high and unset effort think at xhigh (0 = the official template)
+export XEN_THINKING_BUDGET=${XEN_THINKING_BUDGET:-8192}   # close a runaway reasoning block after 8,192 tokens (0 = off); a request's own thinking_token_budget wins
 export XEN_RESERVE=${XEN_RESERVE:-1.6}
 # there is no 1-card preset file; these two come from the 2-card one
 export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096} XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}

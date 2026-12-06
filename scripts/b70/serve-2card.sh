@@ -13,7 +13,7 @@
 #   CARDS      the two Level Zero device indices (check with xenithium-probe devices, docs/b70-cookbook.md step 6)  default 0,1
 #   PORT       default 8000; HOST default 127.0.0.1
 #   PROMPT_SWITCHES  1 (default) = the prompt-read switches below on; 0 = all of them off (4,096-row chunks, as before)
-#   Any XEN_* setting below can be overridden from the environment, e.g. XEN_VISION=0 or XEN_EFFORT_RAISE=1.
+#   Any XEN_* setting below can be overridden from the environment, e.g. XEN_VISION=0, XEN_EFFORT_RAISE=0 or XEN_THINKING_BUDGET=0.
 # Ready when it logs "serving on" (about 20-30 s with the native packs from bake.sh).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +39,8 @@ export ZE_AFFINITY_MASK=$CARDS ZE_FLAT_DEVICE_HIERARCHY=FLAT XEN_Q38_TP=2
 export XEN_MODEL_ENV=qwen4-35b-a3b XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
 export XEN_KV=${XEN_KV:-int8-v4} XEN_VISION=${XEN_VISION:-1} XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto} XEN_SLOTS=${XEN_SLOTS:-16}
 export XEN_DRAFTER_MODEL=$DRAFTER XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0} XEN_QWEN38_MROPE=${XEN_QWEN38_MROPE:-1}
-export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-0}
+export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-1}   # high and unset effort think at xhigh (0 = the official template)
+export XEN_THINKING_BUDGET=${XEN_THINKING_BUDGET:-8192}   # close a runaway reasoning block after 8,192 tokens (0 = off); a request's own thinking_token_budget wins
 # XEN_OTHER_SERVER_OK=1   only if another xenithium-server already runs on OTHER cards of this machine
 
 # Prompt-read switches (docs/b70-cookbook.md, step 6a): two cards read prompts about a third faster, same output bits.

@@ -211,7 +211,8 @@ What the settings are:
 | `--drafter-feat-tap 1` | | feed the drafter the input the next layer's attention reads ([drafting.md](drafting.md)) |
 | `--step-rows 32` | | 8-16 users each verify 2-3 drafts per step instead of about 1 |
 | `--decode-wire bf16` | | 2 cards: decode partial sums cross between the cards as bf16 (half the bytes) |
-| `XEN_EFFORT_RAISE` | 0 | 1 = `high` and an unset reasoning effort think at `xhigh`; 0 = the official template |
+| `XEN_EFFORT_RAISE` | 1 | 1 = `high` and an unset reasoning effort think at `xhigh`; 0 = the official template |
+| `XEN_THINKING_BUDGET` | 8192 | the reasoning block is closed after this many tokens so the model answers; a request's own `thinking_token_budget` wins; 0 = no cap |
 | `XEN_PF_*`, `XEN_PREFILL_CHUNK`, `XEN_RESERVE` | 2 cards: see [6a](#6a-prompt-read-switches-two-cards) | the prompt-read switches (`serve-2card.sh` only) |
 
 The server listens on `127.0.0.1:8000` and serves the name `qwen4-35b-a3b`. It has no API key by default: add
@@ -491,8 +492,9 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 - **Runtime and kernel:** we measured on runtime 26.44 and kernel 7.3.7; two replications ran runtime 26.44 on kernel
   7.0.0-44 ([#1](https://github.com/nxtlvlyt/b-line/issues/1), [#2](https://github.com/nxtlvlyt/b-line/issues/2)). Runtime 26.05 gives wrong results; 26.35 is untested.
 - **Vision** was checked with simple images only (a colour; left/right and top/bottom layout).
-- **Thinking:** at `high` Qwen4 thinks briefly and sometimes skips thinking on counting tasks. `XEN_EFFORT_RAISE=1`
-  maps `high` to `xhigh`. There is no thinking budget unless you set one.
+- **Thinking:** at `high` Qwen4 thinks briefly and sometimes skips thinking on counting tasks. The serve scripts
+  set `XEN_EFFORT_RAISE=1` (maps `high` to `xhigh`) and `XEN_THINKING_BUDGET=8192` (a runaway reasoning block is closed
+  after 8,192 tokens); set either to 0 for the official behaviour.
 - **KV cache in NVFP4** (the format the model was trained with) is not built. `XEN_KV_FP4_QAT=1` applies the FP4 round
   trip to int8-v4 KV, off by default, not measured yet.
 - **Tests:** a few bit-exact GPU checks at Qwen4 sizes fail in the `moe` and `gdn` gates while their error-bound
