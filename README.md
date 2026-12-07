@@ -80,6 +80,19 @@ slots, and on kernel 7.0.0-44 `XEN_UNCOMPRESSED=none` changed nothing in #1's co
 Their setup snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
 Tried it on another card or board? Please open an issue with your hardware, kernel, runtime and `xenithium-bench` output.
 
+#### Qwen3.8-Flash-Next on one card (early community result)
+
+B-Line also builds Xenithium's Qwen3.8-Flash-Next path (125B MoE + 51B n-gram table). Full Qwen3.8 docs and a 4-card
+preset are coming; this is a tester's own run, added with their OK.
+
+| Setup | Cards | Model | 1 user, tok/s | Context | Source |
+|---|---|---|---|---|---|
+| Ryzen 9 9950X, 64 GB DDR5, 2 slots, KV pool pinned to 262144, all cold experts on the CPU (`XEN_MOE_CPU=avx512`, 22 threads), fp8 PLE table read from disk, `XEN_HOT_RANK=auto`, `serve-1card.sh --decode-wire bf16 --step-rows 16` with `XEN_SEG_ROWS=8` | 1 x Arc Pro B70 | int4 g128 auto-round (~4.25 bpw) + fp8 PLE, 124.8 GB | 88.4 (an IQ3_S ~3.4 bpw pack on another engine: ~85) | native 262K | Reddit |
+
+Their tips: the KV pool must hold at least one full context (a 131072 pool with a 262144 context exits with code 2);
+step-rows 16 with seg-rows 8 was fastest with the DFlash 2 drafter (8+8 and 32 rows were slower); 22 CPU expert
+threads beat 32 on a 9950X; `XEN_HOT_RANK=auto` makes the second start faster.
+
 ---
 
 **A native C++20 LLM inference engine and OpenAI-compatible server for Intel Arc Pro B-series GPUs (Battlemage / Xe2).**
