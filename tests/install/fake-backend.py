@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
-# A stand-in for one B-Line server, for the install and router tests: /health, /v1/models, /v1/chat/completions
-# (JSON and SSE). A user message containing SLOW takes 1.5 s; DIE ends the process. Answers carry X-Backend: NAME.
+# A stand-in for one B-Line server, for the install and router tests: /health, /metrics, /v1/models,
+# /v1/chat/completions (JSON and SSE). A user message containing SLOW takes 1.5 s; DIE ends the process.
+# Answers carry X-Backend: NAME.
 # --served ID: as the real server, a request that names another model gets 404 (without it any name is taken).
-import argparse, json, os, sys, time
+# GET /metrics needs no key (as the real xenithium-server) and serves Prometheus text whose values advance
+# with wall time, so any two scrapes show movement the UI can rate. A message containing "THINK" streams
+# delta.reasoning chunks before delta.content; stream_options.include_usage adds a final usage chunk
+# (choices: []) last before [DONE].
+import argparse, json, math, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ap = argparse.ArgumentParser()
@@ -16,6 +21,38 @@ ap.add_argument("--slow", type=float, default=1.5)
 ap.add_argument("--served")
 a = ap.parse_args()
 key = open(a.key_file).read().strip() if a.key_file else None
+
+MODEL = a.served or "qwen4-35b-a3b"
+T0 = time.monotonic()
+mlock = threading.Lock()
+mstate = {"gen": 0.0}   # tokens streamed by finished chats, added on top of the wall-time ramp
+
+
+def metrics_text():
+    # Simulated busy server: every value grows with elapsed monotonic time (the counter and the gauges
+    # move between any two scrapes); HELP/TYPE lines and the {model_name="..."} label match the real one.
+    el = time.monotonic() - T0
+    with mlock:
+        extra = mstate["gen"]
+    gen = 4096.0 + 300.0 * el + extra
+    pool = 1048576.0 + 4096.0 * el
+    used = pool * (0.10 + 0.05 * (1.0 - math.exp(-el / 120.0)))
+    running = 1.0 + 0.01 * el
+    slots = 8.0 + 0.01 * el
+    out = []
+
+    def metric(name, mtype, help_, value):
+        out.append("# HELP %s %s" % (name, help_))
+        out.append("# TYPE %s %s" % (name, mtype))
+        out.append('%s{model_name="%s"} %.17g' % (name, MODEL, value))
+
+    metric("vllm:num_requests_running", "gauge", "Requests in decode.", running)
+    metric("vllm:kv_cache_usage_perc", "gauge", "KV pool usage (1 = full).", used / pool)
+    metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", pool)
+    metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", used)
+    metric("vllm:generation_tokens_total", "counter", "Tokens generated.", gen)
+    metric("xenithium:request_slots", "gauge", "Requests the engine runs at once (0 = unlimited).", slots)
+    return ("\n".join(out) + "\n").encode()
 
 
 class H(BaseHTTPRequestHandler):
@@ -46,6 +83,13 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._json({"ok": True})
+        if self.path == "/metrics":   # no auth, like the real xenithium-server
+            b = metrics_text()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("X-Backend", a.name)
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            return
         if not self._ok(): return
         if self.path == "/v1/models":
             return self._json({"object": "list", "data": [{"id": a.served or "qwen4-35b-a3b", "object": "model", "owned_by": a.name}]})
@@ -62,14 +106,29 @@ class H(BaseHTTPRequestHandler):
         if "DIE" in text: os._exit(1)
         if "SLOW" in text: time.sleep(a.slow)
         if d.get("stream"):
+            think = "THINK" in text
+            usage = bool((d.get("stream_options") or {}).get("include_usage"))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream"); self.send_header("X-Backend", a.name)
             self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
             def chunk(s):
                 b = s.encode(); self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n"); self.wfile.flush()
+            def emit(obj):
+                chunk("data: " + json.dumps(obj) + "\n\n")
+            if think:
+                for w in ("thin", "king ", "about ", "this "):
+                    emit({"choices": [{"delta": {"reasoning": w}}], "backend": a.name})
+                    time.sleep(0.05)
+                with mlock:
+                    mstate["gen"] += 12.0
             for i in range(4):
-                chunk("data: " + json.dumps({"choices": [{"delta": {"content": "w%d " % i}}], "backend": a.name}) + "\n\n")
+                emit({"choices": [{"delta": {"content": "w%d " % i}}], "backend": a.name})
                 time.sleep(0.15)
+            if usage:
+                ct = (12 if think else 8) + 4
+                emit({"choices": [], "usage": {"prompt_tokens": 32, "completion_tokens": ct, "total_tokens": 32 + ct}, "backend": a.name})
+                with mlock:
+                    mstate["gen"] += float(ct)
             chunk("data: [DONE]\n\n"); self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
             return
         self._json({"choices": [{"message": {"role": "assistant", "content": "hello from " + a.name}}], "backend": a.name})
