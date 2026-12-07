@@ -797,12 +797,6 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
     const auto d = draft_picks(rows);
     mtp_pf_picks_->insert(mtp_pf_picks_->end(), d.begin(), d.end());
   }
-  for (int c = 0; c < nc_; ++c) {
-    if (ids_ev_valid[c]) {
-      ids_ev[c].wait_and_throw();
-      ids_ev_valid[c] = false;
-    }
-  }
 }
 
 void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
