@@ -1,6 +1,6 @@
 # B-Line: Qwen4 on Intel Arc Pro, built on Xenithium
 
-> **Unofficial modified copy.** B-Line is Xenithium by Niluthon (upstream commit `8cabdb1e`) with changes for
+> **Unofficial modified copy.** B-Line is Xenithium by Niluthon (upstream commit `ab8e45b8`) with changes for
 > Qwen4-35B-A3B and Intel Arc Pro B70 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
 > the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md); the Qwen4 port:
 > [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The title

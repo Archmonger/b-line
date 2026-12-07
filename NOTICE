@@ -23,9 +23,9 @@ license text as the MIT license requires.
 
 Modifications (Apache License 2.0, section 4(b)).
 This branch is an unofficial, modified copy of Xenithium by Niluthon (https://github.com/Niluthon/Xenithium), based on
-upstream commit 8cabdb1e278e73b4b810a7d1b480d49462a5cb46 (2 December 2026). The modifications add Qwen4-35B-A3B
+upstream commit ab8e45b8573b8d1155edec48ec83b89f03974639 (3 December 2026). The modifications add Qwen4-35B-A3B
 support and serving changes for Intel Arc Pro B70 cards; CHANGES.md describes them, every upstream file that was changed
-carries a notice saying so, and `git diff 8cabdb1e278e73b4b810a7d1b480d49462a5cb46` shows them exactly.
+carries a notice saying so, and `git diff ab8e45b8573b8d1155edec48ec83b89f03974639` shows them exactly.
 Modifications Copyright 2026 nxtlvltech, licensed under the Apache License, Version 2.0 (see LICENSE).
 The original LICENSE is kept unchanged. All upstream copyright, patent, trademark and attribution notices above are
 retained. The modifications are not endorsed by Niluthon and have not been contributed upstream.

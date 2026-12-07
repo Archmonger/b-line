@@ -17,6 +17,30 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-06: rebased onto upstream Xenithium `ab8e45b8` + tester and stability fixes (#4, #5)
+
+- What changed: rebased B-Line's Qwen4-35B-A3B port onto Niluthon's Xenithium upstream `master` (`ab8e45b8`, 3 Dec
+  2026; 40 newer upstream commits including PR #36 batched spec-decode accept, PR #33 B60 L0 v2 D2D copy kernels, PR #34
+  prefix-cache policy defaults and resident-snapshot fixes, PR #40 Qwen3 tool-call parser recovery, `prefix_live` short
+  follow-ups, `qwen38` MTP pinned copy, quoted image placeholders, and upstream's docs refresh). Wired upstream's
+  `XEN_ACCEPT_BATCH=1` (off by default) to Qwen4 / `qwen38` draft-tree QSA and PLE accepts (`qsa_kv_move_many`,
+  `ple_move_many`) and ported PR #33's small D2D copy-kernel pattern to `qwen38` head/MTP handoffs and
+  `DFlash::save_step_features`. Merged the pending tester-feedback and crash fixes (issues #4 and #5, plus community
+  feedback): `/health` `503` readiness gating across `snap_prepin` and warm-up, resident PLE `mlock()` with non-fatal
+  fallback and raised memlock limits, Docker `ctest` hard gate excluding only the two known host failures, top-level
+  `"enable_thinking"` boolean, 24 GB Arc Pro B60 support in `scripts/install.sh`, Ubuntu 24.04 Docker and
+  `XEN_SERVED_NAME` docs, prefix-cache snapshot copy-event sync and host/device UAF fixes, `kv-lend` ×
+  `expert-exchange` cross-engine sync + warm-up `DEVICE_LOST` mitigations (behind existing flags), startup device USM /
+  PLE pre-publish / warm-up priming and split fixes, and `scripts/b70/gate-lend-uaf.sh`. Full list:
+  [CHANGES.md](CHANGES.md).
+- Measured on: CPU-only host checks so far (pure-host C++20 unit tests, installer/router suites, `bash -n`, `py_compile`,
+  and JSON checks); full oneAPI build and 1-card / 2-card Arc Pro B70 GPU gates are pending before push.
+- Result: no new GPU speed numbers yet; all defaults when `kv-lend=off` and `XEN_ACCEPT_BATCH` unset are unchanged
+  (except upstream's `--pc-mark-last 1` / `--pc-slot-reserve 1` prefix-cache retention defaults).
+- Raw logs: not published.
+- Replaces: upstream base `8cabdb1e` (2 Dec 2026) -> `ab8e45b8` (3 Dec 2026); earlier card measurements stand until
+  re-gated on this branch.
+
 ## 2026-12-06: 8-bit experts allowed on one card
 
 - What changed: the 8-bit experts model is a supported option on one Arc Pro B70, no longer a refusal. The engine is

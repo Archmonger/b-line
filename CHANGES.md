@@ -1,11 +1,11 @@
 # CHANGES
 
 This branch is an unofficial, modified copy of [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon
-(Apache-2.0), based on upstream commit `8cabdb1e278e73b4b810a7d1b480d49462a5cb46` (2 December 2026). It adds
-Qwen4-35B-A3B support and a set of serving changes made while running Xenithium on Intel Arc Pro B70 cards.
-`git diff 8cabdb1e278e73b4b810a7d1b480d49462a5cb46` shows every change; each changed upstream file also carries a
-short notice saying so (Apache-2.0, section 4(b)). Nothing here has been contributed upstream or is endorsed by
-Niluthon.
+(Apache-2.0), based on upstream commit `ab8e45b8573b8d1155edec48ec83b89f03974639` (3 December 2026; rebased from
+`8cabdb1e` of 2 December 2026). It adds Qwen4-35B-A3B support and a set of serving changes made while running Xenithium
+on Intel Arc Pro B70 cards. `git diff ab8e45b8573b8d1155edec48ec83b89f03974639` shows every change; each changed
+upstream file also carries a short notice saying so (Apache-2.0, section 4(b)). Nothing here has been contributed
+upstream or is endorsed by Niluthon.
 
 New options are off by default. What applies by default: the Qwen4 behaviour (it only exists for Qwen4 folders:
 renderer, span-by-span tokenization, the tokenizer-compat fallback, the markup decode rule, M-RoPE positions for image
@@ -17,6 +17,71 @@ for the new shapes. The flags are listed here and in `xenithium-server --help`; 
 settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_QAT`, `XEN_UNCOMPRESSED`,
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
+
+## Rebase onto upstream Xenithium `ab8e45b8` (3 Dec 2026) and Qwen4 wiring
+
+Rebased the B-Line port onto Niluthon's Xenithium upstream `master` (`ab8e45b8`, 3 December 2026; 40 newer upstream
+commits by Niluthon and upstream contributors):
+
+- Upstream changes brought in from Niluthon's Xenithium:
+  - Batched speculative-decode accept behind `XEN_ACCEPT_BATCH=1` (upstream PR #36, off by default).
+  - Copy kernels for small device-to-device transfers ahead of compute kernels on Arc B60 / Level Zero v2 (upstream
+    PR #33).
+  - Prefix-cache policy switches `--pc-mark-last 0|1` and `--pc-slot-reserve 0|1` (now on by default),
+    `XEN_PC_FORK_UNSHARED`, `XEN_PC_LCP_LOG`, resident-snapshot abort/short-prompt fixes (upstream PR #34), and
+    `prefix_live` continuing short follow-up turns.
+  - `qwen38` MTP prompt pass copying next tokens from pinned `next_host`.
+  - Qwen3 near-miss tool-call recovery and `XEN_TOOL_PARSE_LOG` (upstream PR #40; also applies to Qwen4).
+  - Quoted image placeholders read as text next to real images, over-long prompt context-length errors (upstream
+    PR #31), images with trained QSA and ViT device `attn_scale` (upstream PR #22), `prefix35` repeat/layer-hash probe
+    modes (upstream PR #35), and the upstream README / moved recommended-settings docs refresh.
+- Our Qwen4 / `qwen38` wiring on top of the rebase:
+  - `XEN_ACCEPT_BATCH=1` (off by default, same switch as upstream `qwen35`) now also batches Qwen4 / `qwen38` draft-tree
+    accepts per card: new `qsa_kv_move_many` (all QSA layers and up to 16 segments per launch) and `ple_move_many` (PLE
+    conv-ring moves), with byte-exact GPU tests in `tests/test_qsa.cpp` and `tests/test_ple.cpp` and updated docs /
+    launcher schema (`docs/server-env.md`, `tools/launch/settings.cpp`).
+  - Copy kernels for small D2D head/MTP handoffs in `src/arch/qwen38/{prefill,drafter}.cpp` and
+    `DFlash::save_step_features` in `src/arch/common/dflash.cpp` (ahead of `final_mix`, `hc_mixer`, `mtp_pass`, and
+    `df_rows_gather`, matching upstream PR #33 for Arc B60 / Level Zero v2).
+  - `placeholder_literals` clears `ChatOptions::spans` on its equality re-render so Qwen4's caller spans are never
+    mutated.
+
+## Stability, readiness, and tester feedback fixes (6 Dec 2026)
+
+Fixes prompted by tester reports (issues #4, #5, and community feedback; all engine defaults unchanged unless noted):
+
+- Readiness gate (issue #5): `/health` and `/ping` return HTTP `503` (`Retry-After: 1`) until prefix-cache host buffer
+  pre-pinning (`snap_prepin`), `warm_up()`, and post-warm-up setup (bucket graphs / `kv_fit`) all complete, guarded by a
+  single atomic `ready_bits_` bitmask in `BatchEngine` (fail-closed on warm-up error).
+- Resident PLE `mlock()` (issue #5): `RowReader::make_resident()` calls `::mlock()` so heavy page-cache churn cannot
+  swap out the ~20 GiB PLE table, with a non-fatal fallback and clear warning if `RLIMIT_MEMLOCK` is too low; serve
+  scripts raise `ulimit -l`, `bline-ctl.sh unit` sets `LimitMEMLOCK=infinity`, and `install.sh` warns when the hard
+  limit is below 24 GiB.
+- Prefix-cache snapshot eviction & host/device UAF fixes (issue #5):
+  - `qwen38` and `qwen35` snapshot save/restore/eviction/teardown and Tier-2 spill reload wait on per-card copy events
+    before reusing or unpinning `r.host[c]`, and drain GPU queues before any lazy `alloc_host()`.
+  - `qwen38::Model::prefill_abort()` drains compute and side queues (per-queue `try/catch`) before dropping `pf_run_`;
+    `pf_start()` waits on its small pageable metadata copies; `qwen38` MTP passes track per-buffer copy events
+    (`seg_ev`, `ids_ev`, `next_ev`); `Head::Head()` waits on its TP>1 `empty` copy; `logprob_stats`, `pf_head_rows`,
+    `snap_fork`, `kv_copy_pairs`, `qwen35::pf_step`, and `VisionTower::encode` hoist `int64_t` bounds checks and add
+    no-throw unwind drain guards; `embed_gather`/`embed_gather_ext` require explicit positive `vocab`/`extra_rows` and
+    clamp out-of-range IDs; `BatchEngine::pc_tier2_in()` fixes a missing `++pc_count_` update.
+- `kv-lend` × `expert-exchange` synchronization and startup/warm-up hardening (issue #5):
+  - Cross-engine `ccs`/`bcs` fences around expert exchange Stage 1/Stage 2 and `lend_raise`/`lend_idle`, 4 KiB
+    `KvLend` alignment, 256-blob `lend_copy` chunking, and skipping `xpl_->round()` during warm-up (`!learn_`).
+  - Behind existing flags (behaviour unchanged when `kv-lend=off`): uncompressed KV pool BOs when `opt_.kv_lend` is on
+    (`Fabric::alloc_uncompressed()`), DFlash VRAM headroom budgeting with eager fallback on graph finalize failure, and
+    higher graph headroom floors only when `kv_lend_on()`.
+  - Resident and warm-up PLE rows pre-publish before `run_graph`/`submit_step` (no GPU spin-wait), NVMe spin-wait
+    budget tightened to `[200M, 1.0B]` cycles, device USM alloc/free hardened in `pf_dense`, `onednn_pf`, and
+    `w4a16_rows`, a 32-token priming wave prepended to `serve::warm_plan()`, and large warm-up prefills split into up to
+    4 layer parts. New 1-card GPU gate suite: `scripts/b70/gate-lend-uaf.sh`.
+- Top-level `enable_thinking` (tester feedback): `/v1/chat/completions` and `/v1/responses` accept top-level boolean
+  `"enable_thinking"` (non-bool returns HTTP `400`; explicit `chat_template_kwargs.enable_thinking` still wins).
+- Arc Pro B60 (24 GB) installer support & docs (issue #4 and tester feedback): `scripts/install.sh` accepts 24 GB B60
+  cards (`0xe211`) alongside B70/B65 with VRAM notes and fake-machine tests; `docker/Dockerfile` keeps a hard `ctest`
+  gate on all host tests except the two known failures (`thinking-budget-host`, `launch`); docs add the Ubuntu 24.04
+  Docker route, `XEN_SERVED_NAME` gateway-sharing tip, and 45 GB pre-baked download note.
 
 ## Qwen4-35B-A3B (`model_type qwen4_moe`)
 
