@@ -2,6 +2,7 @@
 // only: a layer's hot count never changes, the strongest cold expert replaces the weakest hot one only past the
 // hysteresis, the per-layer budget and the round's cap hold (largest gaps first), no_enter keeps an expert out, undo
 // restores the flags, the decay runs once a round, the prior seeds the scores per layer.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cmath>
 #include <cstdio>
 #include <vector>

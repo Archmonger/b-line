@@ -1,5 +1,6 @@
 // Xenithium · image input on the cards (xenithium/arch/common/vision.hpp): the vision tower and the store of image
 // embeddings the prompts name.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/common/vision.hpp"
 
 #include <fcntl.h>

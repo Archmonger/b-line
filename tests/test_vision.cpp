@@ -4,6 +4,7 @@
 // image the cosine of every token's row and the relative rms error, the tower split over two cards == on one card bit
 // for bit, and the encode time; then the image store on every card of a fabric of up to four cards (each card's embedding
 // gather reads the same image rows).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <chrono>
 #include <cmath>

@@ -16,6 +16,7 @@
 // key the other card has not consumed yet. Both cards end with the same tokens.
 // No queue ever waits on the other card's event (that loses the device on B70): the order
 // across cards is carried by the mailbox words only.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstddef>

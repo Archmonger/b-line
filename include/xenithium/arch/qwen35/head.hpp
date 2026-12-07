@@ -8,6 +8,7 @@
 // Both cards compute the replicated parts on their own copy and end with identical residuals and
 // the same tokens; the pick's two words per row are the only exchange. The same shape as the
 // qwen38 head without the hyper-connection mixer (one residual stream, a plain norm).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>

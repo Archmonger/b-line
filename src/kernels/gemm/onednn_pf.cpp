@@ -7,6 +7,7 @@
 // GLU (gate | up, swiglu): one matmul over [gate | up] into a bf16 scratch, then the swiglu on the engine's table
 // (w4a16_rows.cpp can run that epilogue itself with down's quantiser in it, glu_q8).
 // The int8 dense matrices (pf_dense's oneDNN route, onednn_i8_pf below) are repacked per call from the VNNI blocks.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <dnnl.hpp>
 #include <dnnl_sycl.hpp>
 #include <sycl/sycl.hpp>

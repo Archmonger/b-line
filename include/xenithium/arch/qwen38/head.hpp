@@ -6,6 +6,7 @@
 //   head:      logits = out . lm_head_slice^T (int8 W8A16), greedy pick across both cards
 // Both cards compute the replicated parts on their own copy, so they end with identical
 // residuals and the same tokens without any exchange except the pick's two words per row.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>

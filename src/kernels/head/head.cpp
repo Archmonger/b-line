@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/util/gumbel.hpp"
