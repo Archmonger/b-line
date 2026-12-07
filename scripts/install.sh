@@ -40,7 +40,7 @@ BAKED_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int4
 # --from-source with a plain message. (BLINE_BAKED_REV is for the tests only.)
 BAKED_REV=${BLINE_BAKED_REV:-52ea655bf0210a328e9f3c46fddcbbf1123c04f8}
 BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
-BAKED_MIN_COMMIT=8c9e28b                         # first B-Line commit that loads this format (the Qwen4 port, 4 Dec 2026)
+BAKED_MIN_COMMIT=ca440bc                         # first rebased B-Line commit that loads this format (Qwen4 port; pre-rebase 8c9e28b)
 BAKED_DL_GIB=45 BAKED_NEED_GIB=60 BAKE_NEED_GIB=80   # download size; disk wanted for it (a part folder, then a rename); bake disk
 # the pre-baked 8-bit model (--bits 8; built with BITS=8 scripts/b70/bake.sh; 2 cards per copy, 1 card works but slower). Pinned revision of that
 # repo (6 Dec 2026 upload); a value that is not a 40-hex commit falls back to --from-source with BITS=8, as above.
@@ -48,7 +48,7 @@ BAKED_DL_GIB=45 BAKED_NEED_GIB=60 BAKE_NEED_GIB=80   # download size; disk wante
 BAKED8_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int8
 BAKED8_REV=${BLINE_BAKED8_REV:-2cbb88a9619d1c8455d9f6b290d703a784acd087}
 BAKED8_MANIFEST=qwen4-35b-a3b-bline-int8.sha256
-BAKED8_MIN_COMMIT=7cf0ed9                        # the int8 experts with every W8 kernel fix (gates 628 / 628, 5 Dec 2026)
+BAKED8_MIN_COMMIT=0b52ab5                        # the int8 experts with every W8 kernel fix (rebased; pre-rebase 7cf0ed9)
 BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65 BAKE8_NEED_GIB=107   # 56 GiB download + spare; bake: 86 output + 21 work
 SERVED_NAME=qwen4-35b-a3b                        # the name the copies answer to (the -w8 preset serves qwen4-35b-a3b-w8)
 W8_ONE_CARD_EXPERTS_GIB=30  # an 8-bit copy on ONE card: its int8 experts (30.1 GiB) do not fit the card; those not on it are read from host RAM

@@ -553,7 +553,7 @@ chk "a baked model given with --model-dir is used as before: no download, no bak
 # the checkout must contain the commit that added the format (a git checkout is asked; the fake git answers for the test)
 machine pbgit 2; mkdir -p "$RR/.git"; printf '#!/bin/sh\n[ "$3" = cat-file ] && exit 1\nexit 0\n' > "$D/bin/git"; chmod +x "$D/bin/git"
 BREV=$REV inst --yes --no-serve --port $((BP+127))
-chk "pre-baked, a checkout without the format's commit: stops before any download, names --from-source" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit 8c9e28b' <<<\"\$1\" && grep -q -- '--from-source' <<<\"\$1\" && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
+chk "pre-baked, a checkout without the format's commit: stops before any download, names --from-source" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit ca440bc' <<<\"\$1\" && grep -q -- '--from-source' <<<\"\$1\" && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
 printf '#!/bin/sh\nexit 0\n' > "$D/bin/git"; BREV=$REV inst --yes --no-serve --port $((BP+127)); rmdir "$RR/.git"
 chk "pre-baked, a checkout that has the commit: goes on" bash -c "[ $RC = 0 ] && grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
 # an unfinished bake of ours at the target is removed only after the yes to the download
@@ -650,7 +650,7 @@ for mode in bad:"does not match its sha256" sums:"differs from the one shipped" 
 done
 machine b8git 2; mkdir -p "$RR/.git"; printf '#!/bin/sh\n[ "$3" = cat-file ] && exit 1\nexit 0\n' > "$D/bin/git"; chmod +x "$D/bin/git"
 BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134)); rmdir "$RR/.git"
-chk "--bits 8 pre-baked, a checkout without the int8 commit: stops before any download, names 7cf0ed9" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit 7cf0ed9' <<<\"\$1\" && ! grep -q 'B-Line-int8' '$D/calls.log'" _ "$OUT"
+chk "--bits 8 pre-baked, a checkout without the int8 commit: stops before any download, names 0b52ab5" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit 0b52ab5' <<<\"\$1\" && ! grep -q 'B-Line-int8' '$D/calls.log'" _ "$OUT"
 machine b8fs 2; BREV8=$REV inst --yes --no-serve --from-source --bits 8 --port $((BP+135))
 chk "--from-source --bits 8 with pinned rev: runs BITS=8 bake.sh, no pre-baked download" bash -c "[ $RC = 0 ] && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log'" _ "$OUT"
 # --model-dir with a 4-bit baked model is not mistaken for an 8-bit model under --bits 8

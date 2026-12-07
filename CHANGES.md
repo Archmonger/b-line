@@ -45,6 +45,8 @@ commits by Niluthon and upstream contributors):
     `df_rows_gather`, matching upstream PR #33 for Arc B60 / Level Zero v2).
   - `placeholder_literals` clears `ChatOptions::spans` on its equality re-render so Qwen4's caller spans are never
     mutated.
+  - Updated `scripts/install.sh` pre-baked format ancestry checks (`BAKED_MIN_COMMIT` / `BAKED8_MIN_COMMIT`) to the
+    rebased commits `ca440bc` and `0b52ab5` (formerly `8c9e28b` and `7cf0ed9`).
 
 ## Stability, readiness, and tester feedback fixes (6 Dec 2026)
 
@@ -296,7 +298,7 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   at the top level).
   `--bits 8` (6 Dec 2026): the 8-bit experts instead: the pre-baked `nxtlvltech/Qwen4-35B-A3B-B-Line-int8` (about 60 GB)
   at a pinned revision, checked the same way against `scripts/data/qwen4-35b-a3b-bline-int8.sha256` (format `rtn8` /
-  `w8r1`, commit `7cf0ed9`), or `--from-source` with `BITS=8 bake.sh`; 2-card copies by default; the smoke test and
+  `w8r1`, commit `0b52ab5` / pre-rebase `7cf0ed9`), or `--from-source` with `BITS=8 bake.sh`; 2-card copies by default; the smoke test and
   summary use its served name `qwen4-35b-a3b-w8`. Without the flag nothing changes.
   8-bit on one card (6 Dec 2026, owner decision; no engine change): `--bits 8` is allowed with 1 card and with
   `--copies-of 1` (an odd last card becomes a 1-card copy, as with 4-bit), with one warning giving the measured speeds
