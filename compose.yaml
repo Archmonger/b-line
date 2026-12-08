@@ -1,25 +1,21 @@
-# Xenithium with Docker Compose (README.md, "Run with Docker Compose"):
+# Xenithium with Docker Compose, safe defaults (README.md, "Run with Docker Compose"):
 #
-#   mkdir -p .cache build/launch                # once: folders the containers write to
-#   docker compose build                        # the image (first build ~6 min on 32 cores)
-#   docker compose up -d server                 # the OpenAI-compatible server, settings from ./server.env
-#   docker compose run --rm launch              # the launcher TUI, as on the host
-#   docker compose logs -f server               # load progress; "serving on http://..." when ready
-#   docker compose down                         # stop it (releases both cards)
-#   docker compose run --rm tools xenithium-inspect ~/models/flint-int4    # any tool / script in the image
+#   scripts/docker.sh build                     # the image (first build ~6 min on 32 cores); same as `docker compose build`
+#   scripts/docker.sh up -d server              # the OpenAI-compatible server, settings from ./server.env
+#   scripts/docker.sh logs -f server            # load progress; "serving on http://..." when ready
+#   scripts/docker.sh down                      # stop it (releases the cards)
+#   scripts/docker.sh run --rm tools xenithium-inspect ~/models/flint-int4    # any tool / script in the image
 #
-# scripts/docker.sh takes the same arguments and fills in the host's ids and mounts checkpoint folders outside $HOME.
-#
-# The containers see the host as the native tools do:
-# - your home folder at the same path and HOME = yours: every ~/... path (checkpoints, XEN_MODELS_DIR, drafters) works;
-#   scripts/docker.sh adds XEN_MODELS_DIR / XEN_MODEL folders outside it (compose.mounts.yaml in .cache/);
-# - the project's server.env, models/ (your settings files and the presets), .cache/ and build/launch/ (the launcher's state) are the host's files;
-# - the host's process table (pid: host): the launcher sees, stops and restarts any xenithium-server, native or in a
-#   container, and start-server.sh refuses while one runs, as on the host;
-# - the host's network (no port mapping): XEN_HOST / XEN_PORT in server.env apply as they do natively;
-# - the docker socket: the "containers hold the cards" checks see the host's containers (this image's are not counted).
+# What the container gets, and what it does NOT get (GitHub issue #9, item 4):
+# - only /dev/dri (the cards), this project folder (server.env, models/, .cache/) and the checkpoint folders named
+#   by XEN_MODELS_DIR / XEN_MODEL / XEN_DRAFTER_MODEL (scripts/docker.sh mounts them, read-only, at the same path);
+# - its own network: the API is published on this machine only (127.0.0.1:${XEN_PORT:-8000}), and inside the container
+#   it listens on all interfaces behind an API key (scripts/docker.sh makes ./api-key once, mode 600; clients send
+#   "Authorization: Bearer <contents of ./api-key>");
+# - NOT the docker socket, NOT the host's process table, NOT the host's network, NOT your home folder.
+# The launcher TUI (it stops servers started natively) needs those; it lives in compose.dev.yaml, development only.
 # Variables (set by scripts/docker.sh; plain `docker compose` takes them from the shell or ./.env): XEN_UID, XEN_GID,
-# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_DOCKER_GID, XEN_PORT, XEN_SETTINGS.
+# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_PORT, XEN_SETTINGS, XEN_API_KEY_FILE.
 
 x-xenithium: &xenithium
   image: xenithium:beta
@@ -32,50 +28,49 @@ x-xenithium: &xenithium
       XEN_BUILD_REV: ${XEN_BUILD_REV:-}
   # the host user, so the files it writes stay yours
   user: "${XEN_UID:-1000}:${XEN_GID:-1000}"
-  # render + video own /dev/dri/renderD*; docker owns the socket
+  # render + video own /dev/dri/renderD*
   group_add:
     - "${XEN_RENDER_GID:-991}"
     - "${XEN_VIDEO_GID:-44}"
-    - "${XEN_DOCKER_GID:-983}"
   devices:
     - /dev/dri:/dev/dri
-  network_mode: host
-  pid: host
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
   ulimits:
     memlock: -1
   environment:
+    # your home path as a name only (so ~/models in settings files expands as on the host); the folder itself is NOT
+    # mounted, only the checkpoint folders scripts/docker.sh names, at their host paths
     HOME: ${HOME}
     XEN_SETTINGS: ${XEN_SETTINGS:-}
     ZE_AFFINITY_MASK: ${ZE_AFFINITY_MASK:-}
   volumes:
-    - ${HOME}:${HOME}                                      # checkpoints, models folder, drafters: ~/... as on the host
-    - .:/work                                              # server.env (the launcher rewrites it in place)
+    - .:/work                                              # server.env (read by the entrypoint)
     - ./models:/opt/xenithium/models                       # per-model settings files
     - ./.cache:/opt/xenithium/.cache                       # learned hot-expert rankings (MoE models)
-    - ./build/launch:/opt/xenithium/build/launch           # the launcher's state, shared with the host's launcher
-    - /var/run/docker.sock:/var/run/docker.sock
+    - ${XEN_API_KEY_FILE:-./api-key}:/run/xen/api-key:ro   # the API key (made by scripts/docker.sh)
 
 services:
   server:
     <<: *xenithium
-    command: ["scripts/start-server.sh"]
+    command: ["scripts/start-server.sh", "--api-key-file", "/run/xen/api-key"]
     stop_grace_period: 30s
+    environment:
+      HOME: ${HOME}
+      XEN_SETTINGS: ${XEN_SETTINGS:-}
+      ZE_AFFINITY_MASK: ${ZE_AFFINITY_MASK:-}
+      # inside the container's own network namespace; the port is published on the host's loopback only (below)
+      XEN_HOST: 0.0.0.0
+      XEN_PORT: ${XEN_PORT:-8000}
+    ports:
+      - "127.0.0.1:${XEN_PORT:-8000}:${XEN_PORT:-8000}"
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:${XEN_PORT:-8000}/health"]
       interval: 15s
       timeout: 5s
       start_period: 600s
-
-  launch:
-    <<: *xenithium
-    profiles: ["tools"]
-    command: ["scripts/launch.sh"]
-    # Docker's AppArmor profile only lets a container signal processes of other containers; the launcher also stops
-    # servers started natively (x in the Logs tab), which needs the host's rules
-    security_opt:
-      - apparmor=unconfined
-    stdin_open: true
-    tty: true
 
   tools:
     <<: *xenithium

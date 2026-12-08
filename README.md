@@ -425,17 +425,17 @@ scripts/start-server.sh
 <summary><b>Method 4: Production Docker Containerization</b></summary>
 <br>
 
-Containers share the host's `/dev/dri` and networking interfaces, eliminating containerization latency penalties. The host needs only Docker with Compose v2, the `xe` kernel driver (Linux 7.0+) and `/dev/dri` (no oneAPI), so this is also the supported route on **Ubuntu 24.04** hosts (where `glibc 2.39` cannot install oneAPI 2026.2 apt packages directly):
+The container gets `/dev/dri` (the cards), this folder and your checkpoint folders (read-only), and nothing else: no docker socket, no host process table, no host network, no home-folder mount. The API is published on `127.0.0.1` only and needs the key in `./api-key` (made once by `scripts/docker.sh`, mode 600). The launcher TUI and the old everything-shared setup are in `compose.dev.yaml`, development only (`XEN_COMPOSE_DEV=1 scripts/docker.sh ...`; read its warning first). The host needs only Docker with Compose v2, the `xe` kernel driver (Linux 7.0+) and `/dev/dri` (no oneAPI), so this is also the supported route on **Ubuntu 24.04** hosts (where `glibc 2.39` cannot install oneAPI 2026.2 apt packages directly):
 
 ```bash
 # Start server in detached mode
-docker compose up -d server
+scripts/docker.sh up -d server
 
 # View server initialization logs
-docker compose logs -f server
+scripts/docker.sh logs -f server
 
 # Stop server and release Level Zero handles
-docker compose down
+scripts/docker.sh down
 ```
 
 </details>

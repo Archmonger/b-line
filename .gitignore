@@ -10,3 +10,4 @@
 # the shipped settings are models/presets/
 /models/*
 !/models/presets/
+api-key

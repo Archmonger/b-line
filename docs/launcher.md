@@ -8,7 +8,7 @@ will run, launch it, and watch the server load and serve.
     scripts/launch.sh                         # opens ./server.env: the model it names, with that model's own settings
     scripts/launch.sh --env profiles/long.env # another settings file
     scripts/launch.sh --check                 # no screen: catalog and the file's invalid settings
-    docker compose run --rm launch            # the same launcher in the Docker image (README.md, "Run with Docker Compose")
+    XEN_COMPOSE_DEV=1 scripts/docker.sh run --rm launch   # DEV ONLY (compose.dev.yaml: docker socket, host pid/network, $HOME); the same launcher in the Docker image (README.md, "Run with Docker Compose")
 
 It needs a terminal of at least 64 x 18 (100 columns or more puts the help beside the list), and
 uses truecolor when `COLORTERM` says so, else 256 colours; `NO_COLOR` turns colours off. The theme is royal blue (frames, tabs, the chosen option, panels); orange, green, yellow and red keep their meaning (changed, ok, warning, error). The mouse

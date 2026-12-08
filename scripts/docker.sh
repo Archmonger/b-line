@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
-#   scripts/docker.sh build | up -d server | logs -f server | down | run --rm launch | run --rm tools CMD ...
-# Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), XEN_DOCKER_GID (the
-# docker socket's group), and mounts the folders of XEN_MODELS_DIR and XEN_MODEL (from the settings file and the model's
-# settings file) when they lie outside $HOME (compose.yaml mounts $HOME itself). A variable already set in the shell
+#   scripts/docker.sh build | up -d server | logs -f server | down | run --rm tools CMD ...
+# Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), makes ./api-key once
+# (random, mode 600, never printed; the server in the container requires it), and mounts the folders of XEN_MODELS_DIR,
+# XEN_MODEL and XEN_DRAFTER_MODEL (from the settings file and the model's settings file) read-only at the same path.
+# compose.yaml (the default) has no docker socket, no host pid/network and no $HOME mount (issue #9 item 4).
+# XEN_COMPOSE_DEV=1 uses compose.dev.yaml instead: DEVELOPMENT ONLY, it has all four (see its warning). A variable already set in the shell
 # wins. Settings file: XEN_SETTINGS (a path inside the container, /work/... = this folder) or ./server.env.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,9 +13,18 @@ export XEN_UID=${XEN_UID:-$(id -u)} XEN_GID=${XEN_GID:-$(id -g)}
 render=$(ls /dev/dri/renderD* 2>/dev/null | head -1 || true)
 export XEN_RENDER_GID=${XEN_RENDER_GID:-$( [[ -n "$render" ]] && stat -c %g "$render" || getent group render | cut -d: -f3)}
 export XEN_VIDEO_GID=${XEN_VIDEO_GID:-$(getent group video | cut -d: -f3)}
-export XEN_DOCKER_GID=${XEN_DOCKER_GID:-$(stat -c %g /var/run/docker.sock 2>/dev/null || getent group docker | cut -d: -f3)}
+dev=${XEN_COMPOSE_DEV:-0}
+if [[ "$dev" == 1 ]]; then
+  export XEN_DOCKER_GID=${XEN_DOCKER_GID:-$(stat -c %g /var/run/docker.sock 2>/dev/null || getent group docker | cut -d: -f3)}
+  echo "docker.sh: compose.dev.yaml: DEVELOPMENT ONLY (docker socket, host pid + network, your whole home folder)" >&2
+fi
 # folders the containers write to: created here, so Docker does not create them owned by root
 mkdir -p .cache build/launch
+# the API key the containerised server requires (it listens on the container's own network); never printed
+if [[ "$dev" != 1 && -z "${XEN_API_KEY_FILE:-}" && ! -s api-key ]]; then
+  (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > api-key)
+  echo "docker.sh: made ./api-key (clients send it as 'Authorization: Bearer <the file's contents>')" >&2
+fi
 
 settings=server.env
 [[ -n "${XEN_SETTINGS:-}" ]] && settings=${XEN_SETTINGS/#\/work\//}
@@ -36,18 +47,22 @@ for key in XEN_MODELS_DIR XEN_MODEL XEN_DRAFTER_MODEL; do
   [[ -z "$v" ]] && continue
   [[ $key == XEN_MODELS_DIR ]] || v=$(dirname "$v")
   v=$(readlink -f "$v" 2>/dev/null || echo "$v")
-  [[ -d "$v" && "$v/" != "$HOME/"* ]] && dirs+=("$v")
+  [[ -d "$v" ]] || continue
+  [[ "$dev" == 1 && "$v/" == "$HOME/"* ]] && continue   # the dev file mounts $HOME itself
+  dirs+=("$v")
 done
-compose=(docker compose -f compose.yaml)
+compose_file=compose.yaml
+[[ "$dev" == 1 ]] && compose_file=compose.dev.yaml
+compose=(docker compose -f "$compose_file")
 if ((${#dirs[@]})); then
   over=.cache/compose.mounts.yaml
   {
-    echo "# written by scripts/docker.sh: checkpoint folders outside \$HOME"
+    echo "# written by scripts/docker.sh: the checkpoint folders (read-only)"
     echo "services:"
-    for s in server launch tools; do
+    for s in server tools $([[ "$dev" == 1 ]] && echo launch); do
       echo "  $s:"
       echo "    volumes:"
-      printf '%s\n' "${dirs[@]}" | sort -u | while read -r d; do echo "      - \"$d:$d\""; done
+      printf '%s\n' "${dirs[@]}" | sort -u | while read -r d; do echo "      - \"$d:$d:ro\""; done
     done
   } > "$over"
   compose+=(-f "$over")
