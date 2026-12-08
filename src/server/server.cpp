@@ -1515,8 +1515,12 @@ struct Server::Impl final : core::EventSink {
           std::string bytes, ierr;
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           util::Image im;
-          if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr))
-            return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr)) {
+            // a format the native decoders do not read (WebP, GIF, BMP, ...): the media hook's ffmpeg gets it
+            std::string aerr;
+            if (!cfg.media->decode_image_aux(bytes, im, aerr))
+              return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr + (aerr.empty() ? std::string() : " (" + aerr + ")"), "BadRequestError", "messages"});
+          }
           server::MediaHook::Tokens t;
           int status = 400;
           if (!cfg.media->add_image(im, t, status, ierr))
