@@ -57,6 +57,11 @@ moe_rows near-tie tolerance in tests/test_moe.cpp (test only); DFlash2 licence w
 
 Fixes prompted by tester reports (issues #4, #5, and community feedback; all engine defaults unchanged unless noted):
 
+- Small cards, experimental, off by default (branch `bline-smallcard`; the idea is Xe Serve's, Apache-2.0): `XEN_VRAM_CAP_GIB`
+  (every budget sees at most that much VRAM per card: sysman size and free memory, `Device::budget_vram`, `--plan`; refused
+  at start when not 4-1024), presets `qwen4-35b-a3b-small12` / `-small16` (opt-in by name), `scripts/b70/serve-smallcard.sh`,
+  `install.sh --small-cards` (B580 / B570 / Pro B50 by PCI id, one card per copy), `scripts/smallcard-budget.py`,
+  `docs/SMALLCARD.md` (budget, speed estimate, how to test on a capped B70). Host tests only; no GPU run yet.
 - Readiness gate (issue #5): `/health` and `/ping` return HTTP `503` (`Retry-After: 1`) until prefix-cache host buffer
   pre-pinning (`snap_prepin`), `warm_up()`, and post-warm-up setup (bucket graphs / `kv_fit`) all complete, guarded by a
   single atomic `ready_bits_` bitmask in `BatchEngine` (fail-closed on warm-up error).

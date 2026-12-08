@@ -8,7 +8,7 @@
 #   scripts/install.sh [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
 #                      [--copies-of 1|2|4] [--p2p auto|peer|host|topo] [--unsafe-cross-rc] [--slots N] [--no-drafter]
 #                      [--model-dir PATH]... [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve]
-#                      [--force] [--from-source] [--uninstall [--purge-models]]
+#                      [--small-cards] [--force] [--from-source] [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
@@ -92,7 +92,7 @@ Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mo
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
 MODEL_KIND=qwen4
-DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0
+SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0
 CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1
 P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
@@ -129,6 +129,8 @@ Flags:
                         that are busy now are only warned about. Run again without it to serve.
   --force               run the driver and build steps again (model files and the bake are found by content)
   --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
+  --small-cards         (qwen4 only) EXPERIMENTAL: also accept 10-16 GB Battlemage cards (Arc B570 / B580, Arc Pro B50): one card per
+                        copy, the smallcard preset (docs/SMALLCARD.md), most experts in host RAM. Without it those cards are listed and left alone.
   --uninstall           stop the servers and remove only what this installer added; model files stay
   --purge-models        with --uninstall: also delete the model files this installer downloaded or baked
 Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GIB (KV spill cap per copy, or off),
@@ -143,7 +145,7 @@ while [ $# -gt 0 ]; do
     --bits) BITS=${2:?--bits 4|8}; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
-    --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;;
+    --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;; --small-cards) SMALL_OK=1 ;;
     --copies-of) COPIES_OF=${2:?--copies-of 1|2|4}; COPIES_OF_SET=1; shift ;;
     --p2p) P2P_REQ=${2:?--p2p auto|peer|host|topo}; shift ;;
     --unsafe-cross-rc) UNSAFE_CROSS_RC=1 ;;
@@ -421,7 +423,7 @@ scan_dir() {  # scan_dir PATH : fills BF16_DIR / BAKED_DIR / Q38_DIR / DRAFTER_D
 valid_kind() { [ -n "$2" ] && [ "$(classify "$2")" = "$1" ]; }
 
 # ---- layout ---------------------------------------------------------------------------------------------------------
-CARD_ADDR=() CARD_DEV=() CARD_NAME=() CARD_WIDTH=() CARD_DRV=() OTHER_INTEL=0 N_B70=0 N_B65=0 N_B60=0
+CARD_ADDR=() CARD_DEV=() CARD_NAME=() CARD_WIDTH=() CARD_DRV=() OTHER_INTEL=0 N_B70=0 N_B65=0 N_B60=0 N_SMALL12=0 N_SMALL16=0 SMALL_SEEN=() UNSUPPORTED_SEEN=()
 detect_cards() {
   local d v dev cls name real rpd
   for d in "$SYSFS"/bus/pci/devices/*; do
@@ -433,6 +435,14 @@ detect_cards() {
       e223) name="Arc Pro B70 (32 GB)" ;;
       e222) name="Arc Pro B65 (32 GB)" ;;
       e211) name="Arc Pro B60 (24 GB)" ;;
+      # 10-16 GB Battlemage (docs/SMALLCARD.md): only with --small-cards, else listed and left alone. PCI ids from the xe
+      # driver's list (B580 e20b, B570 e20c, Pro B50 e212); not seen on a native card by us.
+      e20b|e20c|e212)
+        case $dev in e20b) name="Arc B580 (12 GB)" ;; e20c) name="Arc B570 (10 GB)" ;; *) name="Arc Pro B50 (16 GB)" ;; esac
+        if [ "$SMALL_OK" != 1 ]; then SMALL_SEEN+=("$name at $(basename "$d")"); OTHER_INTEL=$((OTHER_INTEL+1)); continue; fi ;;
+      # Alchemist (Xe-HPG: A770 56a0 / A750 56a1 / A580 56a2 / A380 56a5 ...): the kernels here are Xe2 (Battlemage) only
+      56a0|56a1|56a2|56a5|56a6|5690|5691|5692|5693|5694|5695|5696|5697|56b0|56b1|56b2|56b3)
+        UNSUPPORTED_SEEN+=("Arc Alchemist (A-series) $dev at $(basename "$d")"); OTHER_INTEL=$((OTHER_INTEL+1)); continue ;;
       *) OTHER_INTEL=$((OTHER_INTEL+1)); continue ;;
     esac
     CARD_ADDR+=("$(basename "$d")"); CARD_DEV+=("$dev"); CARD_NAME+=("$name")
@@ -532,6 +542,10 @@ layout_summary() {
       [ $t2 = 0 ] || info "speed: one user 364 tok/s on a 2-card 8-bit copy, 801 tok/s together at 16 users (measured on a shared host; 4-bit same session: 424 / 839)."
       info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
     fi
+  elif [ "$N_SMALL" -gt 0 ]; then
+    if [ "$SMALL_CLASS" = 12 ]; then info "speed: ESTIMATE ONLY, not measured on a native 12 GB card: about 50-90 tok/s for one user (the experts left in host RAM are read over PCIe; docs/SMALLCARD.md)"
+    else info "speed: ESTIMATE ONLY, not measured on a native 16 GB card: about 35-48 tok/s for one user (plain decode, no drafter; docs/SMALLCARD.md)"; fi
+    info "one user per copy; a long chat is limited to $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072) tokens"
   elif [ "$N_B60" = "$USE_CARDS" ]; then
     if [ -z "$ROUTER_PORT" ]; then
       if [ $t2 = 1 ]; then info "speed (measured on 2 x Arc Pro B60, 24 GB, tester report #4): 1 user 332 tok/s (16 users not measured)"
@@ -644,6 +658,8 @@ else die "kernel $KERNEL is too old: Arc Pro B70 / B65 / B60 need the xe driver 
 detect_cards
 NC=${#CARD_ADDR[@]}
 if [ "$NC" = 0 ]; then
+  for m in ${SMALL_SEEN[@]+"${SMALL_SEEN[@]}"}; do warn "found $m: a 10-16 GB card. B-Line can try it with --small-cards (experimental, docs/SMALLCARD.md)."; done
+  for m in ${UNSUPPORTED_SEEN[@]+"${UNSUPPORTED_SEEN[@]}"}; do warn "found $m: not supported (the kernels need an Xe2 / Battlemage card)."; done
   die "no Arc Pro B70 / B65 / B60 card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -iE 'e223|e222|e211')."
 fi
 ok "cards: $NC found"
@@ -651,6 +667,8 @@ for i in "${!CARD_ADDR[@]}"; do
   cw=${CARD_WIDTH[$i]%%/*}; rest=${CARD_WIDTH[$i]#*/}; mw=${rest%% *}; sp=${rest#* }
   info "card $i: ${CARD_NAME[$i]}  at ${CARD_ADDR[$i]}  slot link x$cw (up to x$mw, $sp)  driver ${CARD_DRV[$i]}"
 done
+for m in ${SMALL_SEEN[@]+"${SMALL_SEEN[@]}"}; do warn "found $m: 10-16 GB, not used. Add --small-cards to try it (experimental, docs/SMALLCARD.md)."; done
+for m in ${UNSUPPORTED_SEEN[@]+"${UNSUPPORTED_SEEN[@]}"}; do warn "found $m: not supported (the kernels need an Xe2 / Battlemage card); not used."; done
 [ "$OTHER_INTEL" = 0 ] || info "also found $OTHER_INTEL other Intel graphics device(s) (for example the CPU's): not used."
 ALL_ADDR=("${CARD_ADDR[@]}")
 POS=(); for ((i = 0; i < NC; i++)); do POS[$i]=$i; done   # each card's place among all the cards found (PCI order)
@@ -689,10 +707,24 @@ elif [ "$NC" -gt 8 ]; then
   USE_CARDS=8; warn "$NC cards found; using the first 8 (the layout is only thought through up to 8). Use --cards N to use more; not measured."
 fi
 [ "$USE_CARDS" -le 16 ] || die "--cards up to 16 only."
-N_B70=0 N_B65=0 N_B60=0
+N_B70=0 N_B65=0 N_B60=0 N_SMALL12=0 N_SMALL16=0 N_B570=0
 for ((i = 0; i < USE_CARDS; i++)); do
-  case ${CARD_DEV[$i]} in e223) N_B70=$((N_B70+1)) ;; e222) N_B65=$((N_B65+1)) ;; e211) N_B60=$((N_B60+1)) ;; esac
+  case ${CARD_DEV[$i]} in e223) N_B70=$((N_B70+1)) ;; e222) N_B65=$((N_B65+1)) ;; e211) N_B60=$((N_B60+1)) ;;
+    e20b) N_SMALL12=$((N_SMALL12+1)) ;; e20c) N_SMALL12=$((N_SMALL12+1)); N_B570=$((N_B570+1)) ;; e212) N_SMALL16=$((N_SMALL16+1)) ;; esac
 done
+N_SMALL=$((N_SMALL12 + N_SMALL16)) SMALL_CLASS=
+if [ "$N_SMALL" -gt 0 ]; then
+  [ "$MODEL_KIND" = qwen4 ] || die "--small-cards is for --model qwen4 only (Qwen3.8-Flash-Next needs four 32 GB cards)."
+  if [ "$N_SMALL12" -gt 0 ] && [ "$N_SMALL16" -gt 0 ]; then die "12 GB (B580 / B570) and 16 GB (Pro B50) cards are both selected: each class has its own preset. Pick one kind with --pci."; fi
+  if [ $((N_B70 + N_B65 + N_B60)) -gt 0 ]; then die "10-16 GB cards and 24-32 GB cards are both selected: they need different presets (copies.env is shared). Pick one kind with --pci."; fi
+  [ "$N_SMALL12" -gt 0 ] && SMALL_CLASS=12 || SMALL_CLASS=16
+  # small cards: one card per copy (a 2-card copy of 12 GB cards is not what the preset budgets)
+  COPIES_OF=1
+  [ "$BITS" = 4 ] || die "--small-cards works with the 4-bit model only (the 8-bit experts are twice the size: 30 GiB in host RAM per copy over a 12-16 GB card)."
+  warn "10-16 GB card(s) found (--small-cards): EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072), 1 user per copy, no vision, no drafter). No native card has run it yet: speeds are ESTIMATES (docs/SMALLCARD.md)."
+  [ "$N_B570" = 0 ] || warn "Arc B570 (10 GB) is below the 12 GB preset's budget: fewer experts stay in VRAM, so it is slower again. Untested."
+  info "host RAM: expect to need about 45 GiB free for a copy (the 21 GB table + the experts that stay in RAM + working room); a 32 GB host: set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is then read from disk)."
+fi
 B60_PRESET="XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0"   # 24 GB preset (issue #6)
 if [ "$N_B60" -gt 0 ]; then
   warn "Arc Pro B60 (24 GB) found: it works (testers measured it) but is less tried than the B70. A smaller 24 GB preset is used: ${B60_PRESET// /, }. Edit $BLINE_HOME/copies.env to change it."
@@ -701,7 +733,7 @@ fi
 if [ "$N_B65" -gt 0 ]; then
   info "Arc Pro B65 (32 GB): 20 Xe cores (32 GB VRAM). Measured 4-bit speeds (tester report, issue #2): 1x B65 263 tok/s 1 user, 2x B65 328 tok/s 1 user (931 total at 16)."
 fi
-if [ "$N_B60" -gt 0 ] && [ $((N_B70 + N_B65)) -gt 0 ]; then
+if [ "$N_B60" -gt 0 ] && [ $((N_B70 + N_B65)) -gt 0 ] && [ "$N_SMALL" = 0 ]; then
   warn "mixed 24 GB (B60) and 32 GB (B70/B65) cards selected: a 2-card copy is bounded by its smaller card. Use --pci to pick matching cards."
 fi
 
@@ -764,6 +796,9 @@ else
   else
     ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
   fi
+fi
+if [ "$N_SMALL" -gt 0 ] && [ "$RAM_AV" -lt 45 ]; then
+  warn "RAM: $RAM_AV GiB available; a small-card copy wants about 45 GiB (the ${ENGRAM_GIB} GB table + the experts that stay in host RAM + working room). Below that set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is read from disk: slower prompts) and expect it to be tight on a 32 GB host."
 fi
 
 if [ "$MODEL_KIND" = qwen4 ]; then
@@ -1632,6 +1667,7 @@ write_layout() {
       echo "p2p_mode=$P2P_EFF"; echo "slots=$SLOTS"
       [ -z "$PLE_RESIDENT_EFF" ] || echo "ple_resident=$PLE_RESIDENT_EFF"
     fi
+    [ -z "$SMALL_CLASS" ] || echo "smallcard=$SMALL_CLASS"
     # copy NAME LEVEL_ZERO_NUMBERS PORT RENDER_NODES (bline-ctl does not start a copy while another program has its cards open)
     for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]} $(nodes_of "${LAY_CARDS[$i]}")"; done
     [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; } > "$BLINE_HOME/layout.new"
@@ -1651,7 +1687,8 @@ if [ $DRY = 1 ]; then
     else
       case ${LAY_CARDS[$i]} in
         *,*) info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
-        *)   info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
+        *)   if [ -n "$SMALL_CLASS" ]; then info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") SMALL=$SMALL_CLASS PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-smallcard.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"
+             else info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"; fi ;;
       esac
     fi
   done

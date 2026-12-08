@@ -473,8 +473,9 @@ VramState vram_state(const DeviceInfo &card) {
         out.free += st.free;
         out.ok = true;
       }
-      // XEN_EMU_CARD (rt/card.hpp): an emulated card with less memory hides the difference from every budget
-      if (const uint64_t cut = rt::emulated_vram_cut(card); out.ok && cut) {
+      // XEN_EMU_CARD (rt/card.hpp): an emulated card with less memory hides the difference from every budget; so does
+      // XEN_VRAM_CAP_GIB (the smaller card wins)
+      if (const uint64_t cut = rt::vram_cut(card, out.size); out.ok && cut) {
         out.size = out.size > cut ? out.size - cut : 0;
         out.free = out.free > cut ? out.free - cut : 0;
       }

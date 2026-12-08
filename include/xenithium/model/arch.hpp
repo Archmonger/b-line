@@ -65,7 +65,7 @@ struct DeployParams {
   // Per card. Sysman's free device memory on an idle card of the host (util:plan_card: the emulated card, else the
   // first Battlemage card in sysfs, else the B70: 31.85 GiB free of 31.89); zeDeviceGetMemoryProperties reports 30.30,
   // which undercounts by ~1.5 GiB. Loaders pass the live sysman value.
-  double vram_gib = util::plan_card().free_gib;
+  double vram_gib = util::plan_free_gib();  // less what XEN_VRAM_CAP_GIB hides (small-card tests)
   double reserve_gib = 0.75;  // scratch, graphs, runtime
   bool embed_on_host = true;  // the embedding table in pinned host memory (a step gathers rows)
   // How attention state is split over the cards: by KV head (each card all tokens of its heads; with fewer kv heads

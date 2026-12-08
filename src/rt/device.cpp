@@ -53,8 +53,8 @@ std::vector<Device> Device::open_all() {
 
 uint64_t Device::budget_vram() const {
   // Level Zero exposes the memory module size, not what the driver has left;
-  // callers treat this as a budget ceiling, never as free space. XEN_EMU_CARD: the emulated card's.
-  const uint64_t cut = rt::emulated_vram_cut(info_);
+  // callers treat this as a budget ceiling, never as free space. XEN_EMU_CARD: the emulated card's; XEN_VRAM_CAP_GIB: at most that.
+  const uint64_t cut = rt::vram_cut(info_, info_.vram_bytes);
   return info_.vram_bytes > cut ? info_.vram_bytes - cut : 0;
 }
 

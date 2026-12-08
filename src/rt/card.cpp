@@ -1,6 +1,7 @@
 // Xenithium · which card a device is, and the card it runs as (rt/card.hpp; the table and the logic: util/cards.hpp).
 #include "xenithium/rt/card.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <mutex>
 #include <set>
@@ -20,6 +21,10 @@ uint64_t emulated_vram_cut(const l0::DeviceInfo &info) {
   }
 }
 
+uint64_t vram_cut(const l0::DeviceInfo &info, uint64_t size) {
+  return std::max(emulated_vram_cut(info), util::vram_cap_cut(size));
+}
+
 void log_card(size_t index, const l0::DeviceInfo &info) {
   static std::mutex mu;
   static std::set<std::string> seen;
@@ -27,6 +32,8 @@ void log_card(size_t index, const l0::DeviceInfo &info) {
   std::lock_guard<std::mutex> lk(mu);
   if (!seen.insert(info.pci_bdf() + "/" + info.name).second) return;
   std::fprintf(stderr, "card %zu: %s; %s at %s\n", index, v.describe().c_str(), info.name.c_str(), info.pci_bdf().c_str());
+  if (const double cap = util::vram_cap_gib(); cap > 0)
+    std::fprintf(stderr, "card %zu: VRAM capped to %.2f GiB (XEN_VRAM_CAP_GIB): every budget sees that much; a budget, not a fence (docs/SMALLCARD.md)\n", index, cap);
 }
 
 std::vector<LaunchProfile> resolve_launch_profiles(std::span<const l0::DeviceInfo> infos) {

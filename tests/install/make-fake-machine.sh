@@ -4,7 +4,7 @@
 # make-fake-machine.sh DIR N [RAM_GB]: a fake machine for scripts/install.sh tests: a PCI tree with N Arc Pro B70 cards
 # (and one integrated GPU), os-release, meminfo, fake oneAPI, fake docker, hf and compile tools on bin/, and fake b70
 # scripts that only log their calls (DIR/calls.log) and start fake-backend.py as the "server". Nothing real runs; no GPU.
-# Options (env): CARD_DEV_ID=0xe223|0xe222|0xe211 (card PCI device id; default B70 0xe223), CUR_W=N (link width),
+# Options (env): CARD_DEV_ID=0xe223|0xe222|0xe211|0xe20b|0xe20c|0xe212|0x56a0 (card PCI device id; default B70 0xe223), CUR_W=N (link width),
 # SWITCHED=1 (cards behind their own switch), PCI_RCS="00,00,40,40" (sysfs pci0000:<rc> root-complex bus per card;
 # SHARED_SW=1 puts same-RC cards behind one shared switch), EXTRA_B60=1 (add one B60 at 0000:20:00.0), CLOCKS=1 (drm
 # clock files; drm card numbers in reverse PCI order, as real machines do), RENDER=1 (each card's drm/renderD<128+n>
@@ -207,6 +207,13 @@ echo "serve-qwen38 CARDS=\${CARDS:-} P2P=\${XEN_P2P_MODE:-} SLOTS=\${XEN_SLOTS:-
 [ ! -e "\${FAKE_CRASH:-/nonexistent}" ] || { echo "fake crash at start" >&2; exit 3; }
 while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-dir) mkdir -p "\$2" ;; esac; shift; done
 exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "q38-\${CARDS:-0}-\$PORT" --key-file "\$K" --served "\$served"
+X
+# serve-smallcard.sh (--small-cards): logs SMALL and the capped-VRAM variable, serves like a 1-card copy
+cat > "$S/serve-smallcard.sh" <<X
+#!/usr/bin/env bash
+echo "serve-smallcard CARD=\$CARD SMALL=\$SMALL PORT=\$PORT HOST=\$HOST MODEL=\$MODEL OK=\${XEN_OTHER_SERVER_OK:-} args=\$*" >> "\$FAKE_CALLS"
+while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-dir) mkdir -p "\$2" ;; esac; shift; done
+exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "small\$SMALL-\$CARD-\$PORT" --key-file "\$K" --served qwen4-35b-a3b
 X
 chmod +x "$D"/bin/*
 # the checksum list of the fake pre-baked models + Qwen3.8 checkpoint/drafter

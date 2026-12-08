@@ -7,6 +7,7 @@
 // under the emulation, XEN_LAUNCH_PROFILE and unlike or unlisted cards, and the override's refusals.
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -273,6 +274,40 @@ int main() {
     CHECK(p.key == "device" && p.xe_cores == 24 && p.thread_slots == 24 * 64 && p.timestamp_cycles_per_ms == 2'000'000 && p.read_floor_gbs == 0 &&
               fp.warnings.size() == 1 && has(fp.describe(), "read floor unknown"),
           "an unlisted card: its own cores and clock, Xe2's 8 threads per XVE with a warning, no floor (%s)", fp.describe().c_str());
+  }
+
+  // XEN_VRAM_CAP_GIB (small-card tests): a budget cap, off by default
+  unsetenv("XEN_VRAM_CAP_GIB");
+  {
+    const double plain = u::plan_free_gib();
+    CHECK(u::vram_cap_gib() == 0 && u::vram_cap_bytes() == 0 && u::vram_cap_cut(kB70Vram) == 0 && plain == u::plan_card().free_gib, "no cap: nothing hidden, the plan card's free memory");
+    for (const char *off : {"", "0", "off", "none"}) {
+      setenv("XEN_VRAM_CAP_GIB", off, 1);
+      CHECK(u::vram_cap_gib() == 0 && u::vram_cap_valid(off) && u::vram_cap_cut(kB70Vram) == 0 && u::plan_free_gib() == plain, "XEN_VRAM_CAP_GIB='%s' = off", off);
+    }
+    for (const char *bad : {"abc", "11.8GiB", "-3", "3.9", "1025", "nan", "inf", " 12", "0x10", "1e1", "+12", "1.2.3"}) {
+      setenv("XEN_VRAM_CAP_GIB", bad, 1);
+      CHECK(!u::vram_cap_valid(bad) && u::vram_cap_gib() == 0 && u::vram_cap_cut(kB70Vram) == 0, "XEN_VRAM_CAP_GIB='%s' is refused (and hides nothing here)", bad);
+    }
+    setenv("XEN_VRAM_CAP_GIB", "11.8", 1);
+    CHECK(u::vram_cap_valid("11.8") && std::abs(u::vram_cap_gib() - 11.8) < 1e-9, "11.8 parses");
+    const uint64_t cap = u::vram_cap_bytes();
+    CHECK(std::abs(static_cast<double>(cap) / 1073741824.0 - 11.8) < 1e-6, "cap bytes = 11.8 GiB");
+    // a B70's sysman size (31.89 GiB) and module size (30.30 GiB): exactly the cap is left of either
+    const uint64_t sysman = static_cast<uint64_t>(31.89 * 1073741824.0);
+    CHECK(sysman - u::vram_cap_cut(sysman) == cap && kB70Vram - u::vram_cap_cut(kB70Vram) == cap, "the cut leaves exactly the cap of a B70's sysman size and module size");
+    CHECK(u::vram_cap_cut(cap) == 0 && u::vram_cap_cut(cap - 1) == 0 && u::vram_cap_cut(kB580Vram) == 0, "a card at or under the cap loses nothing (a real B580 is not cut)");
+    CHECK(std::abs(u::plan_free_gib() - (11.8 - 0.04)) < 1e-9 && u::plan_free_gib() < plain, "--plan budgets 11.76 GiB free for an 11.8 GiB sysman size");
+    setenv("XEN_VRAM_CAP_GIB", "100", 1);
+    CHECK(u::plan_free_gib() == plain, "a cap above the card changes nothing for the plan");
+    setenv("XEN_VRAM_CAP_GIB", "11.2", 1);
+    CHECK(std::abs(u::plan_free_gib() - 11.16) < 1e-9 && u::vram_cap_cut(sysman) == sysman - u::vram_cap_bytes(), "the stricter 11.2 GiB value (Xe Serve's B580 cap) works the same");
+    // beside XEN_EMU_CARD: the cap is a separate cut on top of the card the process runs as (the smaller of the two applies in rt::vram_cut)
+    setenv("XEN_EMU_CARD", "b60", 1);
+    const auto v = u::card_view(0xe223, "Intel(R) Arc(TM) Pro B70 Graphics", 32, kB70Vram);
+    CHECK(v.vram_cut == 8ull << 30 && std::max(v.vram_cut, u::vram_cap_cut(kB70Vram)) == u::vram_cap_cut(kB70Vram), "B60 emulation + 11.2 cap: the cap hides more, so it wins");
+    unsetenv("XEN_EMU_CARD");
+    unsetenv("XEN_VRAM_CAP_GIB");
   }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

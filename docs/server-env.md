@@ -295,6 +295,10 @@ So an emulated run is exact for memory budgets, context and hot-expert fits and 
 speed is a B70's: for B65 / B60 / B50 speed, scale by arithmetic (memory-bound parts by the bandwidth, DPAS-bound parts
 by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 0.46) or measure on the real card.
 
+`XEN_VRAM_CAP_GIB=<GiB>` (unset = off) makes every budget see at most that much device memory per card, so a 32 GB B70 can
+rehearse a 12 or 16 GB card (11.8, 15.8; stricter 11.2, 15.0). A budget, not a fence: allocations past it still succeed, so
+check the card's real use too. Details, the presets and the test list: [SMALLCARD.md](SMALLCARD.md).
+
 ## Switches the server reads itself
 
 The settings in this section and the next two are read from the environment by the server itself (not by

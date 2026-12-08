@@ -3246,6 +3246,8 @@ double card_vram_gib() {
     if (!end || end == s.c_str()) continue;
     if (const auto *c = xenithium::util::card_by_pci(static_cast<uint32_t>(id))) best = best < 0 ? c->l0_gib : std::min(best, c->l0_gib);
   }
+  // XEN_VRAM_CAP_GIB (small-card tests): the cap is what the server's budgets will see
+  if (const double cap = xenithium::util::vram_cap_gib(); cap > 0 && (best < 0 || cap < best)) best = cap;
   return best;
 }
 

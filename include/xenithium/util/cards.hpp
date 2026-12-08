@@ -107,6 +107,39 @@ inline const CardSpec *emulated_card() {
   return emu_card_off(v) ? nullptr : card_by_key(v);
 }
 
+// XEN_VRAM_CAP_GIB (small-card test switch, docs/SMALLCARD.md): the GiB of device memory every budget may see, per card.
+// Unset, empty, "0" or "off" = no cap (the default; nothing changes). It hides the rest of the card from sysman's size and
+// free memory (l0:vram_state), from Device:budget_vram and from --plan, so the KV pool, hot experts, graphs room and every
+// fit size themselves for a 12 or 16 GB card on a 32 GB B70. It is a budget, not a fence: an allocation past it still
+// succeeds on the bigger card, so a capped run is proven by the card's real used memory staying under the cap
+// (docs/SMALLCARD.md, "Proving the fit"). Can combine with XEN_EMU_CARD (the smaller of the two applies).
+inline const char *vram_cap_text() {
+  const char *v = std::getenv("XEN_VRAM_CAP_GIB");
+  return v ? v : "";
+}
+inline bool vram_cap_off(std::string_view v) { return v.empty() || v == "0" || v == "off" || v == "none"; }
+// The cap in GiB; 0 = none. A value that is not a number in [4, 1024] returns 0 here (kernels must not throw): the
+// server refuses it at start (vram_cap_valid).
+inline double vram_cap_gib_of(std::string_view v) {
+  if (vram_cap_off(v)) return 0;
+  for (const char c : v)
+    if (!((c >= '0' && c <= '9') || c == '.')) return 0;  // plain decimal only: no sign, space, exponent or hex
+  const std::string s(v);
+  char *end = nullptr;
+  const double g = std::strtod(s.c_str(), &end);
+  if (end == s.c_str() || *end != '\0' || !std::isfinite(g) || g < 4.0 || g > 1024.0) return 0;
+  return g;
+}
+inline bool vram_cap_valid(std::string_view v) { return vram_cap_off(v) || vram_cap_gib_of(v) > 0; }
+inline double vram_cap_gib() { return vram_cap_gib_of(vram_cap_text()); }
+inline uint64_t vram_cap_bytes() { return static_cast<uint64_t>(vram_cap_gib() * 1073741824.0); }
+// Bytes to hide from a memory size `size` (sysman's size, or the module size) so that no more than the cap is left; 0 when
+// there is no cap or the card is already smaller.
+inline uint64_t vram_cap_cut(uint64_t size) {
+  const uint64_t cap = vram_cap_bytes();
+  return cap && size > cap ? size - cap : 0;
+}
+
 // What a device is and what it runs as. card_view throws std:runtime_error for an unknown XEN_EMU_CARD value or an
 // emulated card larger than the device in cores, memory or bandwidth (an emulation can only take away).
 struct CardView {
@@ -124,5 +157,12 @@ CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_
 // The card a host-only plan should budget for without opening a device: the emulated card, else the first Battlemage
 // card in sysfs (/sys/class/drm/card*/device/device), else the B70 (the default).
 const CardSpec &plan_card();
+
+// What a host-only plan budgets per card: plan_card().free_gib, less what XEN_VRAM_CAP_GIB hides (the cap is a sysman
+// size; sysman's size is its free memory on an idle card + 0.04 GiB).
+inline double plan_free_gib() {
+  const double free = plan_card().free_gib, cap = vram_cap_gib();
+  return cap > 0 && free + 0.04 > cap ? cap - 0.04 : free;
+}
 
 }  // namespace xenithium:util

@@ -848,6 +848,32 @@ PCI_RCS=00,00,00,00 machine q38_nolist 4 256; rm -f "$D/data/qwen38-model.sha256
 Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+156))
 chk "qwen38 pinned revision without a checksum list: refused before any download" bash -c "[ $RC != 0 ] && grep -q 'no checksum list for Intel/Qwen3.8-Flash-Next-W4A16-AutoRound' <<<\"\$1\" && ! grep -q '^hf ' '$D/calls.log'" _ "$OUT"
 
+
+echo "== 10-16 GB cards (--small-cards, docs/SMALLCARD.md)"
+CARD_DEV_ID=0xe20b machine sc12 1
+inst --dry-run --port $BP
+chk "1x B580 without --small-cards: not used, says how to turn it on, stops (no supported card)" bash -c "[ $RC != 0 ] && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q -- '--small-cards' <<<\"\$1\" && grep -q 'no Arc Pro B70 / B65 / B60 card found' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --small-cards --port $BP
+chk "1x B580 --small-cards dry-run: accepted as Arc B580 (12 GB), experimental warning, 12 GB preset, no files written" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q 'EXPERIMENTAL' <<<\"\$1\" && grep -q 'the 12 GB preset' <<<\"\$1\" && grep -q 'ESTIMATE ONLY, not measured on a native 12 GB card' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "1x B580 --small-cards dry-run: the plan runs serve-smallcard.sh with SMALL=12, not serve-1card.sh" bash -c "grep -q 'SMALL=12 PORT=$BP .*serve-smallcard.sh --api-key-file KEY' <<<\"\$1\" && ! grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --small-cards --bits 8 --port $BP
+chk "--small-cards --bits 8: refused plainly" bash -c "[ $RC != 0 ] && grep -q '4-bit model only' <<<\"\$1\"" _ "$OUT"
+inst --yes --small-cards --port $((BP+140))
+chk "1x B580 --small-cards real run: serves with serve-smallcard SMALL=12 CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-smallcard CARD=0 SMALL=12 PORT=$((BP+140)) ' '$D/calls.log' && ! grep -q '^serve-1card' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "1x B580 real run: the layout names the class; the 24 GB copies.env preset is not written" bash -c "grep -qx 'smallcard=12' '$D/home/.bline/layout' && ! grep -q 'XEN_RESERVE=1.6' '$D/home/.bline/copies.env'"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+CARD_DEV_ID=0xe212 machine sc16 2
+inst --dry-run --small-cards --port $BP
+chk "2x Pro B50 --small-cards dry-run: 16 GB preset, one card per copy (two copies behind the router)" bash -c "[ $RC = 0 ] && grep -q 'Arc Pro B50 (16 GB)' <<<\"\$1\" && grep -q 'the 16 GB preset' <<<\"\$1\" && grep -q 'copy1: card(s) 0  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'SMALL=16' <<<\"\$1\" && ! grep -q 'serve-2card' <<<\"\$1\"" _ "$OUT"
+CARD_DEV_ID=0xe20c machine sc10 1
+inst --dry-run --small-cards --port $BP
+chk "1x B570 (10 GB) --small-cards dry-run: accepted with the below-budget warning" bash -c "[ $RC = 0 ] && grep -q 'Arc B570 (10 GB)' <<<\"\$1\" && grep -q 'below the 12 GB preset' <<<\"\$1\"" _ "$OUT"
+CARD_DEV_ID=0x56a0 machine a770 1
+inst --dry-run --small-cards --port $BP
+chk "1x Arc A770 (Alchemist): named as not supported, never used, even with --small-cards" bash -c "[ $RC != 0 ] && grep -q 'Alchemist' <<<\"\$1\" && grep -q 'not supported' <<<\"\$1\" && grep -q 'no Arc Pro B70 / B65 / B60 card found' <<<\"\$1\"" _ "$OUT"
+EXTRA_B60=1 CARD_DEV_ID=0xe20b machine scmix 1
+inst --dry-run --small-cards --port $BP
+chk "a B580 beside a 24 GB B60 (--small-cards): refused, the mix named" bash -c "[ $RC != 0 ] && grep -q '10-16 GB cards and 24-32 GB cards are both selected' <<<\"\$1\"" _ "$OUT"
 echo
 echo "$PASS passed, $FAIL failed"
 [ $FAIL = 0 ]

@@ -30,10 +30,10 @@ cmd=${1:-status}
 [ -f "$LAYOUT" ] || [ "$cmd" = stop ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
 
 # layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
-# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident)
+# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards)
 # and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
 REPO= SCRIPTS= MODEL_KIND_L=qwen4 MODEL= DRAFTER= SERVED_NAME_L= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L=
-HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L=
+HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L= SMALL_L=
 COPIES=()
 ROUTER_PORT=
 while IFS= read -r line; do
@@ -44,7 +44,7 @@ while IFS= read -r line; do
     ze_loader=*) ZE_LOADER_L=${line#ze_loader=} ;; host=*) HOST_L=${line#host=} ;; copy_host=*) COPY_HOST=${line#copy_host=} ;;
     xen_oneapi=*) ONEAPI_L=${line#xen_oneapi=} ;; xen_dnnl_root=*) DNNL_L=${line#xen_dnnl_root=} ;;
     port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;; share_host=*) SHARE_L=${line#share_host=} ;;
-    p2p_mode=*) P2P_MODE_L=${line#p2p_mode=} ;; slots=*) SLOTS_L=${line#slots=} ;; ple_resident=*) PLE_RES_L=${line#ple_resident=} ;;
+    p2p_mode=*) P2P_MODE_L=${line#p2p_mode=} ;; slots=*) SLOTS_L=${line#slots=} ;; ple_resident=*) PLE_RES_L=${line#ple_resident=} ;; smallcard=*) SMALL_L=${line#smallcard=} ;;
     "copy "*) COPIES+=("${line#copy }") ;;
     "router "*) ROUTER_PORT=${line#router } ;;
   esac
@@ -97,7 +97,9 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
     [ -z "$SERVED_NAME_L" ] || env+=("SERVED_NAME=$SERVED_NAME_L")
   else
     case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards") ;;
-                   *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards") ;; esac
+                   *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards")
+                        # install.sh --small-cards: a 12 / 16 GB card runs the smallcard preset (docs/SMALLCARD.md)
+                        case $SMALL_L in 12|16) script=$SCRIPTS/b70/serve-smallcard.sh; env+=("SMALL=$SMALL_L") ;; esac ;; esac
   fi
   local extra=(--api-key-file "$KEYFILE")
   if [ -n "$SPILL_GIB" ] && [ "$SPILL_GIB" != off ]; then mkdir -p "$spill"; extra+=(--kv-spill-dir "$spill" --kv-spill-gib "$SPILL_GIB"); fi

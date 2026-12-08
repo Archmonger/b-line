@@ -36,6 +36,7 @@
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
+#include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
@@ -221,6 +222,11 @@ int server_main(int argc, char **argv) {
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
   setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
+  // XEN_VRAM_CAP_GIB (small-card tests, docs/SMALLCARD.md): refuse a value the budgets would silently ignore
+  if (!xenithium::util::vram_cap_valid(xenithium::util::vram_cap_text())) {
+    std::fprintf(stderr, "XEN_VRAM_CAP_GIB takes off or a number of GiB from 4 to 1024 (for example 11.8 for a 12 GB card)\n");
+    return 2;
+  }
   core::AdmissionConfig adm;
   if (!core::parse_queue_policy(o.queue_policy, adm.policy)) {
     std::fprintf(stderr, "--queue-policy takes fifo or sjf\n");

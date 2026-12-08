@@ -38,6 +38,10 @@ util::CardView card_view(const l0::DeviceInfo &info);
 // Bytes of device memory the emulation hides on this device (0 without emulation; never throws).
 uint64_t emulated_vram_cut(const l0::DeviceInfo &info);
 
+// Bytes every budget hides from a memory size `size` on this device: the larger of the emulated card's cut and what
+// XEN_VRAM_CAP_GIB takes off (util/cards.hpp; 0 with neither set; never throws).
+uint64_t vram_cut(const l0::DeviceInfo &info, uint64_t size);
+
 // Prints card_view(info).describe to stderr the first time a process opens that device.
 void log_card(size_t index, const l0::DeviceInfo &info);
 
