@@ -13,7 +13,7 @@
 
 **Credit:** Xenithium is Niluthon's engine (Apache-2.0); this repository is our Qwen4 port and patches on it. The
 DFlash2 drafter is RadixArk's ([Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2); not
-included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). No weights are shipped.
+included here; its page now lists Apache-2.0, checked 8 Dec 2026). Qwen4-35B-A3B is Qwen's (Apache-2.0). No weights are shipped.
 
 | | 2 cards | 1 card |
 |---|---:|---:|
@@ -28,7 +28,7 @@ included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). 
 - [docs/install.md](docs/install.md): `scripts/install.sh`, one command from a fresh box to a served model (1-8 cards).
 - [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits (the manual path).
 - [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
-  acceptance, numbers with it on and off, its licence status and download.
+  acceptance, numbers with it on and off, its licence (Apache-2.0) and download.
 - [proof/PROOF.md](proof/PROOF.md): the one-card numbers with raw stream logs and a script to recompute them.
 - [scripts/b70/](scripts/b70): the cookbook's scripts. [UPDATES.md](UPDATES.md): later results, newest first.
 

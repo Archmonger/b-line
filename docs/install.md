@@ -6,7 +6,7 @@
 Qwen4-35B-A3B with an OpenAI API, in one command. It is the [cookbook](b70-cookbook.md) path, scripted: it calls the same
 `scripts/b70/` scripts and adds nothing of its own to the engine.
 
-**Credit:** B-Line, built on Niluthon's Xenithium. The DFlash2 drafter is RadixArk's (no licence published): the
+**Credit:** B-Line, built on Niluthon's Xenithium. The DFlash2 drafter is RadixArk's (Apache-2.0 on its page): the
 installer downloads it from their page to your disk and never re-hosts it. Qwen4-35B-A3B is Qwen's.
 
 **Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`), and run

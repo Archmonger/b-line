@@ -98,7 +98,7 @@ inst --dry-run --port $BP --cards 12
 chk "12 cards with --cards 12: six 2-card copies" bash -c "grep -q 'copy6: card(s) 10,11' <<<\"\$1\"" _ "$OUT"
 machine dry8ram 8 70; inst --dry-run --port $BP
 chk "8 cards, 70 GiB RAM: only 2 copies fit (21 GB table each), warned" bash -c "grep -q 'room for 2 server copies' <<<\"\$1\" && grep -q 'RAM allows only 2 copies' <<<\"\$1\"" _ "$OUT"
-chk "dry-run explains the downloads (model, drafter licence note)" bash -c "grep -q 'publishes no licence' <<<\"\$1\" && grep -q '849378c8db0d' <<<\"\$1\" && grep -q 'cb9d9b218715' <<<\"\$1\"" _ "$OUT"
+chk "dry-run explains the downloads (model, drafter licence note)" bash -c "grep -q 'lists Apache-2.0' <<<\"\$1\" && grep -q '849378c8db0d' <<<\"\$1\" && grep -q 'cb9d9b218715' <<<\"\$1\"" _ "$OUT"
 
 echo "== checks that stop with a plain message"
 machine bad "1"; KERNEL=6.8.0-31-generic inst --dry-run

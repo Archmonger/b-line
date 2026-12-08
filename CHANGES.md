@@ -259,7 +259,7 @@ string, not the bare end token. `server` has timing checks that can fail on a bu
 Test data under `tests/data/` includes files from the public Qwen/Qwen4-35B-A3B repository and goldens made with
 reference tools (transformers, tokenizers, jinja2, the Qwen4 reference encoder); some rules and test vectors follow
 vLLM and SGLang. See NOTICE. `tests/data/qwen4/dflash2/config.json` is a synthetic fixture we wrote with the drafter's
-sizes, not RadixArk's file (that repository publishes no licence). The `dflash` gate also checks your own download when
+sizes, not RadixArk's file (that repository's page lists Apache-2.0). The `dflash` gate also checks your own download when
 `XENITHIUM_QWEN4_DFLASH2_DIR` points at it.
 
 ## Cookbook, proof and docs (this repository only)

@@ -14,7 +14,7 @@ Qwen's model.
 | Link | <https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2> |
 | Revision we measured | `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` |
 | Files in that repository | `README.md`, `config.json`, `model.safetensors` (790,326,352 bytes) |
-| Licence | **None published** as of 4 Dec 2026: no licence field on the model card and no licence file. That grants no rights by default. Check its terms with RadixArk before you use it commercially or share it. |
+| Licence | **Apache-2.0**, as the model page lists it on 8 Dec 2026 (on 4 Dec 2026 it published none). Keep its licence and notices with any copy you share; the terms are RadixArk's, so read the page itself. |
 | In this repository | No weights, no config, no file from that repository. `tests/data/qwen4/dflash2/config.json` is a synthetic fixture we wrote (below). |
 
 ## Get it
@@ -143,4 +143,4 @@ The config check runs on the CPU. The rest of that gate needs a card.
 - One or two cards only. Four cards would need the drafter's 2 kv heads replicated (see
   [qwen4-35b-a3b.md](qwen4-35b-a3b.md), known gaps).
 - Measured with the revision above only.
-- No licence from RadixArk yet (see the table at the top).
+- Licence: Apache-2.0 per RadixArk's page since 8 Dec 2026 (see the table at the top).

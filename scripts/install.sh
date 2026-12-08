@@ -912,8 +912,8 @@ fi
 if [ -n "$DRAFTER_DIR" ]; then skip "drafter on disk: $DRAFTER_DIR"
   check_found "$DRAFTER_DIR" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" "$DRAFT_REV"
 else
-  info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page publishes no licence;"
-  info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md before sharing it."
+  info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page lists Apache-2.0 (checked 8 Dec 2026);"
+  info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md; keep its licence with any copy you share."
   [ -n "$(hf_tool)" ] || [ ! -x "$HOME/.local/bin/hf" ] || export PATH="$HOME/.local/bin:$PATH"
   HF=$(hf_tool)
   [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."

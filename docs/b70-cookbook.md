@@ -150,7 +150,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
   --local-dir ~/models-src/Qwen4-35B-A3B-Dflash2                                         # 395M params, BF16
 ```
 
-The drafter's repository publishes no licence yet; read [drafting.md](drafting.md) before you use or share it.
+The drafter's page lists Apache-2.0 (checked 8 Dec 2026; none on 4 Dec); read [drafting.md](drafting.md) before you share it.
 
 For answer quality (reasoning effort `xhigh`, thinking budget), see [qwen4-best-answers.md](qwen4-best-answers.md).
 
@@ -387,7 +387,7 @@ enough): the repo's `tools/qwen4_ref/qwen4_ref.py` writes reference log-probs an
 
 ## The DFlash2 drafter
 
-RadixArk's DFlash2 drafter is what takes one user from 186 to 439 tok/s on two cards. Its credit, licence status, the
+RadixArk's DFlash2 drafter is what takes one user from 186 to 439 tok/s on two cards. Its credit, licence (Apache-2.0), the
 download with a pinned revision, our changes around it (loader, feature tap, serving settings), acceptance rates and
 numbers with it on and off are in [drafting.md](drafting.md).
 
@@ -547,9 +547,8 @@ Qwen4 by Qwen.
 - **Qwen4-35B-A3B:** by Qwen, Apache-2.0 (its model card). The 4-bit bake is a modified copy: if you share it, keep the
   model's `LICENSE` (the bake copies it) and say that it was quantized.
 - **Qwen4-35B-A3B-Dflash2:** by RadixArk, <https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2>. Its repository
-  publishes no licence as of 4 Dec 2026, which by default grants no rights. We do not re-host its weights or config;
-  the cookbook gives the download with a pinned revision. Check with RadixArk before you use it commercially or share
-  it. Details: [drafting.md](drafting.md).
+  lists Apache-2.0 on its model page as of 8 Dec 2026 (it published none on 4 Dec). We do not re-host its weights or
+  config; the cookbook gives the download with a pinned revision. Keep its licence with any copy you share. Details: [drafting.md](drafting.md).
 - **DDTree** (the draft-tree idea): Liran Ringel and Yaniv Romano, arXiv:2604.12989; the engine's own implementation,
   credited in `NOTICE`.
 - **This cookbook, `scripts/b70/` and `proof/`:** Apache-2.0, Copyright 2026 nxtlvltech (the repository's `LICENSE`).

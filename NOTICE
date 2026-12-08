@@ -46,9 +46,10 @@ DFlash 2 drafter for Qwen4-35B-A3B — the draft model this port's speculative d
 (XEN_DRAFTER_MODEL). Qwen4-35B-A3B-Dflash2 is RadixArk's model: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
 (revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 is the one measured). The engine code around it is this port's own:
 the loader changes for its config, the feature tap (--drafter-feat-tap) and the serving settings; docs/drafting.md
-describes them. No weights, configuration or other file from that repository is distributed with this port. As of 4
-December 2026 that repository publishes no licence (no licence field on the model card, no licence file), which by
-default grants no rights: download it yourself and check its terms with RadixArk before you use or share it.
+describes them. No weights, configuration or other file from that repository is distributed with this port. On 4
+December 2026 that repository published no licence; as of 8 December 2026 its model page lists Apache-2.0. The licence
+is RadixArk's to state: we did not copy anything from it. Download it yourself and keep its licence and notices with
+any copy you share.
 
 Reference projects.
 Some rules and test vectors follow other Apache-2.0 projects; no source code from them is included. The QAT NVFP4
