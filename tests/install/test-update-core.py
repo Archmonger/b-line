@@ -304,6 +304,156 @@ check("rollback: tarball install restores the code trees from the snapshot",
       res["ok"] and open(os.path.join(nrepo, "scripts", "b70", "build.sh")).read() == "#!/bin/sh\nv1\n"
       and not os.path.exists(os.path.join(nrepo, "scripts.old")))
 
+print("== section 3: engine staging, build-dir swap, smoke test, prune, CLI")
+
+import contextlib, http.client, io as _io, socket
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def wait_health(port, t=15):
+    end = time.time() + t
+    while time.time() < end:
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=1); c.request("GET", "/health")
+            r = c.getresponse(); r.read(); c.close()
+            if r.status == 200:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+# stage_new_engine: the fake build.sh produces an engine in $BUILD; a failing build leaves nothing
+srepo = os.path.join(WORK, "stagerepo")
+os.makedirs(os.path.join(srepo, "scripts", "b70"))
+with open(os.path.join(srepo, "scripts", "b70", "build.sh"), "w") as f:
+    f.write("#!/bin/sh\n"
+            "[ -n \"${FAKE_BUILD_FAIL:-}\" ] && { echo fake compile error >&2; exit 1; }\n"
+            "mkdir -p \"$BUILD\"; printf '%s' \"${FAKE_ENGINE_TAG:-E1}\" > \"$BUILD/xenithium-server\"\n"
+            "chmod +x \"$BUILD/xenithium-server\"\n")
+os.chmod(os.path.join(srepo, "scripts", "b70", "build.sh"), 0o755)
+os.environ["FAKE_ENGINE_TAG"] = "ENGINE-NEW"
+sbd = os.path.join(WORK, "stagebuild")
+staged = LIB.stage_new_engine(srepo, os.path.join(srepo, "scripts"), sbd)
+check("stage_new_engine: builds into build_dir.new with the engine files",
+      staged == sbd + ".new" and open(os.path.join(staged, "xenithium-server")).read() == "ENGINE-NEW")
+os.environ["FAKE_BUILD_FAIL"] = "1"
+try:
+    LIB.stage_new_engine(srepo, os.path.join(srepo, "scripts"), sbd)
+    check("stage_new_engine: a failed build raises and removes the staged dir", False)
+except LIB.UpdateError as e:
+    check("stage_new_engine: a failed build raises and removes the staged dir",
+          e.code == LIB.EXIT_FAILED and not os.path.exists(sbd + ".new"))
+del os.environ["FAKE_BUILD_FAIL"]
+empty_repo = os.path.join(WORK, "emptyrepo")
+os.makedirs(empty_repo)
+try:
+    LIB.stage_new_engine(empty_repo, os.path.join(empty_repo, "scripts"), os.path.join(WORK, "eb"))
+    check("stage_new_engine: no build.sh and no fetch script refuses plainly", False)
+except LIB.UpdateError as e:
+    check("stage_new_engine: no build.sh and no fetch script refuses plainly", "build.sh" in str(e))
+
+# swap_build_dir without a running stack: the old dir is kept as build_dir.prev
+old_bd = os.path.join(WORK, "swapbd")
+os.makedirs(old_bd)
+open(os.path.join(old_bd, "xenithium-server"), "w").write("OLD")
+staged2 = os.path.join(WORK, "swapbd.new")
+os.makedirs(staged2)
+open(os.path.join(staged2, "xenithium-server"), "w").write("NEW")
+prev = LIB.swap_build_dir(os.path.join(WORK, "swaprepo-not-used"), old_bd, staged2, os.path.join(WORK, "swaphome"), False)
+check("swap_build_dir: new engine in place, old kept as .prev",
+      prev == old_bd + ".prev" and open(os.path.join(old_bd, "xenithium-server")).read() == "NEW"
+      and open(os.path.join(prev, "xenithium-server")).read() == "OLD")
+
+# run_smoke_test against fake-backend.py: single copy, then through the router; the key never surfaces
+FAKE = os.path.join(REPO, "tests", "install", "fake-backend.py")
+ROUTER = os.path.join(REPO, "scripts", "bline-router.py")
+KEY = "TESTKEY-DO-NOT-USE"
+keyfile = os.path.join(WORK, "smoke-key")
+with open(keyfile, "w") as f:
+    f.write(KEY + "\n")
+port = free_port()
+hooks = {"FAKE_SMOKE_500": os.path.join(WORK, "hook-500"), "FAKE_SMOKE_EMPTY": os.path.join(WORK, "hook-empty"),
+         "FAKE_NO_401": os.path.join(WORK, "hook-no401")}
+be = subprocess.Popen([sys.executable, "-I", FAKE, "--port", str(port), "--name", "smoke1", "--key-file", keyfile],
+                      env=dict(os.environ, **hooks))
+check("smoke: fake backend comes up", wait_health(port))
+lay = {"host": "127.0.0.1", "copy_host": "127.0.0.1", "keyfile": keyfile,
+       "copies": [["copy1", "0", str(port), "-"]], "router_port": None}
+smoke_home = os.path.join(WORK, "smokehome")
+os.makedirs(smoke_home)
+buf = _io.StringIO()
+with contextlib.redirect_stdout(buf):
+    LIB.run_smoke_test(lay, smoke_home, timeout_s=15)
+check("smoke: single copy passes (200, non-empty answer, unauth 401)", "smoke test" in buf.getvalue())
+check("smoke: the key is nowhere in the output", KEY not in buf.getvalue())
+
+
+def smoke_fails(hook, want):
+    open(hook, "w").close()
+    try:
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            LIB.run_smoke_test(lay, smoke_home, timeout_s=15)
+        return False, buf.getvalue()
+    except LIB.UpdateError as e:
+        os.remove(hook)
+        return want in str(e) and KEY not in str(e), str(e)
+
+
+okflag, _ = smoke_fails(hooks["FAKE_SMOKE_500"], "HTTP 500")
+check("smoke: FAKE_SMOKE_500 fails the chat question (key never in the message)", okflag)
+okflag, _ = smoke_fails(hooks["FAKE_SMOKE_EMPTY"], "no answer text")
+check("smoke: FAKE_SMOKE_EMPTY fails on an empty answer (key never in the message)", okflag)
+okflag, _ = smoke_fails(hooks["FAKE_NO_401"], "401")
+check("smoke: FAKE_NO_401 fails the unauthenticated check (key never in the message)", okflag)
+
+rport = free_port()
+rt = subprocess.Popen([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % rport, "--key-file", keyfile,
+                       "--backend", "http://127.0.0.1:%d" % port],
+                      env=dict(os.environ, **hooks))
+check("smoke: router comes up with a healthy backend", wait_health(rport))
+lay_r = dict(lay, host="127.0.0.1", router_port=str(rport))
+buf = _io.StringIO()
+with contextlib.redirect_stdout(buf):
+    LIB.run_smoke_test(lay_r, smoke_home, timeout_s=20)
+check("smoke: router mode passes", "smoke test" in buf.getvalue() and KEY not in buf.getvalue())
+be.terminate(); rt.terminate(); be.wait(timeout=10); rt.wait(timeout=10)
+
+# prune_backups: the newest N stay, the recorded success stays, the rest go
+phome = os.path.join(WORK, "prunehome")
+bdir = os.path.join(phome, "backups")
+os.makedirs(bdir)
+names = ["update-20260101T00000%dB" % i for i in range(1, 6)]
+for n in names:
+    os.makedirs(os.path.join(bdir, n))
+for n in ("settings-20260101T000001A", "settings-20260101T000002A", "settings-20260101T000003A"):
+    os.makedirs(os.path.join(bdir, n))
+with open(os.path.join(bdir, "last-successful-update"), "w") as f:
+    f.write(names[2] + "\n")          # the third-oldest update snapshot is the recorded success
+removed = LIB.prune_backups(phome, 2)
+left = sorted(os.listdir(bdir))
+check("prune_backups: keeps the newest 2 and the recorded success, removes the rest",
+      names[2] in left and names[3] in left and names[4] in left
+      and names[0] not in left and names[1] not in left
+      and names[0] in removed and names[1] in removed and names[2] not in removed)
+check("prune_backups: covers settings-* too (newest kept)",
+      "settings-20260101T000002A" in os.listdir(bdir) and "settings-20260101T000003A" in os.listdir(bdir)
+      and "settings-20260101T000001A" not in os.listdir(bdir))
+
+# the thin CLI: --help works, update without a layout refuses with exit 2
+cli = os.path.join(REPO, "scripts", "bline-update.py")
+p = subprocess.run([sys.executable, "-I", cli, "--help"], capture_output=True, text=True,
+                   env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+check("CLI: --help lists the update flags", p.returncode == 0 and "--tarball-sha256" in p.stdout and "--no-restart" in p.stdout)
+p = subprocess.run([sys.executable, "-I", cli, "update", "--bline-home", os.path.join(WORK, "nolayout"), "--yes"],
+                   capture_output=True, text=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+check("CLI: update without a layout refuses with exit 2", p.returncode == 2 and "no repository" in p.stdout)
+
 print()
 print("%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)
