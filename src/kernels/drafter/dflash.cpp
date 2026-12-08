@@ -13,6 +13,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/gumbel.hpp"
+#include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -364,7 +365,7 @@ size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window) {
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
                     const DfRing &ring, int window, float *part, df_bf16 *out, bool causal) {
   const int sr = seg_rows > 0 ? seg_rows : rows, segs = (rows + sr - 1) / sr, grp = hq / hkv;
-  if (rows < 1 || hkv < 1 || hq % hkv || grp > kDfMaxGroup || sr > kMaxRows || window < 2 || ring.ring < window + kMaxRows || ring.hkv != hkv)
+  if (rows < 1 || hkv < 1 || hq % hkv || grp > kDfMaxGroup || sr > kMaxRows || window < 2 || ring.ring < window + sr || ring.hkv != hkv)
     throw std::invalid_argument("df_attn: shape");
   if (ring.ring % 16 == 0 && attn_al64(kb) && attn_al64(vb) && attn_al64(ring.k) && attn_al64(ring.v))
     return attn_e(q, rows, sr, rec, hq, hkv, qb, kb, vb, ring, window, out, causal);
@@ -555,17 +556,20 @@ size_t df_topk_scratch_bytes(int n) {
 
 // df_topk's mailbox hop: this card's [rows][16] list (src) out to the peer's inbox, the peer's into dst (zero + error
 // bit on a timeout). bump: the step counter moves after this hop (the last hop of a call).
+// Capped at 64 threads/work-group (Xe2 ESIMD hardware limit); 128-row steps loop 2 passes per thread.
 template <class Name>
-void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t *src, uint64_t *dst, uint32_t *inbox, uint32_t *peer_inbox, bool bump) {
+void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t *src, uint64_t *dst, uint32_t *inbox, uint32_t *peer_inbox, bool bump,
+                   uint32_t spin_backoff) {
   namespace esimd = sycl::ext::intel::esimd;
+  constexpr int kExchGroup = kStepRows64;
   int32_t *step = w.step;
   uint32_t *error = w.error;
   const uint64_t wait_cycles = w.wait_cycles;
-  q.parallel_for<Name>(sycl::nd_range<1>(kMaxRows, kMaxRows), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_local_id(0));
+  q.parallel_for<Name>(sycl::nd_range<1>(kExchGroup, kExchGroup), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int lid = static_cast<int>(it.get_local_id(0));
     constexpr int W = 2 * kDfTopK;
     const int parity = step[0] & 1;
-    if (r < rows) {
+    for (int r = lid; r < rows; r += kExchGroup) {
       const esimd::simd<uint32_t, W> mine = esimd::block_load<uint32_t, W>(reinterpret_cast<const uint32_t *>(src + static_cast<size_t>(r) * kDfTopK));
       constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
                                             esimd::alignment<16>};
@@ -576,7 +580,9 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
       bool ok = (got != kMailEmpty).all();
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
+        uint32_t delay = 0;
         while (!ok) {
+          mail::spin_pause(delay, spin_backoff);
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
           got = esimd::block_load<uint32_t, W>(inbox + slot, uc);
           ok = (got != kMailEmpty).all();
@@ -592,7 +598,7 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
       esimd::block_store<uint32_t, W>(reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(r) * kDfTopK), got);
     }
     esimd::barrier();
-    if (bump && r == 0) step[0] = step[0] + 1;
+    if (bump && lid == 0) step[0] = step[0] + 1;
   });
 }
 
@@ -670,15 +676,16 @@ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n
   if (!wired) return topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, false, keys);
   const DfTopkWire w = *wire;
   if (!w.peer2_inbox) {  // two cards
-    topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, w.inbox, w.peer_inbox, true);
+    topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, w.inbox, w.peer_inbox, true, w.spin_backoff);
     return topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, true, keys);
   }
-  // four cards: hop 1 with card ^ 1 into m1, hop 2 with card ^ 2 (its own slots, the same parity:
-  // the step counter moves after hop 2)
+  // four cards: hop 1 with card ^ 1 into m1 (direct local VRAM with 0 backoff when hop1_inbox is set), hop 2 with
+  // card ^ 2 (its own slots, the same parity: the step counter moves after hop 2)
   uint64_t *m1 = pk + static_cast<size_t>(kMaxRows) * kDfTopK;
-  topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, w.inbox, w.peer_inbox, false);
+  uint32_t *const h1_in = w.hop1_inbox ? w.hop1_inbox : w.inbox;
+  topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, h1_in, w.peer_inbox, false, w.hop1_inbox ? 0u : w.spin_backoff);
   topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, true, m1);
-  topk_exchange<DfTopkMerge2>(q, w, rows, m1, pk, w.inbox + kDfTopkWireWords, w.peer2_inbox + kDfTopkWireWords, true);
+  topk_exchange<DfTopkMerge2>(q, w, rows, m1, pk, w.inbox + kDfTopkWireWords, w.peer2_inbox + kDfTopkWireWords, true, w.spin_backoff);
   return topk_merge_lists<DfTopkMergeLists2>(q, rows, m1, pk, true, keys);
 }
 
@@ -967,11 +974,15 @@ sycl::event df_ctx_stash(sycl::queue &q, int segs, int seg_rows, int cols, const
 }
 
 sycl::event df_rows_gather(sycl::queue &q, int n, int cols, const bf16 *src, bf16 *dst, const int (&map)[kMaxRows]) {
+  static_assert(kMaxRows <= 255, "df_rows_gather: compact uint8_t row map covers kMaxRows");
   if (n < 1 || n > kMaxRows || cols % 8) throw std::invalid_argument("df_rows_gather: rows / columns");
   struct Map {
-    int r[kMaxRows];
-  } m;
-  for (int i = 0; i < kMaxRows; ++i) m.r[i] = map[i];
+    uint8_t r[kMaxRows];  // 128 B (keeps kernel argument block compact)
+  } m{};
+  for (int i = 0; i < n; ++i) {
+    if (map[i] < 0 || map[i] >= kMaxRows) throw std::invalid_argument("df_rows_gather: map entry out of range");
+    m.r[i] = static_cast<uint8_t>(map[i]);
+  }
   const int c8 = cols / 8;
   const sycl::uint4 *s4 = reinterpret_cast<const sycl::uint4 *>(src);
   sycl::uint4 *d4 = reinterpret_cast<sycl::uint4 *>(dst);
