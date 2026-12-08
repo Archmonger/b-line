@@ -19,6 +19,7 @@
 #include "model_internal.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -79,8 +80,16 @@ void Model::snap_wait(SnapRec &r, bool throw_err) {
 
 void Model::snap_copy(int slot, SnapRec &r, bool save) {
   if (save) snap_wait(r);  // never overwrite r.host[c] while a prior save/restore copy is still queued
+  // On L0 v2 (compute-runtime 26.x) a device-to-device q.memcpy was seen overtaken by the kernel queued behind it
+  // (dflash save_step_features, MTP handoffs). A snapshot is a chain of such copies through one shared staging buffer
+  // (host -> stage -> pieces, pieces -> stage -> host), so each link is ordered by a queue wait: a restore must not
+  // leave a piece half written (or the next restore's stage rewrite overtake this one's reads) and a save must not
+  // read the stage before every piece landed. One drain per prefix hit / snapshot, never per token.
+  // XEN_SNAP_NOSYNC=1 restores the unordered chain.
+  static const bool nosync = util::env_flag("XEN_SNAP_NOSYNC");
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
+    if (!nosync) q.wait();  // the stage's last reader (a previous snapshot copy) is done before it is rewritten
     char *stage = static_cast<char *>(snap_stage_[c]);
     const auto pieces = snap_pieces(c, slot);
     size_t total = 0;
@@ -88,6 +97,7 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
     if (!save) {
       r.ev[c] = q.memcpy(stage, r.host[c], total);
       r.ev_valid[c] = true;
+      if (!nosync) r.ev[c].wait();  // the stage holds the record before any piece is copied out of it
     }
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
@@ -95,6 +105,7 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
       else q.memcpy(dev, stage + off, n);
       off += n;
     }
+    if (!nosync) q.wait();  // every piece copied (a save) / landed (a restore) before the next call reads or the host copy starts
     if (save) {
       r.ev[c] = q.memcpy(r.host[c], stage, total);
       r.ev_valid[c] = true;
