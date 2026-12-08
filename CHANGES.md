@@ -50,6 +50,11 @@ commits by Niluthon and upstream contributors):
 
 ## Stability, readiness, and tester feedback fixes (6 Dec 2026)
 
+rc2 (branch bline-rc2), on top of the above: issue #9 bind default 127.0.0.1 and refusal of a non-loopback bind without a key
+(`--allow-insecure-bind`), ffmpeg input format and protocol whitelist for video; qwen38 prefix snapshot copy chain ordered with queue
+waits (`XEN_SNAP_NOSYNC=1` opts out); installer: Arc Pro B60 warning and 24 GB preset seeded into copies.env (issue #6);
+moe_rows near-tie tolerance in tests/test_moe.cpp (test only); DFlash2 licence wording (Apache-2.0). See RELEASE-NOTES-rc2.md.
+
 Fixes prompted by tester reports (issues #4, #5, and community feedback; all engine defaults unchanged unless noted):
 
 - Readiness gate (issue #5): `/health` and `/ping` return HTTP `503` (`Retry-After: 1`) until prefix-cache host buffer
