@@ -322,8 +322,15 @@ class VisionHook final : public server::MediaHook {
   int32_t image_token() const override { return st_.image_token(); }
   int64_t max_pixels() const override { return st_.max_pixels; }
 
+  // An image in a format the native decoders do not read: through the same ffmpeg the video path uses.
+  bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
+    if (tools_.ffmpeg.empty()) return false;  // no ffmpeg resolved: the caller keeps the native decoder's message
+    return util::decode_image_ffmpeg(bytes, tools_, kImageAuxTimeoutS, out, err);
+  }
+
  private:
   static constexpr double kVideoTimeoutS = 300;  // probe or decode of one video
+  static constexpr double kImageAuxTimeoutS = 120;  // one image through ffmpeg
   arch::VisionStore &st_;
   int64_t video_max_pixels_ = 0;
   double video_fps_ = 2;
@@ -382,7 +389,7 @@ void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_p
   }
   std::fprintf(stderr,
                "server: vision on: tower %d blocks (hidden %d, %d heads) loaded in %.1f s; images up to %lld pixels (~%lld tokens each), "
-               "%lld image rows on each of %d cards (%s GiB per card); image_url / input_image parts take PNG / JPEG\n",
+               "%lld image rows on each of %d cards (%s GiB per card); image_url / input_image parts take PNG / JPEG natively, any format ffmpeg reads elsewhere\n",
                vc.depth, vc.hidden, vc.heads, load_s, static_cast<long long>(px), static_cast<long long>(max_tokens), static_cast<long long>(store.rows()),
                store.cards(), gib.c_str());
 }

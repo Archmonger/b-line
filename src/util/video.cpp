@@ -372,6 +372,54 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
   return true;
 }
 
+bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, double timeout_s, Image &out, std::string &err) {
+  // the pixel cap before ffmpeg allocates for the image: a probe that cannot read the stream is no reason to
+  // refuse — the decode below answers for it
+  {
+    Fd mf;
+    if (memfile(bytes, mf, err)) {
+      const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
+      std::string text, ptail, perr;
+      bool pok = false;
+      const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-select_streams", "v:0",
+                                              "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
+      if (run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
+        json::Value v;
+        if (pok && json::parse(text, v)) {
+          if (const json::Value *streams = v.get_array("streams"); streams && !streams->arr.empty()) {
+            const int w = static_cast<int>(number_of(streams->arr[0].get("width")));
+            const int h = static_cast<int>(number_of(streams->arr[0].get("height")));
+            if (w > 0 && h > 0 && static_cast<int64_t>(w) * h > kImageMaxPixels)
+              return err = "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels)", false;
+          }
+        }
+      }
+    }
+  }
+  Fd mf;
+  if (!memfile(bytes, mf, err)) return false;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
+  std::string png, tail;
+  bool ok = false, stop = false;
+  const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                                         "-i", "/proc/self/fd/3", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"};
+  if (!run(argv, mf.fd, deadline,
+           [&](const char *p, size_t n) {
+             png.append(p, n);
+             if (png.size() >= (512u << 20)) { stop = true; return false; }  // 512 MiB of PNG is far past any real image
+             return true;
+           },
+           tail, ok, err)) {
+    if (err.find("deadline") != std::string::npos)
+      err = "decoding the image took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s";
+    return false;
+  }
+  if (stop) return err = "the image is too large to decode", false;
+  if (!ok || png.empty()) return err = "the image cannot be decoded" + (tail.empty() ? std::string() : ": " + last_line(tail)), false;
+  // the PNG ffmpeg wrote goes back through the native decoder: the same pixels rules as a PNG upload
+  return decode_image(reinterpret_cast<const uint8_t *>(png.data()), png.size(), out, err);
+}
+
 std::string data_url_type(const std::string &url) {
   if (url.rfind("data:", 0) != 0) return {};
   const size_t end = url.find_first_of(";,", 5);

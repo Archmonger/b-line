@@ -1,8 +1,11 @@
 // Gate for the image input (xenithium/util/image.hpp): base64 / data URLs, and the PNG / JPEG decoders against the
 // golden decoded pixels (tests/data/vision/: each file's RGB after the EXIF / transparency rules). Every case must be
 // pixel-exact.
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -10,6 +13,7 @@
 
 #include "xenithium/util/image.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/video.hpp"
 
 namespace {
 namespace u = xenithium::util;
@@ -93,9 +97,36 @@ void golden_cases(const std::string &dir) {
 
 }  // namespace
 
+// Formats the native decoders do not read (GIF, BMP): the ffmpeg fallback decodes them. Skipped without ffmpeg.
+void ffmpeg_image_cases() {
+  u::VideoTools tools;
+  std::string why;
+  if (!u::find_video_tools("ffmpeg", tools, why)) {
+    std::printf("  ffmpeg image fallback: %s (skipped)\n", why.c_str());
+    return;
+  }
+  for (const char *fmt : {"gif", "bmp"}) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("xen-img-" + std::to_string(::getpid()) + "." + fmt)).string();
+    const std::string cmd = "'" + tools.ffmpeg + "' -nostdin -loglevel error -y -f lavfi -i testsrc2=size=24x24:rate=1 -frames:v 1 '" + path + "'";
+    const int rc = std::system(cmd.c_str());
+    const std::string bytes = read_all(path);
+    std::filesystem::remove(path);
+    if (rc != 0 || bytes.empty()) {
+      std::printf("  %s: ffmpeg could not make one (exit %d, skipped)\n", fmt, rc);
+      continue;
+    }
+    u::Image im;
+    std::string err;
+    CHECK(!u::decode_image(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), im, err), "%s: the native decoder refuses it", fmt);
+    CHECK(u::decode_image_ffmpeg(bytes, tools, 60, im, err), "%s: the ffmpeg fallback decodes it (%s)", fmt, err.c_str());
+    CHECK(im.w == 24 && im.h == 24, "%s: size %dx%d, want 24x24", fmt, im.w, im.h);
+  }
+}
+
 int main(int argc, char **argv) {
   base64_cases();
   golden_cases(argc > 1 ? argv[1] : XENITHIUM_SOURCE_DIR "/tests/data/vision");
+  ffmpeg_image_cases();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
