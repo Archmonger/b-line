@@ -712,8 +712,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           const float *srow = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
           tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1) : r.sampler->speculate(srow, m_.vocab(), -1);
         }
+        const bool forced = think_pending(r);  // an armed thinking close takes this row
+        tok = think_take(r, tok);
         TokenLogprob lp;
-        if (r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
+        if (!forced && r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
           const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
           if (r.host && cn > 0) lp_later[k].push_back({e.logprobs.size(), row_i, tok});
           else if (r.host && lp_ready[k]) Sampler::raw_logprobs_from(row, m_.vocab(), tok, r.prep_lp[static_cast<size_t>(j)], lp);
@@ -752,10 +754,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       if (r.sampler)
         tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
                           : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+      const bool forced = think_pending(r);  // an armed thinking close takes this row
+      tok = think_take(r, tok);
       TokenLogprob lp;
-      if (r.params.logprobs >= 0 && r.host && cn > 0) {
+      if (!forced && r.params.logprobs >= 0 && r.host && cn > 0) {
         lp_later[k].push_back({e.logprobs.size(), row_i, tok});  // from the model's records after the walk
-      } else if (r.params.logprobs >= 0) {
+      } else if (!forced && r.params.logprobs >= 0) {
         if (r.host && lp_ready[k]) Sampler::raw_logprobs_from(row, m_.vocab(), tok, r.prep_lp[static_cast<size_t>(j)], lp);
         else if (r.host) Sampler::raw_logprobs(row, m_.vocab(), tok, r.params.logprobs, lp);
         else lp = dlp[row_i];
@@ -2751,14 +2755,19 @@ void BatchEngine::loop() {
         // (StepModel::prefill_mergeable); the members' rows are their own calls', so a reply does not depend on who waited.
         std::vector<std::pair<size_t, int>> grp;  // (active index, rows), the best request first
         int grp_rows = 0;                         // the call's rows with the padding
+        bool coalesce_hold = false;
         if (const int mmax = std::min(cfg_.prefill_merge, m_.prefill_merge_max()); mmax > 1 && !rows_lp) {
           auto whole = [&](const Req &q, int nq) {
             return static_cast<size_t>(nq) == q.prompt.size() - q.prefilled && arm_pos(q, nq) < 0 && m_.prefill_mergeable(q.slot, q.prompt.data() + q.prefilled, nq);
           };
           if (whole(r, n)) {
             std::vector<size_t> cand;
+            bool unmergeable_waiting = false;
             for (size_t k = 0; k < active_.size(); ++k)
-              if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
+              if (k != i && active_[k]->prefilled < active_[k]->prompt.size()) {
+                if (active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed) unmergeable_waiting = true;
+                else cand.push_back(k);
+              }
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
               const Req &x = *active_[a], &y = *active_[b];
               const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
@@ -2781,7 +2790,10 @@ void BatchEngine::loop() {
             double gms = gfit.first + gfit.second * n;
             int64_t sum_rows = n;
             for (size_t k : cand) {
-              if (static_cast<int>(grp.size()) >= mmax) break;
+              if (static_cast<int>(grp.size()) >= mmax) {
+                hit_cap = true;
+                break;
+              }
               const Req &q = *active_[k];
               const int nq = call_rows(q, false);
               if (gcap) {
@@ -2794,14 +2806,47 @@ void BatchEngine::loop() {
                 if (gms > cfg_.pf_group_ms) break;
               }
               const int at = (total + pad - 1) / pad * pad;
-              if (at + nq > cap || !whole(q, nq)) continue;
+              if (at + nq > cap) {
+                hit_cap = true;
+                continue;
+              }
+              if (!whole(q, nq)) {
+                unmergeable_waiting = true;
+                continue;
+              }
+              if (gcap) {
+                const int64_t next_rows = sum_rows + nq;
+                const double next_gms = fused_pred ? (gfit.first + fused_row_scale * gfit.second * static_cast<double>(next_rows))
+                                                   : (gms + gfit.first + gfit.second * nq);
+                if (next_gms > cfg_.pf_group_ms) {
+                  hit_cap = true;
+                  break;
+                }
+                sum_rows = next_rows;
+                gms = next_gms;
+              }
               grp.push_back({k, nq});
               total = at + nq;
+            }
+            // Short-prompt prefill coalescing (XEN_PF_COALESCE_MS / XEN_PF_COALESCE_MIN): while other streams decode,
+            // briefly hold a small waiting set of short mergeable prompts so staggered arrivals batch into one merged /
+            // fused call instead of running lone calls one by one. Never holds when nothing decodes (0 ms at 1u), during
+            // burst mode, when any non-mergeable prompt is waiting, or once the target count / group cap / window expires.
+            if (decoding && cfg_.pf_coalesce_ms > 0 && m_.slots() >= 2 && !unmergeable_waiting && !hit_cap && total < cap) {
+              const int target = std::min(std::max(2, cfg_.pf_coalesce_min), mmax);
+              if (static_cast<int>(grp.size()) < target) {
+                clock::time_point oldest = r.t_admit;
+                for (const auto &[k, _] : grp) oldest = std::min(oldest, active_[k]->t_admit);
+                if (dsec(pf_now - oldest).count() * 1e3 < cfg_.pf_coalesce_ms) coalesce_hold = true;
+              }
             }
             if (grp.size() < 2 || total > cap) grp.clear();
             grp_rows = total;
           }
         }
+        if (coalesce_hold) {
+          pf_hold = true;
+        } else {
         r.snap_armed = -1;
         if (const int64_t arm = arm_pos(r, n); arm > 0) {
           m_.snap_arm(r.slot, arm);
@@ -2909,6 +2954,7 @@ void BatchEngine::loop() {
           m_.prefill(r.slot, r.prompt.data() + r.prefilled, n, next);
         }
         complete(i, n, depth, rows_lp, fit, t0, dsec(clock::now() - t0).count() * 1e3, 1);
+        }
         }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
