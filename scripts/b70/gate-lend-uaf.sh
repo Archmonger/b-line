@@ -214,7 +214,7 @@ def get_prefix_metrics():
         parts = line.split()
         if len(parts) < 2:
             continue
-        name, val = parts[0], parts[-1]
+        name, val = parts[0].split("{", 1)[0], parts[-1]  # /metrics lines carry a {model_name="..."} label
         if name == "xenithium:prefix_cache_snapshots":
             out["snaps"] = int(float(val))
         elif name == "xenithium:prefix_cache_restores_total":
