@@ -27,7 +27,7 @@ Answer quality is equal to the current release (same quality check, same results
 - **DFlash2 drafter licence:** RadixArk's Qwen4 drafter page now lists Apache-2.0. README, NOTICE, docs and the installer text say so. We still do not ship it; the installer downloads it from their page.
 - **README:** the Replications table carries the #9 tester's 2 x B70 8-bit run (400 tok/s for one user, 829 for 16).
 
-Defaults are unchanged apart from the loopback bind. Everything else is behind switches.
+Defaults are unchanged apart from three things: the loopback bind; video input now accepts only single-file containers it can recognise (MP4/MOV, WebM/MKV, AVI, Ogg, FLV, MPEG-TS, ASF; other video types such as GIF or MPEG program streams are refused); and the prompt-cache snapshot copies now wait between steps (`XEN_SNAP_NOSYNC=1` turns that off; its speed cost is not measured yet, one wait per cache hit or save, never per token). A B60 install also gets the 24 GB preset. Everything else is behind switches.
 
 ## For testers and developers
 

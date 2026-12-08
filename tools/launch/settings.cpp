@@ -126,8 +126,8 @@ const char *brief_of(std::string_view key) {
       {"XEN_HOST",
        "Who can reach the API.\n"
        "\n"
-       "`0.0.0.0`  any machine on your network\n"
-       "`127.0.0.1`  this computer only"},
+       "`127.0.0.1`  this computer only (the default)\n"
+       "`0.0.0.0`  any machine on your network; needs an API key file or XEN_ALLOW_INSECURE_BIND=1, or the server refuses to start"},
       {"XEN_PORT",
        "Port of the OpenAI-compatible API: `http://HOST:PORT/v1`."},
       {"XEN_SLOTS",

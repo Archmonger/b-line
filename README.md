@@ -408,9 +408,11 @@ scripts/start-server.sh
 <br>
 
 ```bash
+# a non-loopback --host needs --api-key-file (or --allow-insecure-bind); without --host it listens on 127.0.0.1
 ./build/xenithium-server \
   --model ~/models/flint-int4 \
   --host 0.0.0.0 \
+  --api-key-file ~/.bline-key \
   --port 8000 \
   --slots 4 \
   --context 32768 \
