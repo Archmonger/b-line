@@ -54,7 +54,8 @@ using moe_bf16 = sycl::ext::oneapi::bfloat16;
 inline constexpr int kMoeRows = kMaxShape;
 inline constexpr int kMoeMaxTopk = 16;
 inline constexpr int kMoeMaxExperts = 1024;
-inline constexpr int kMoeMaxSlots = kMoeRows * kMoeMaxTopk;  // unique experts a card can get
+// Unique experts a card can list in one step: never more than rows * topk and never more than kMoeMaxExperts.
+inline constexpr int kMoeMaxSlots = (kMoeRows * kMoeMaxTopk < kMoeMaxExperts ? kMoeRows * kMoeMaxTopk : kMoeMaxExperts);
 
 // The routed experts' weight format (the checkpoint's quantization_config; qwen38 Config::wfmt):
 //   w4g128  int4, group 128, symmetric, fp16 group scales: the blob of moe_tp_layout / qwen38 pack_expert
@@ -101,15 +102,15 @@ struct MoeShape {
   // instructions; not the same bits as the segment kernels (fp32 sums of larger terms): a numerics choice.
   bool w4_bias = false;
   // The most rows a step of this model carries, 1..kMoeRows. It sizes h and the partials (moe_h_elems,
-  // moe_partial_elems: [slot][row] blocks up to 32 rows; the 64-row shape numbers its rows by (row, rank) and fits in
-  // the 32-row shape's blocks); moe_decode refuses more rows.
+  // moe_partial_elems: [slot][row] blocks up to 32 rows; the 64- and 128-row shapes number their rows by (row, rank)
+  // and fit in the 32-row shape's blocks); moe_decode refuses more rows.
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
   // The routed experts' format (MoeWFmt): which blob layout gate_up / down read (w8r1: pack.hpp moe_w8_layout).
   MoeWFmt wfmt = MoeWFmt::w4g128;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
-  int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
+  int slots() const { return std::min(rows_cap * topk, kMoeMaxSlots); }  // routed slots at the capacity (capped at kMoeMaxSlots)
 };
 
 // Byte offsets of the sections inside one expert blob (the qwen38 ExpertLayout):
@@ -136,10 +137,12 @@ struct MoeRoute {
   int32_t count;
   int32_t expert[kMoeMaxSlots];  // global expert id
   const uint8_t *blob[kMoeMaxSlots];  // its blob (from the card's table: VRAM or pinned host)
-  uint32_t mask[kMoeMaxSlots];  // bit r: row r routes here
-  uint32_t mask_hi[kMoeMaxSlots];  // bit r: row 32 + r routes here (written and read by the 64-row shape only)
-  float weight[kMoeRows][kMoeMaxSlots];  // per row, per slot; 0 where the row does not route here (the 64-row shape
-                                              // writes a row's own slots only: the combine reads no others)
+  uint32_t mask[kMoeMaxSlots];  // bit r: row r routes here (rows 0-31)
+  uint32_t mask_hi[kMoeMaxSlots];  // bit r: row 32 + r routes here (written and read by the 64- and 128-row shapes)
+  uint32_t mask_hi2[kMoeMaxSlots];  // bit r: row 64 + r routes here (written and read by the 128-row shape only)
+  uint32_t mask_hi3[kMoeMaxSlots];  // bit r: row 96 + r routes here (written and read by the 128-row shape only)
+  float weight[kMoeRows][kMoeMaxSlots];  // per row, per slot; 0 where the row does not route here (the 64- and 128-row
+                                         // shapes write a row's own slots only: the combine reads no others)
   float shared_gate[kMoeRows];  // sigmoid(bf16 logit)
   int32_t shared_lo, shared_hi;  // this card's shared-expert columns (a fixed 1/cards), in 16-column tiles
   int32_t ids[kMoeRows][kMoeMaxTopk];  // every row's top-k (all cards), descending
@@ -170,6 +173,7 @@ struct MoeCpuLink {
   int min_cold = 2;  // per row: a row routing to fewer of the layer's pool experts keeps them on the card (one cold
                                // read hides behind the hot ones; a row's own count, so batch-invariant)
   uint64_t wait_cycles = 1400000000ull;  // the wait launch's bound (GPU timestamp cycles, ~2.8 GHz: 500 ms)
+  uint32_t spin_backoff = 0;             // XEN_SPIN_BACKOFF (GT cycles)
 };
 
 struct MoeScratch {
@@ -220,11 +224,12 @@ struct MoeWire {
   // On (with owner): the owner sum of steps of kOwnerCopyMinRows rows and more goes by copies (comm/wire.hpp): the
   // combine writes every row's fp32 sum to MoeScratch::acc and kernels::pair_reduce's copy path sums the owner's rows.
   OwnerSumCopy copy{};
-  // XEN_MOE_WIRE_BF16: the two-card pair wire's combine sends bf16(own) packed two per word (half the words of
-  // the fp32 wire, the same slot layout: its first half used) and both cards write bf16(bf16(own) + bf16(peer)) (fp32 add:
-  // it commutes, so both cards keep the same bits), as the decode's attention-side bf16 wire (PairWire::bf16). The plain
-  // pair wire only: the four-card, owner and copy sums ignore it (fp32). A numerics change (KL-gated); false = fp32.
+  // --decode-moe-wire bf16 / XEN_MOE_WIRE_BF16: each card sends bf16(own) packed two per mailbox word (half the words
+  // of the fp32 wire, the same slot layout: its first half used; TP4 copy path sends bf16 elements). TP2 writes
+  // bf16(bf16(own) + bf16(peer)) and TP4 writes bf16((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3))) with all adds in
+  // fp32: bit-identical across quad, owner mailbox, owner copy, and host-staged. A numerics change (KL-gated); false = fp32.
   bool bf16 = false;
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t moe_wire_words(const MoeShape &s);
 sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox);
@@ -310,8 +315,7 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
 // named by the routing must be present in w.experts. force (optional): use these h vectors
 // instead of computing them (teacher forcing at the h rounding point: one bf16 flip of h moves
 // a whole output row by a fraction of an ulp, so the down half is checked from the device's h).
-// wire_bf16: two cards' sum as the bf16 combine wire (MoeWire::bf16) adds them, bf16(p0) + bf16(p1)
-// (moe_wire_ref.hpp); ignored unless s.cards == 2.
+// wire_bf16: TP2 / TP4 sum as the bf16 combine wire (MoeWire::bf16) adds them (moe_wire_ref.hpp); ignored on TP1.
 void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force = nullptr, bool wire_bf16 = false);
 
 }  // namespace xenithium:kernels
