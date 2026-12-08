@@ -11,3 +11,5 @@
 /models/*
 !/models/presets/
 api-key
+__pycache__/
+*.pyc
