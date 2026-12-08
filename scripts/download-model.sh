@@ -8,6 +8,9 @@
 # it is exported, else ~/models. Uses `hf` (huggingface_hub) when it is on PATH, then
 # `huggingface-cli`, then a shallow `git clone` — which needs git-lfs for a repository that keeps
 # its weights in git-LFS, as nearly every checkpoint does. A gated repo needs HF_TOKEN set first.
+# Faster: 16 parallel workers and hf_xet's high-performance mode (BLINE_HF_WORKERS, HF_XET_HIGH_PERFORMANCE), the
+# size and a rough time are printed first, and a stopped download resumes: run the same command again (it continues
+# in the same folder when it holds only the unfinished download, i.e. a .cache folder). HF_REVISION=<commit> pins a revision.
 #
 # What the folder must contain to be a usable checkpoint is documented in docs/models.md; the
 # Hugging Face repository for every checkpoint and drafter Xenithium is tested with is in the
@@ -15,6 +18,8 @@
 # folder it creates:  XEN_MODEL=~/models/<local-name>.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=lib-hf-download.sh
+. scripts/lib-hf-download.sh   # hf_dl: parallel workers + hf_xet high-performance mode + size/time line (resumes)
 
 # What the first bytes of a git-LFS pointer file are: what a weight looks like when its LFS
 # content was never fetched.
@@ -64,7 +69,8 @@ if [[ $models_dir != /* ]]; then
   exit 1
 fi
 dest=$models_dir/$local_name
-if [[ -e $dest && -n "$(ls -A "$dest" 2>/dev/null)" ]]; then
+# a folder holding only the hub's .cache is an unfinished download: continue it (hf resumes partial files)
+if [[ -e $dest && -n "$(ls -A "$dest" 2>/dev/null)" && "$(ls -A "$dest")" != .cache ]]; then
   echo "download-model: $dest already has files; not re-downloading (remove it first to replace)" >&2
   exit 1
 fi
@@ -72,9 +78,9 @@ mkdir -p "$dest"
 
 echo "download-model: $repo -> $dest"
 if command -v hf >/dev/null 2>&1; then
-  hf download "$repo" --local-dir "$dest"
+  hf_dl hf "$repo" "${HF_REVISION:-}" "$dest"
 elif command -v huggingface-cli >/dev/null 2>&1; then
-  huggingface-cli download "$repo" --local-dir "$dest"
+  hf_dl huggingface-cli "$repo" "${HF_REVISION:-}" "$dest"
 else
   echo 'download-model: neither hf nor huggingface-cli found; using git clone'
   # a public repo; a gated one will refuse without a token in the URL / a credential helper

@@ -18,6 +18,8 @@ set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BLINE_HOME=${BLINE_HOME:-$HOME/.local/share/bline}
+# shellcheck source=lib-hf-download.sh
+. "$REPO/scripts/lib-hf-download.sh"                 # hf_dl: parallel workers + hf_xet high-performance mode + size/time line
 
 # ---- testing hooks (all optional; the defaults are the real machine) ----------------------------------------------
 SCRIPTS=${BLINE_SCRIPTS:-$REPO/scripts}              # where b70/{get-neo-26.44,build,bake,serve-*}.sh come from
@@ -173,7 +175,11 @@ trap 'rc=$?; if [ $rc -ne 0 ] && [ -n "$STEP" ] && [ $DRY = 0 ] && [ $UNINSTALL 
 
 act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
   local what=$1; shift
-  if [ $DRY = 1 ]; then plan "$what"; info "$*"; return 0; fi
+  if [ $DRY = 1 ]; then
+    plan "$what"
+    if [ "$1" = hf_dl ]; then info "HF_XET_HIGH_PERFORMANCE=1 $2 download $3 --revision $4 --local-dir $5 --max-workers ${BLINE_HF_WORKERS:-16}"; else info "$*"; fi
+    return 0
+  fi
   plan "$what"; "$@"
 }
 confirm() {  # confirm "question"  (downloads, disk, RAM plan). 0 = yes
@@ -882,7 +888,7 @@ elif [ $USE_PREBAKED = 1 ]; then
     act "remove $MODEL_OUT" rm -rf -- "$MODEL_OUT" "$MODEL_OUT.work"
   fi
   [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
-  act "download the pre-baked model (resumes where it stopped)" "${HF:-hf}" download "$BAKED_REPO" --revision "$BAKED_REV" --local-dir "$MODEL_OUT.part"
+  act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
   if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
   else
     # first what is cheap (only listed plain files, our SHA256SUMS, the format), then the hashes: nothing is read through a link
@@ -903,7 +909,7 @@ else
   need_hf
   confirm "Download $QWEN_REPO (about 106 GB)?" || die "download not confirmed."
   [ -e "$SRC_DIR/Qwen4-35B-A3B" ] || added model "$SRC_DIR/Qwen4-35B-A3B"
-  act "download Qwen4-35B-A3B (resumes where it stopped)" "${HF:-hf}" download "$QWEN_REPO" --revision "$QWEN_REV" --local-dir "$SRC_DIR/Qwen4-35B-A3B"
+  act "download Qwen4-35B-A3B (resumes where it stopped)" hf_dl "${HF:-hf}" "$QWEN_REPO" "$QWEN_REV" "$SRC_DIR/Qwen4-35B-A3B" 106
   verify_sums "$SRC_DIR/Qwen4-35B-A3B" "$DATA/qwen4-35b-a3b.sha256" "Qwen4-35B-A3B" || die "a file does not match its sha256. Delete the named file in $SRC_DIR/Qwen4-35B-A3B and run again: the download resumes and fetches it anew."
   mark_verified "$SRC_DIR/Qwen4-35B-A3B"
   BF16_DIR=$SRC_DIR/Qwen4-35B-A3B
@@ -919,7 +925,7 @@ else
   [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."
   confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
   [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
-  act "download the drafter" "${HF:-hf}" download "$DRAFT_REPO" --revision "$DRAFT_REV" --local-dir "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+  act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
   verify_sums "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" || die "the drafter does not match its sha256: delete $SRC_DIR/Qwen4-35B-A3B-Dflash2/model.safetensors and run again."
   mark_verified "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
   DRAFTER_DIR=$SRC_DIR/Qwen4-35B-A3B-Dflash2

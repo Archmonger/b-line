@@ -5,6 +5,7 @@
 # downloads, no sudo). Host only.   tests/install/test-install.sh WORKDIR
 set -uo pipefail
 export no_proxy=127.0.0.1,127.0.0.2,localhost NO_PROXY=127.0.0.1,127.0.0.2,localhost
+export BLINE_HF_ESTIMATE=0   # no size / speed probe of huggingface.co in the tests (the probe has its own test below)
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 W=$(realpath -m "${1:?WORKDIR}"); [ -n "$W" ] && [ "$W" != / ] || exit 2; mkdir -p "$W"
 # whatever this run started (fake servers, supervisors) is stopped on any exit; only processes that name this WORKDIR
@@ -55,7 +56,7 @@ hold() {  # hold FILE [TAG] : a process that keeps FILE open (as a program keeps
 BP=${BLINE_TEST_PORT:-28300}
 
 echo "== syntax"
-for f in scripts/install.sh scripts/bline-ctl.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
+for f in scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
 if command -v shellcheck >/dev/null 2>&1; then chk "shellcheck -S error install.sh bline-ctl.sh" shellcheck -S error "$REPO/scripts/install.sh" "$REPO/scripts/bline-ctl.sh"; fi
 chk "py_compile router" python3 -I -c "import ast,sys; ast.parse(open('$REPO/scripts/bline-router.py').read())"
 
@@ -160,6 +161,9 @@ chk "resume: 'driver already unpacked' shown" has "driver already unpacked"
 chk "build ran twice in all (failed once, then ok)" test "$(calls build)" = 2
 chk "build was called with --test" grep -q "^build --test" "$D/calls.log"
 chk "model downloaded at the pinned revisions (one call each)" bash -c "grep -c '^hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 ' '$D/calls.log' | grep -qx 1 && grep -c '^hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7' '$D/calls.log' | grep -qx 1"
+chk "downloads use parallel workers (--max-workers 16) at the pinned revision" bash -c "grep -c '^hf download .* --revision [0-9a-f]\{40\} --local-dir .* --max-workers 16\$' '$D/calls.log' | grep -qE '^[2-9]'"
+chk "hf_dl: hf_xet high-performance mode and no hub telemetry are set, the worker count is changeable" bash -c "cd '$REPO' && mkdir -p '$W/hfdl' && printf '#!/bin/sh\necho \"\$*|XET=\$HF_XET_HIGH_PERFORMANCE|TEL=\$HF_HUB_DISABLE_TELEMETRY\"\n' > '$W/hfdl/hf' && chmod +x '$W/hfdl/hf' && out=\$(BLINE_HF_WORKERS=4 bash -c '. scripts/lib-hf-download.sh; hf_dl $W/hfdl/hf a/b abc123 /x/y 1' 2>/dev/null) && [ \"\$out\" = 'download a/b --revision abc123 --local-dir /x/y --max-workers 4|XET=1|TEL=1' ]"
+chk "hf-estimate.py: prints nothing and exits 0 when the hub cannot be reached" bash -c "cd '$REPO' && [ -z \"\$(HF_ENDPOINT=http://127.0.0.1:9 python3 -I scripts/hf-estimate.py a/b rev)\" ]"
 chk "bake ran once, on the downloaded files" test "$(calls bake)" = 1
 chk "copy1 on cards 0,1 (serve-2card) port $((BP+11)), key file and spill dir passed" grep -q "^serve-2card CARDS=0,1 PORT=$((BP+11)) .*--api-key-file $K --kv-spill-dir $D/home/.bline/spill/copy1" "$D/calls.log"
 chk "copy2 on card 2 (serve-1card) port $((BP+12))" grep -q "^serve-1card CARD=2 PORT=$((BP+12)) " "$D/calls.log"

@@ -142,6 +142,8 @@ manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New:*
 of our B70s, 5 Dec 2026; results in [docs/install.md](docs/install.md)), otherwise tested with fakes. If a step fails, the
 cookbook is the proven route, and an issue with the installer's output helps.
 
+**Is this safe?** The installer asks before every download and every `sudo`, pins every model and driver download to a fixed revision and checks the sha256 of every file, sends no telemetry, runs the server as you (not root) on `127.0.0.1` with a random API key, and `--dry-run` shows every step first. The full list of URLs and checks, and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+
 The rest of this section is the upstream route for the other models. Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
 
 <details>
