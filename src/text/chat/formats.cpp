@@ -363,7 +363,7 @@ class JinjaChat final : public text::ChatFormat {
       Marker::unmark(out, *opt.spans);
       return true;
     }
-    if (opt.spans) jinja_spans(messages, tools, opt, out);
+    if (opt.spans && !opt.guard) jinja_spans(messages, tools, opt, out);  // Qwen4's reference spans; under the Qwen3.8 guard no request text needing it = no spans (the flat ids)
     return true;
   }
   // A Jinja render's spans come from the built-in renderer (only Qwen4's fills them) when its text is the Jinja
