@@ -18,6 +18,13 @@ a = ap.parse_args()
 key = open(a.key_file).read().strip() if a.key_file else None
 
 
+# Failure hooks for the update tests (item 4): each names a file; while it exists, the matching
+# response misbehaves. Checked per request, so a test can remove the file mid-run. Default: off.
+def _hooked(name):
+    p = os.environ.get(name)
+    return bool(p) and os.path.exists(p)
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *x): pass
@@ -46,9 +53,12 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._json({"ok": True})
+        models = {"object": "list", "data": [{"id": a.served or "qwen4-35b-a3b", "object": "model", "owned_by": a.name}]}
+        if self.path == "/v1/models" and _hooked("FAKE_NO_401"):
+            return self._json(models)          # the hook: the key is not asked for
         if not self._ok(): return
         if self.path == "/v1/models":
-            return self._json({"object": "list", "data": [{"id": a.served or "qwen4-35b-a3b", "object": "model", "owned_by": a.name}]})
+            return self._json(models)
         self._json({"error": "nf"}, 404)
 
     def do_POST(self):
@@ -72,7 +82,10 @@ class H(BaseHTTPRequestHandler):
                 time.sleep(0.15)
             chunk("data: [DONE]\n\n"); self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
             return
-        self._json({"choices": [{"message": {"role": "assistant", "content": "hello from " + a.name}}], "backend": a.name})
+        if _hooked("FAKE_SMOKE_500"):
+            return self._json({"error": {"message": "fake engine failure", "type": "server_error"}}, 500)
+        content = "" if _hooked("FAKE_SMOKE_EMPTY") else "hello from " + a.name
+        self._json({"choices": [{"message": {"role": "assistant", "content": content}}], "backend": a.name})
 
 
 ThreadingHTTPServer.daemon_threads = True

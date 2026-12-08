@@ -256,14 +256,16 @@ def git_ahead(repo):
     return int(out) if rc == 0 and out.isdigit() else None
 
 
-def apply_git_update(repo, remote=None, branch=None):
+def apply_git_update(repo, remote=None, branch=None, do_fetch=True):
     """git fetch -> fast-forward check -> merge --ff-only. The tree changes only on a fast-forward;
-    a diverged history is a refusal (exit 2), never a merge."""
+    a diverged history is a refusal (exit 2), never a merge. do_fetch=False skips the fetch (the
+    caller fetched already and FETCH_HEAD is current)."""
     remote, branch = git_update_target(repo) if not remote or not branch else (remote, branch)
-    rc, _out, err = git_full(repo, "fetch", remote, branch)
-    if rc != 0:
-        raise UpdateError("git fetch %s %s failed (no network, or the remote moved): %s" % (remote, branch, err),
-                          EXIT_FAILED)
+    if do_fetch:
+        rc, _out, err = git_full(repo, "fetch", remote, branch)
+        if rc != 0:
+            raise UpdateError("git fetch %s %s failed (no network, or the remote moved): %s" % (remote, branch, err),
+                              EXIT_FAILED)
     rc, _ = git(repo, "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD")
     if rc != 0:
         raise UpdateError("the %s/%s history has diverged from the local one; merge or reset it by hand, "
@@ -467,3 +469,332 @@ def _health_ok(host, port, timeout=3):
             return r.status == 200
     except (OSError, urllib.error.URLError):
         return False
+
+
+# ---- part 3: engine staging, swap, smoke test, prune, the cmd_update orchestrator ---------------------------------
+def _http(method, url, headers=None, body=None, timeout=30):
+    """(status, body-bytes); an HTTP error status is returned as its code, a connection failure raises OSError."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def stage_new_engine(repo, scripts_dir, build_dir, build_from_source=False):
+    """Stage the new engine into build_dir.new BEFORE anything running is stopped: bline-engine-fetch.py
+    (item 1) when it is installed and compatible, else a source build with BUILD=build_dir.new. On any
+    failure the staged dir is removed and UpdateError is raised; running servers are never touched."""
+    staged = build_dir + ".new"
+    if os.path.isdir(staged):
+        shutil.rmtree(staged)
+    fetch = os.path.join(repo, "scripts", "bline-engine-fetch.py")
+    staged_ok = False
+    if not build_from_source and os.path.isfile(fetch):
+        try:
+            rc = subprocess.run([sys.executable, "-I", fetch, "check-compat"], capture_output=True).returncode
+            if rc == 0:
+                rc = subprocess.run([sys.executable, "-I", fetch, "fetch", "--dest-build", staged],
+                                    capture_output=True, text=True).returncode
+                staged_ok = rc == 0 and os.path.isdir(staged) and snapshot_engine_files(staged)
+            if not staged_ok:
+                emit("info", "the prebuilt engine is not usable here; building from source instead")
+        except OSError:
+            emit("info", "bline-engine-fetch.py could not run; building from source instead")
+    if not staged_ok:
+        build = os.path.join(scripts_dir, "b70", "build.sh")
+        if not os.path.isfile(build):
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError("no way to obtain the new engine: %s/b70/build.sh is missing and "
+                              "bline-engine-fetch.py is not installed" % scripts_dir, EXIT_FAILED)
+        env = dict(os.environ, BUILD=staged)
+        p = subprocess.run([build, "--test"], cwd=repo, env=env, capture_output=True, text=True)
+        if p.returncode != 0:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError("building the new engine failed (the running servers were not touched): %s"
+                              % (p.stderr or p.stdout).strip().splitlines()[-1:], EXIT_FAILED)
+        if not snapshot_engine_files(staged):
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError("the build produced no engine files in %s (the running servers were not touched)"
+                              % staged, EXIT_FAILED)
+    return staged
+
+
+def swap_build_dir(repo, build_dir, staged, bline_home, was_running):
+    """Stop the stack, atomically swap build_dir <-> staged, start it again. Returns the old dir
+    (build_dir.prev). A failed stop (BLINE_STOP_KILL=0) or start raises UpdateError; the caller rolls back."""
+    ctl = os.path.join(repo, "scripts", "bline-ctl.sh")
+    env = dict(os.environ, BLINE_HOME=bline_home)
+    if was_running:
+        p = subprocess.run([ctl, "stop"], env=env, capture_output=True, text=True, timeout=300)
+        if p.returncode != 0:
+            raise UpdateError("stopping the running stack failed (BLINE_STOP_KILL=0?); the update aborts "
+                              "and rolls the code back: %s" % (p.stdout + p.stderr).strip(), EXIT_FAILED)
+    old = build_dir + ".prev"
+    if os.path.isdir(old):
+        shutil.rmtree(old)
+    had = os.path.isdir(build_dir)
+    if had:
+        os.rename(build_dir, old)
+    try:
+        os.rename(staged, build_dir)
+    except OSError:
+        if had:
+            os.rename(old, build_dir)
+        raise UpdateError("swapping the build dir failed", EXIT_FAILED)
+    if was_running:
+        p = subprocess.run([ctl, "start"], env=env, capture_output=True, text=True, timeout=300)
+        if p.returncode != 0:
+            raise UpdateError("starting the new stack failed: %s" % (p.stdout + p.stderr).strip(), EXIT_FAILED)
+    return old
+
+
+def run_smoke_test(lay, bline_home, timeout_s=None):
+    """The live smoke test: wait for every copy's (and the router's) /health, ask one question with the
+    key from the key file (read into memory only, never printed, never an argument), assert HTTP 200 with
+    a non-empty answer, and assert an unauthenticated /v1/models gets 401. Raises UpdateError with a
+    plain reason that never contains the key."""
+    timeout_s = int(timeout_s if timeout_s is not None else os.environ.get("BLINE_WAIT", "900"))
+    copies = lay.get("copies", [])
+    if not copies:
+        raise UpdateError("the layout names no copies to smoke-test", EXIT_FAILED)
+    front = lay.get("host", "127.0.0.1")
+    front = "127.0.0.1" if front in ("0.0.0.0", "localhost", "") else front
+    copy_host = lay.get("copy_host") or front
+    copy_host = "127.0.0.1" if copy_host in ("0.0.0.0", "localhost", "") else copy_host
+    router = lay.get("router_port")
+    base = "http://%s:%s" % (front if router else copy_host, router or copies[0][2])
+    targets = [(copy_host, c[2]) for c in copies] + ([(front, router)] if router else [])
+    pending, deadline = list(targets), time.time() + timeout_s
+    while pending and time.time() < deadline:
+        pending = [t for t in pending if not _health_ok(t[0], t[1])]
+        if pending:
+            time.sleep(1)
+    if pending:
+        raise UpdateError("the servers did not answer /health in time (port %s); see %s/logs"
+                          % (",".join(str(t[1]) for t in pending), bline_home), EXIT_FAILED)
+    keyfile = lay.get("keyfile", "")
+    try:
+        with open(keyfile) as f:
+            key = f.read().strip()
+    except OSError:
+        raise UpdateError("the API key file %s cannot be read" % keyfile, EXIT_FAILED)
+    if not key:
+        raise UpdateError("the API key file %s is empty" % keyfile, EXIT_FAILED)
+    auth = {"Authorization": "Bearer " + key}
+    try:
+        code, body = _http("GET", base + "/v1/models", headers=auth)
+        model = json.loads(body)["data"][0]["id"] if code == 200 else None
+        if not model:
+            raise UpdateError("the served model list could not be read (HTTP %s)" % code, EXIT_FAILED)
+        q = json.dumps({"model": model, "messages": [{"role": "user", "content": "Say hello in five words."}],
+                        "max_tokens": 32, "chat_template_kwargs": {"enable_thinking": False}}).encode()
+        code, body = _http("POST", base + "/v1/chat/completions", headers=auth, body=q, timeout=180)
+        if code != 200:
+            raise UpdateError("the test question got HTTP %s (expected 200)" % code, EXIT_FAILED)
+        answer = json.loads(body).get("choices", [{}])[0].get("message", {}).get("content", "")
+        if not str(answer).strip():
+            raise UpdateError("the test question got HTTP 200 but no answer text", EXIT_FAILED)
+        code, _ = _http("GET", base + "/v1/models", timeout=30)
+        if code != 401:
+            raise UpdateError("a request without the key got HTTP %s (expected 401)" % code, EXIT_FAILED)
+    except UpdateError:
+        raise
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        raise UpdateError("the smoke test could not complete: %s" % e, EXIT_FAILED)
+    emit("ok", "smoke test: the model answered (%d chars); no key -> refused (401)" % len(str(answer)))
+
+
+def prune_backups(bline_home, keep=3):
+    """Remove backups/update-* and backups/settings-* beyond the newest keep, never the snapshot named
+    in backups/last-successful-update. Returns the removed names."""
+    bdir = os.path.join(bline_home, "backups")
+    if not os.path.isdir(bdir):
+        return []
+    protected = ""
+    try:
+        with open(os.path.join(bdir, "last-successful-update")) as f:
+            protected = f.read().strip()
+    except OSError:
+        pass
+    removed = []
+    for prefix in UPDATE_DIRS:
+        dirs = sorted(d for d in os.listdir(bdir) if d.startswith(prefix) and os.path.isdir(os.path.join(bdir, d)))
+        old = dirs if keep <= 0 else dirs[:-keep]
+        for d in old:
+            if d == protected:
+                continue
+            shutil.rmtree(os.path.join(bdir, d), ignore_errors=True)
+            removed.append(d)
+    return removed
+
+
+def cmd_update(opts):
+    """The transactional update: args -> lock -> disk -> repo-clean -> (check/dry-run report) ->
+    snapshot -> apply -> stage engine -> swap -> smoke test; any failure after the snapshot rolls back.
+    Returns the exit code: 0 ok/up-to-date/check/dry-run/--no-restart; 1 failed, rolled back cleanly;
+    2 preflight refusal (nothing changed); 3 rolled back but the old stack is not healthy; 4 rollback
+    itself errored. The API key is never printed, logged or snapshotted."""
+    bhome = os.path.realpath(opts.get("bline_home") or os.path.expanduser("~/.local/share/bline"))
+    layout_path = os.path.join(bhome, "layout")
+    lay = read_layout(layout_path)
+    repo_arg = opts.get("repo") or lay.get("repo") or ""
+    repo = os.path.realpath(repo_arg) if repo_arg else ""
+    if not repo or not os.path.isdir(repo):
+        raise UpdateError("no repository to update: %s names no repo= and none was given" % layout_path,
+                          EXIT_PREFLIGHT)
+    build_dir = os.path.realpath(lay.get("build") or os.environ.get("BLINE_BUILD") or os.path.join(repo, "build"))
+    scripts_dir = lay.get("scripts") or os.path.join(repo, "scripts")
+    tarball = opts.get("tarball") or ""
+    keep = int(opts.get("keep_backups", 3) or 3)
+    if tarball and opts.get("build_from_source"):
+        raise UpdateError("--from-tarball and --build-from-source exclude each other", EXIT_PREFLIGHT)
+    if tarball and re.match(r"^https?://", tarball) and not opts.get("tarball_sha"):
+        raise UpdateError("--tarball-sha256=HEX is required for a URL tarball; re-run with the pinned checksum",
+                          EXIT_PREFLIGHT)
+
+    lock_fd = acquire_update_lock(bhome)          # 1. lock (held for the whole run)
+    try:
+        running = was_running(bhome)
+        if opts.get("check"):                     # 2a. --check: report, change nothing
+            if tarball:
+                emit("plan", "would apply the tarball %s (sha256 %s)" % (tarball, opts.get("tarball_sha") or "not given"))
+                return EXIT_OK
+            remote, branch = git_update_target(repo)
+            rc, _o, err = git_full(repo, "fetch", remote, branch)
+            if rc != 0:
+                raise UpdateError("git fetch %s %s failed: %s" % (remote, branch, err), EXIT_FAILED)
+            ahead = git_ahead(repo) or 0
+            if not ahead:
+                emit("ok", "already up to date (%s)" % current_version(repo)[:12])
+            else:
+                emit("plan", "%d new commit(s) on %s/%s: %s..%s" % (ahead, remote, branch,
+                             current_version(repo)[:12], git(repo, "rev-parse", "FETCH_HEAD")[1][:12]))
+            return EXIT_OK
+
+        # 2b. preflight: disk, then repo-clean, then the confirmation
+        snap_bytes = dir_bytes(build_dir) + dir_bytes(os.path.join(repo, "scripts")) \
+            + dir_bytes(os.path.join(repo, "models", "presets"))
+        need = snap_bytes * 2.0 / GIB + 2         # snapshot + the staged engine + 2 GiB spare
+        ok, msg = check_free_disk(bhome, need, "snapshot ~%.1f GiB + staged engine ~%.1f GiB"
+                                  % (snap_bytes / GIB, snap_bytes / GIB))
+        if not ok:
+            raise UpdateError(msg, EXIT_PREFLIGHT)
+        if is_git_repo(repo):
+            clean, msg = check_repo_clean(repo)
+            if not clean:
+                raise UpdateError(msg, EXIT_PREFLIGHT)
+        if not opts.get("yes") and not opts.get("dry_run") and not opts.get("check"):
+            if not sys.stdin.isatty():
+                raise UpdateError("this update needs a confirmation; re-run with --yes", EXIT_PREFLIGHT)
+            if input("apply the update to %s and restart the servers? [y/N] " % repo).strip().lower() not in ("y", "yes"):
+                emit("info", "not applied")
+                return EXIT_OK
+        if opts.get("dry_run"):                   # 2c. --dry-run: report, change nothing
+            if tarball:
+                emit("plan", "would verify the tarball %s, swap scripts/ and models/presets/, stage the engine, "
+                             "swap the build dir, restart and smoke-test" % tarball)
+            else:
+                remote, branch = git_update_target(repo)
+                rc, _o, err = git_full(repo, "fetch", remote, branch)
+                if rc != 0:
+                    raise UpdateError("git fetch %s %s failed: %s" % (remote, branch, err), EXIT_FAILED)
+                ahead = git_ahead(repo) or 0
+                tip = git(repo, "rev-parse", "FETCH_HEAD")[1][:12]
+                what = ("%d new commit(s): %s..%s" % (ahead, current_version(repo)[:12], tip)) if ahead \
+                    else "already up to date (%s)" % current_version(repo)[:12]
+                emit("plan", "would fetch %s/%s, %s, stage the engine%s, swap the build dir, restart and "
+                             "smoke-test (backup: %s/backups/update-<stamp>)"
+                             % (remote, branch, what, " from source" if opts.get("build_from_source") else "", bhome))
+            emit("ok", "dry run: nothing was changed")
+            return EXIT_OK
+
+        # 3. fetch + up-to-date (before the snapshot: an up-to-date run changes nothing at all)
+        olds = []
+        if tarball:
+            src = fetch_tarball(tarball, os.path.join(bhome, "run", "update-dl"))
+        else:
+            remote, branch = git_update_target(repo)
+            rc, _o, err = git_full(repo, "fetch", remote, branch)
+            if rc != 0:
+                raise UpdateError("git fetch %s %s failed: %s" % (remote, branch, err), EXIT_FAILED)
+            ahead = git_ahead(repo)
+            if ahead is None:
+                raise UpdateError("could not determine how far %s/%s is ahead" % (remote, branch), EXIT_FAILED)
+            if not ahead:
+                emit("ok", "already up to date (%s); nothing restarted" % current_version(repo)[:12])
+                return EXIT_OK
+
+        # 4. snapshot: the first real mutation
+        snap, meta = create_snapshot(bhome, repo, build_dir, layout_path, running)
+        emit("info", "snapshot: %s" % snap)
+        applied = False
+        try:
+            # 5. apply the new code
+            if tarball:
+                olds = apply_tarball_update(src, repo, opts.get("tarball_sha"))
+            else:
+                apply_git_update(repo, remote, branch, do_fetch=False)
+            applied = True
+            if opts.get("no_restart"):
+                # 6a. --no-restart: stage + swap the binaries, leave the running servers alone
+                staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"))
+                if os.path.isdir(build_dir + ".prev"):
+                    shutil.rmtree(build_dir + ".prev")
+                if os.path.isdir(build_dir):
+                    os.rename(build_dir, build_dir + ".prev")
+                os.rename(staged, build_dir)
+                for o in olds:
+                    shutil.rmtree(o, ignore_errors=True)
+                emit("info", "run 'scripts/bline-ctl.sh restart' to activate")
+                _finish_success(bhome, snap, keep)
+                return EXIT_OK
+            # 6. stage the new engine before stopping anything
+            staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"))
+            # 7. swap: stop -> rename -> start
+            swap_build_dir(repo, build_dir, staged, bhome, running)
+            # 8. the live smoke test
+            run_smoke_test(lay, bhome)
+        except UpdateError as e:
+            # 9. anything from here on rolls back; the exit code follows the spec's table
+            res = rollback(snap, bhome)
+            for o in olds:
+                shutil.rmtree(o, ignore_errors=True)
+            if e.code == EXIT_PREFLIGHT:
+                emit("STOP", "%s (nothing in the tree changed)" % e)
+                return EXIT_PREFLIGHT
+            if not res["ok"]:
+                emit("STOP", "the update failed (%s) and the rollback hit errors: %s" % (e, "; ".join(res["errors"])))
+                emit("STOP", "manual recovery: your files are in %s (meta.json says what to restore); "
+                             "copy them back, then run scripts/bline-ctl.sh status" % snap)
+                return EXIT_ROLLBACK_ERROR
+            if running and res["healthy"] is False:
+                emit("STOP", "the update failed (%s) and the old stack did not come back healthy; "
+                             "the backup is %s" % (e, snap))
+                emit("STOP", "manual recovery: stop with scripts/bline-ctl.sh stop, inspect %s/logs, "
+                             "restore from the backup, then start again" % snap)
+                return EXIT_UNHEALTHY
+            emit("STOP", "the update failed (%s); rolled back cleanly, %s"
+                 % (e, "the old stack is running again" if running else "nothing was running before"))
+            return EXIT_FAILED
+        # 10. success: marker, prune, clean up the replaced trees
+        for o in olds:
+            shutil.rmtree(o, ignore_errors=True)
+        _finish_success(bhome, snap, keep)
+        emit("ok", "updated to %s; the smoke test passed" % current_version(repo)[:12])
+        return EXIT_OK
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _finish_success(bhome, snap, keep):
+    """Record the successful update and prune old backups (never the recorded one)."""
+    bdir = os.path.join(bhome, "backups")
+    os.makedirs(bdir, exist_ok=True)
+    with open(os.path.join(bdir, "last-successful-update"), "w") as f:
+        f.write(os.path.basename(snap) + "\n")
+    prune_backups(bhome, keep)
