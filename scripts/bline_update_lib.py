@@ -191,11 +191,24 @@ def snapshot_engine_files(build_dir):
     return out
 
 
+def _unique_backup_dir(bline_home, prefix, stamp):
+    """backups/<prefix><stamp>, with -1, -2, ... appended when a backup with that stamp exists already
+    (two updates in the same second must never share, let alone overwrite, a backup)."""
+    base = os.path.join(bline_home, "backups")
+    os.makedirs(base, exist_ok=True)
+    cand = os.path.join(base, prefix + stamp)
+    n = 0
+    while os.path.exists(cand):
+        n += 1
+        cand = os.path.join(base, "%s%s-%d" % (prefix, stamp, n))
+    return cand
+
+
 def create_snapshot(bline_home, repo, build_dir, layout_path, was_run, stamp=None):
     """Everything an update can change, copied into $BLINE_HOME/backups/update-<stamp>/ BEFORE any
     mutation. Returns (snapshot_dir, meta). meta.json records what ran and what rollback must restore."""
     stamp = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    snap = os.path.join(bline_home, "backups", "update-" + stamp)
+    snap = _unique_backup_dir(bline_home, "update-", stamp)
     os.makedirs(snap, exist_ok=True)
     clean, _ = check_repo_clean(repo) if is_git_repo(repo) else (True, "")
     meta = {"stamp": stamp,
