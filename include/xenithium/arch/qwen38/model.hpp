@@ -47,6 +47,7 @@
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
+#include "xenithium/arch/qwen38/step_vram.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -143,9 +144,9 @@ struct ModelOptions {
   // before the placement (the experts get what is left). A step may run up to 4 of them at once
   // (step_batch); the drafter keeps a KV per slot.
   int slots = 1;
-  // The most rows a decode step carries, 0 (= 32) | 32 | 64. 64 needs four cards (a step above 32 rows runs by owner:
-  // 16 rows per card) and the W4A16 experts without rotation, and takes ~0.4 GiB more per card (the MoE's per-slot
-  // partials are laid out by this, the drafter's step buffers too).
+  // The most rows a decode step carries, 0 (= 32) | 32 | 64 | 128. Above 32 needs four cards (owner-row steps: 16 rows
+  // per card at 64, 32 rows per card at 128) and the W4A16 experts without rotation. Per-card decode-step VRAM cost
+  // (exact bytes and delta vs 64 rows) is recorded in ModelLoadStats::step_vram and printed at startup.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
@@ -394,6 +395,10 @@ struct ModelLoadStats {
   double mtp_requant_err = 0;         // drafter experts: rms(g128 - g32) / rms(g32), all weights
   uint64_t mtp_vram = 0;              // drafter bytes per card (dense + experts + KV)
   int mtp_bf16_overrides = 0;         // drafter plan matrices switched int8 -> bf16 (ModelOptions::mtp_bf16_tensors)
+  StepVramBreakdown step_vram{};      // exact per-card decode-step VRAM & host-staging breakdown at this load's step_rows_cap
+  StepVramBreakdown step_vram_64{};   // same configuration at 64 rows (for exact delta vs 64 rows)
+  bool host_staged = false;           // Fabric::host_staged()
+  bool pair_direct = false;           // Fabric::pair_direct_peer()
 };
 
 // Wall-clock pieces of the last step (host side), ms.
@@ -402,6 +407,7 @@ struct StepTimes {
   double ple_read = 0;  // ids + NVMe rows + dequant
   double submit = 0;    // host submission of every launch
   double wait = 0;      // waiting for both cards after the submission
+  bool ple_before = false;  // PLE rows were read before step submission (host-staged default without overlap)
   bool replayed = false;  // the step ran as a recorded graph
   double record = 0;    // recording + finalizing a new graph (first use of a shape), ms
 };
@@ -697,6 +703,7 @@ class Model {
   // Rows one sequence's segment of a verify may carry (kGdnRows; 8 with a DFlash drafter).
   int seg_rows_max() const { return seg_rows_max_; }
   int step_rows_cap() const { return step_cap_; }  // rows a step may carry (ModelOptions::step_rows_cap)
+  int buf_rows() const { return buf_rows_; }       // allocated decode buffer rows (64 default; 128 when step_rows_cap == 128)
   // kv_only: only the cache writes of pass 1 (front, attention mixer, the QSA projections + prep; bit for bit the KV
   // the whole pass writes), for a step after which nothing drafts: no picks (draft_chain / draft_picks must not follow
   // it).
@@ -779,6 +786,7 @@ class Model {
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
+  int prefill_lanes_max() const { return pf_lanes_max_; }
   // Image input. Prompt ids >= the vocabulary name image rows of the store (arch::VisionStore): prefill calls map them
   // for the device (encoding images on first use) and the embedding gathers read those rows; the PLE n-grams see the
   // image token there. nullptr = text only. Throws when the store has no image rows on one of the model's cards.
@@ -948,8 +956,8 @@ class Model {
   static constexpr bool seg_key_tree(int key) { return (key & 4) != 0; }
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
-  // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= kDecOwnerMinRows; }
+  // A decode step's rows by owner (model.cpp, "a decode step's rows by owner"; XEN_DEC_OWNER_MIN_ROWS overrides kDecOwnerMinRows)
+  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= dec_owner_min_rows_; }
   void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (four cards)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
@@ -1114,6 +1122,9 @@ class Model {
   PleSet ps_;
   std::vector<std::unique_ptr<Card>> cards_;
   uint16_t *ple_pinned_ = nullptr;  // the step's PLE rows, bf16 [4][E]
+  std::vector<int64_t> ple_ids_;    // reused host scratch for verify_batch PLE n-gram ids
+  std::vector<int64_t> ple_path_ids_;
+  std::vector<uint8_t> ple_codes_;  // reused host scratch for verify_batch raw PLE codes
   PfTrace *pf_trace_ = nullptr;
   MtpPrefill mtp_pf_ = MtpPrefill::rows;
   std::vector<int32_t> *mtp_pf_picks_ = nullptr;
@@ -1257,6 +1268,8 @@ class Model {
   void pf_rope_rows(const int32_t *ids, int m);
   bool pf_fused_ = false;                    // XEN_QWEN38_PF_FUSED=1 (with PF_MERGE): a merged call runs in a few group lanes
   int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
+  bool pf_fused_owner_ = false;              // XEN_QWEN38_PF_FUSED_OWNER=1 (with PF_FUSED): enable MoE/GDN owner routing on fused group lanes
+  int pf_lanes_max_ = 0;                     // XEN_PF_LANES_MAX (0..4): cap TP4 prefill owner-lane count (0 = default)
   bool pf_merge_ = false;                    // XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
   int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for
   PfExact pfx_;                              // the exact switches in effect (pf_exact.hpp)
@@ -1307,6 +1320,7 @@ class Model {
   double draft_wait_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;
   int step_cap_ = kernels::kStepRows32;  // ModelOptions::step_rows_cap
+  int buf_rows_ = kernels::kStepRows64;  // step_buf_rows_for(step_cap_): 64 unless 128-row steps opted in
   // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one 64-row pass for a 64-row
   // step's drafts)
   int pass_rows() const { return step_cap_; }
@@ -1336,6 +1350,8 @@ class Model {
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
   bool dsprof_ = false;
+  int dec_owner_min_rows_ = kDecOwnerMinRows;  // XEN_DEC_OWNER_MIN_ROWS (default 6 = kDecOwnerMinRows)
+  bool skip_final_res_share_ = false;          // XEN_DEC_SKIP_FINAL_RES_SHARE=1 (no MTP: skip unused 4-stream residual share at dec_final_mix)
   bool pair_norm_ = false;  // XEN_HC_PAIR_NORM (TP2 decode: the GDN / QSA sum in the MLP mixer's norm launch)
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];

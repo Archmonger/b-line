@@ -327,3 +327,12 @@ sizes, not RadixArk's file (that repository's page lists Apache-2.0). The `dflas
   for 1-8 cards is byte-identical to before).
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.
+
+## bline-unified: one engine for Qwen4 and Qwen3.8 (this branch)
+
+The Qwen3.8 engine pieces of `q38-final` (the build behind the Qwen3.8 numbers) merged onto `release-rc2`, so one release serves both
+models: host-staged card-to-card transport (`XEN_P2P_MODE=host|topo`, `XEN_SPIN_BACKOFF`, `XEN_HOST_*`, docs/transport.md),
+the bf16 decode wire on four cards, 128-row decode steps (`--step-rows 128`, kMaxRows 128), the one-hop MoE combine, the
+repetition stop (`--repetition-detection`), the markup guard (`--markup-guard`, Qwen3.8 only), `XEN_PF_LANES_MAX`, `XEN_DEC_OWNER_MIN_ROWS`,
+`XEN_PLE_MLOCK`. Every switch keeps the old default of the model it did not come from: Qwen4 prompts still use the span encoder, the
+guard is off for every arch but qwen38, the new wires and transports are opt-in. Details and the card gates still to run: PLAN-AND-RESULT.md of the merge job.

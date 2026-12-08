@@ -723,8 +723,6 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           else lp = dlp[row_i];
         }
         path[keep] = j;
-        const bool forced = think_pending(r);  // an armed thinking close takes this row
-        tok = think_take(r, tok);
         nx[keep++] = tok;
         r.pos += 1;
         f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
@@ -764,8 +762,6 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         else if (r.host) Sampler::raw_logprobs(row, m_.vocab(), tok, r.params.logprobs, lp);
         else lp = dlp[row_i];
       }
-      const bool forced = think_pending(r);  // an armed thinking close takes this row
-      tok = think_take(r, tok);
       nx[keep++] = tok;
       r.pos += 1;
       f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
@@ -2673,7 +2669,7 @@ void BatchEngine::loop() {
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
       const bool warming = (ready_bits_.load(std::memory_order_relaxed) & kWarming) != 0;
-      const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
+      bool pf_hold = pf_shared && pf_credit_ms_ < 0;
       if (pf_hold) {
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes, except warm-up cold-start splits)
@@ -2788,6 +2784,7 @@ void BatchEngine::loop() {
             // measured: x13 1027 rows took 337 ms, predicted 352), so the factor is 1 (XEN_PF_FUSED_SCALE overrides; w3's guess of 0.62 let a 250 ms cap pass x13)
             static const double fused_row_scale = [] { const char *e = std::getenv("XEN_PF_FUSED_SCALE"); const double v = e ? std::atof(e) : 0.0; return v > 0.05 && v <= 2.0 ? v : 1.0; }();
             double gms = gfit.first + gfit.second * n;
+            bool hit_cap = gcap && gms >= cfg_.pf_group_ms;
             int64_t sum_rows = n;
             for (size_t k : cand) {
               if (static_cast<int>(grp.size()) >= mmax) {

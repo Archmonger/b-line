@@ -168,7 +168,7 @@ uint64_t RowReader::mem_available() {
   return 0;
 }
 
-size_t RowReader::make_resident(uint64_t reserve_bytes, int threads) {
+size_t RowReader::make_resident(uint64_t reserve_bytes, int threads, bool lock) {
   if (res_) return res_bytes_;
   const size_t total = static_cast<size_t>(rows_) * row_bytes_;
   if (total == 0) return 0;
@@ -221,12 +221,30 @@ size_t RowReader::make_resident(uint64_t reserve_bytes, int threads) {
   res_bytes_ = total;
   res_locked_ = false;
   res_lock_errno_ = 0;
-  if (::mlock(base, total) == 0) {
-    res_locked_ = true;
-  } else {
-    res_lock_errno_ = errno;
+  if (lock) {
+    if (::mlock(base, total) == 0) {
+      res_locked_ = true;
+    } else {
+      res_lock_errno_ = errno;
+    }
   }
   return total;
+}
+
+bool RowReader::lock_resident(std::string *err) {
+  if (!res_ || res_bytes_ == 0) {
+    if (err) *err = "table is not resident";
+    return false;
+  }
+  if (res_locked_) return true;
+  if (::mlock(res_, res_bytes_) != 0) {
+    res_lock_errno_ = errno;
+    if (err) *err = std::strerror(errno);
+    return false;
+  }
+  res_locked_ = true;
+  res_lock_errno_ = 0;
+  return true;
 }
 
 void RowReader::drop_cache() const {

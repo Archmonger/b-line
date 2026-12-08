@@ -98,7 +98,7 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, int threads) 
   // low). Refused below the table + 8 GiB of MemAvailable.
   if (const char *e = std::getenv("XEN_PLE_RESIDENT"); e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0)) {
     const auto t0 = std::chrono::steady_clock::now();
-    const size_t b = reader_->make_resident(uint64_t{8} << 30, std::max(threads, 16));
+    const size_t b = reader_->make_resident(uint64_t{8} << 30, std::max(threads, 16), !(std::getenv("XEN_PLE_MLOCK") && std::strcmp(std::getenv("XEN_PLE_MLOCK"), "0") == 0));  // XEN_PLE_MLOCK=0: resident but never locked (the Qwen3.8 default before the merge)
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const double gib = static_cast<double>(b) / (1ull << 30);
     if (reader_->locked()) {

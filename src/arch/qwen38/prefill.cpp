@@ -265,6 +265,11 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
         ln.w0 = g.w0;
         R.lanes.push_back(ln);
       }
+      if (pf_fused_owner_) {  // XEN_QWEN38_PF_FUSED_OWNER=1: owner-routed MoE and GDN inputs over each group lane (same bits)
+        const Card &K0 = *cards_[0];
+        R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
+        R.gdn_owner = K0.pf.gx_q != nullptr;
+      }
     } else {
       R.lanes = R.members;
     }
@@ -570,7 +575,7 @@ PfLaneRule Model::pf_lane_rule() const {
   r.owner_min_rows = kPfOwnerMinRows;
   r.two_lane_rows = kPfTwoLaneRows;
   r.four_lane_rows = kPfFourLaneRows;
-  r.lanes_max = kPfLanesMax;
+  r.lanes_max = pf_lanes_max_ > 0 ? std::min(pf_lanes_max_, kPfLanesMax) : kPfLanesMax;  // XEN_PF_LANES_MAX caps the owner lanes (0 = as before)
   r.moe_two_call_rows = kPfMoeTwoCallRows;
   r.lane_align = kPfLaneAlign;
   return r;
@@ -593,12 +598,18 @@ PfDfCtx Model::set_prefill_dfctx(const PfDfCtx &want) {
 void Model::df_ctx_pass(int m, int64_t pos0, int slot, int parity, int row0, int64_t call_pos0) {
   std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
   k::PairRowsWire pw[kMaxCards];
+  // In host-staged mode, route the DFlash context fc all-reduce through host-staged pair_split_rows instead of
+  // pair_reduce_rows so a 4096-row / merged prompt does not emit uncached mailbox traffic.
+  const bool use_split = fab_.host_staged() && nc_ > 1 && m <= cards_[0]->pf.split.rows_max &&
+                         (!cards_[0]->pf.split.bf16 || cfg_.hidden % 256 == 0);
+  const uint32_t split_seq = use_split ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     pw[c] = K.pf.pw;  // (set at load only: the same wire whenever the pass is queued)
     pw[c].split = false;
     pw[c].send = nullptr;
-    lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
+    lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c]),
+                                    use_split ? &K.pf.split : nullptr, split_seq};
   }
   // prefill_ctx settles the slot's deferred decode rows below its own first position; a pass of a call's later rows
   // (`ring`) settles them below the call's first position instead, as the whole call's pass would
@@ -865,8 +876,11 @@ void Model::pf_group_attention(int lane, int layer) {
       k::GdnRowsScratch sc = K.pf.gdn;
       sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.gdn_trace);
+      if (R.gdn_owner) sc.x8 = k::PfA8{K.pf.gx_q + at, K.pf.gx_s + ln.r0, true, true};
       k::gdn_rows_qkvz(q, gsh, ln.m, K.pf.xa + at, gw, sc);  // the group's rows once
+      sc.x8 = {};  // qkvz already ran above; per-member gdn_rows expects !sc.x8.ready when sc.qkvz_ready
       const size_t ldy = static_cast<size_t>(gw.qkvz.n), VW = static_cast<size_t>(gsh.val_w());
+      const int abn = gsh.ab_n();
       for (int i = G.mem0; i < G.mem1; ++i) {
         const PfRun::Lane &mb = R.members[static_cast<size_t>(i)];
         const size_t rel = static_cast<size_t>(mb.r0 - ln.r0), slot = static_cast<size_t>(mb.slot);
@@ -878,10 +892,14 @@ void Model::pf_group_attention(int lane, int layer) {
         rs.log_y = g.y[mb.gp0 ^ 1] + slot * g.slot_y;
         rs.log_ab = g.ab[mb.gp0 ^ 1] + slot * g.slot_ab;
         rs.accept = words + k::kSegAccept;
-        rs.pos = static_cast<int>(mb.pos);
+        rs.pos = opt_.gdn_scan ? static_cast<int>(mb.pos) : -1;
         k::GdnRowsScratch ms = sc;
         ms.yq += rel * ldy;  // the member's rows of the group's qkvz
         ms.y += rel * VW;    // and of the gated rows the group's out stage reads
+        if (R.gdn_owner) {   // the member's rows of the owners' a | b dots (stride nc_ * abn)
+          ms.ab_in = K.pf.gx_ab + (static_cast<size_t>(mb.r0) * nc_ + static_cast<size_t>(c)) * abn;
+          ms.ab_ld = nc_ * abn;
+        }
         ms.qkvz_ready = true;
         ms.out_later = true;
         k::gdn_rows(q, gsh, mb.m, K.pf.xa + at + rel * H, gw, rs, ms, wire_of(pw), pf_pair_parity_, K.pf.ya + at + rel * H);
@@ -1517,7 +1535,11 @@ bool Model::pf_record_graph(const PfGraphKey &key, int count) {
       // before any card replays (a peer's first flag must not land before this card's reset)
       e.flag_set = G.free_flag_sets.back();
       G.free_flag_sets.pop_back();
-      for (int c = 0; c < nc_; ++c) fab_.compute(c).memset(cards_[static_cast<size_t>(c)]->pf.flag_lines[e.flag_set], 0, k::kPairSplitFlagBytes);
+      if (fab_.host_staged()) {
+        fab_.compute(0).memset(cards_[0]->pf.flag_lines[e.flag_set], 0, k::kPairSplitHostFlagBytes);
+      } else {
+        for (int c = 0; c < nc_; ++c) fab_.compute(c).memset(cards_[static_cast<size_t>(c)]->pf.flag_lines[e.flag_set], 0, k::kPairSplitFlagBytes);
+      }
       drain();
     }
     std::vector<PfGraphs::Hc> start_hc;

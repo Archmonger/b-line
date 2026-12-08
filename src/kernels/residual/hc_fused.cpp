@@ -2,7 +2,6 @@
 // silu + up GEMM + gate mix in another. Same rounding points as the unfused kernels in hc.cpp;
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within
 // the mixer bound of the host reference rather than bit-equal to the SYCL path.
-// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -655,7 +654,7 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
   if (s.hidden == 2560)  // 320 values per item in registers
     return block ? norm_reg<true, 320>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 320>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
-  if (s.hidden == 2048)  // qwen4_moe: 256 values per item in registers (the same arithmetic as norm_fast, bit-identical)
+  if (s.hidden == 2048)  // 256 values per item in registers (same arithmetic as norm_fast, bit-identical)
     return block ? norm_reg<true, 256>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 256>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
   return block ? norm_fast<true>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
@@ -687,19 +686,6 @@ sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, con
 }
 
 bool hc_sum_norm_supported(const HcShape &s) { return s.streams == kStreams && s.hidden == kSumNormHidden; }
-
-bool hc_pair_norm_supported(const HcShape &s, const PairWire *wire) {
-  return hc_fast_supported(s) && s.streams == kStreams && s.hidden == kPairNormHidden && wire && wire->inbox && wire->peer_inbox && wire->error && !wire->i8 &&
-         !wire->quad.on() && !wire->owner.on();
-}
-
-sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
-                                 const hc_bf16 *norm_w, hc_bf16 *xn) {
-  if (!hc_pair_norm_supported(s, sum.wire)) throw std::invalid_argument("hc_pair_combine_norm: 4 streams of 2048 on the plain two-card wire");
-  if (rows < 1 || rows > kPairRows || !sum.part || !sum.out || !inj || !res || !norm_w || !xn)
-    throw std::invalid_argument("hc_pair_combine_norm: rows 1..kPairRows, the sum's partial and rows, the injection logits, res, the norm weights and xn");
-  return sum.wire->bf16 ? pair_norm<true>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn) : pair_norm<false>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
-}
 
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn) {

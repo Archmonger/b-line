@@ -1,4 +1,3 @@
-// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/residual/hc.hpp"
 
 #include <algorithm>
@@ -131,9 +130,9 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
   const float *inj = block ? st.lora[st.lcur] + r0 * st.lora_ld : nullptr;
   float *lora = st.lora[st.lcur ^ 1] + r0 * w.down.n;
   hc_bf16 *o = out + r0 * s.hidden;
-  e.norm = pair ? hc_pair_combine_norm(q, s, rows, *pair, res, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)  // makes blk first
-         : path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
-                                 : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
+  e.norm = pair ? hc_pair_combine_norm(q, s, rows, *pair, res, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
+                : path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
+                                        : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
   e.down = dense_gemm(q, rows, sc.xn, w.down, lora, down_ksplit);
   st.lcur ^= 1;
   st.lora_ld = w.down.n;

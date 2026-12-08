@@ -44,7 +44,11 @@ class RowReader {
   // mlock() fails (e.g. RLIMIT_MEMLOCK too low), the table stays resident unlocked (locked() == false, lock_errno()
   // records errno) rather than throwing. Throws when /proc/meminfo's MemAvailable is below the table + reserve_bytes
   // (nothing is allocated then) or on a short read. Returns the bytes held.
-  size_t make_resident(uint64_t reserve_bytes, int threads);
+  // lock = false (Qwen3.8's PLE table, which locks only on XEN_PLE_MLOCK=1 through lock_resident()): the table stays unlocked.
+  size_t make_resident(uint64_t reserve_bytes, int threads, bool lock = true);
+  // mlock() of the resident table when make_resident did not (or could not): true when locked, false + err otherwise;
+  // the resident buffer is never unmapped or altered.
+  bool lock_resident(std::string *err = nullptr);
   bool resident() const { return res_ != nullptr; }
   bool locked() const { return res_locked_; }
   int lock_errno() const { return res_lock_errno_; }

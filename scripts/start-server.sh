@@ -86,6 +86,69 @@ case "${XEN_UNCOMPRESSED:-}" in
   ""|peer|all|none) ;;
   *) echo "start-server: XEN_UNCOMPRESSED=${XEN_UNCOMPRESSED}: use peer (the default, also when empty), all or none" >&2; exit 1 ;;
 esac
+# XEN_P2P_MODE / XEN_SPIN_BACKOFF (docs/transport.md, docs/server-env.md): refuse bad values up front
+case "${XEN_P2P_MODE:-}" in
+  ""|peer|host|topo) ;;
+  *) echo "start-server: XEN_P2P_MODE=${XEN_P2P_MODE}: use peer (the default, also when empty), host or topo" >&2; exit 1 ;;
+esac
+if [[ -n "${XEN_SPIN_BACKOFF:-}" ]]; then
+  _sb="${XEN_SPIN_BACKOFF#"${XEN_SPIN_BACKOFF%%[!0]*}"}"
+  if ! [[ "${XEN_SPIN_BACKOFF}" =~ ^[0-9]+$ ]] || (( ${#_sb} > 7 )) || (( ${_sb:-0} > 1000000 )); then
+    echo "start-server: XEN_SPIN_BACKOFF=${XEN_SPIN_BACKOFF}: integer GT cycles in 0..1000000" >&2
+    exit 1
+  fi
+  unset _sb
+fi
+for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY XEN_VERIFY_FETCH XEN_STEP_TIMERS XEN_PLE_MLOCK XEN_QWEN38_PF_FUSED_OWNER XEN_MOE_WIRE_BF16 XEN_DFLASH_WIRE_BF16 XEN_DEC_SKIP_FINAL_RES_SHARE XEN_Q38_DRAFTER_INT4 XEN_HC_PAIR_NORM; do
+  case "${!_k:-}" in
+    ""|0|1) ;;
+    *) echo "start-server: ${_k}=${!_k}: use 0 (the default, also when empty) or 1" >&2; exit 1 ;;
+  esac
+done
+unset _k
+case "${XEN_PF_DFLASH_CTX:-}" in
+  ""|0|1|2|3) ;;
+  *) echo "start-server: XEN_PF_DFLASH_CTX=${XEN_PF_DFLASH_CTX}: use 0..3 (0 or empty = off)" >&2; exit 1 ;;
+esac
+case "${XEN_PF_LANES_MAX:-}" in
+  ""|0|1|2|3|4) ;;
+  *) echo "start-server: XEN_PF_LANES_MAX=${XEN_PF_LANES_MAX}: use 0..4 (0 or empty = default)" >&2; exit 1 ;;
+esac
+if [[ -n "${XEN_PF_COALESCE_MS:-}" ]]; then
+  _cm="${XEN_PF_COALESCE_MS#"${XEN_PF_COALESCE_MS%%[!0]*}"}"
+  if ! [[ "${XEN_PF_COALESCE_MS}" =~ ^[0-9]+$ ]] || (( ${#_cm} > 4 )) || (( ${_cm:-0} > 2000 )); then
+    echo "start-server: XEN_PF_COALESCE_MS=${XEN_PF_COALESCE_MS}: integer ms in 0..2000" >&2
+    exit 1
+  fi
+  unset _cm
+fi
+if [[ -n "${XEN_PF_COALESCE_MIN:-}" ]]; then
+  _cn="${XEN_PF_COALESCE_MIN#"${XEN_PF_COALESCE_MIN%%[!0]*}"}"
+  if ! [[ "${XEN_PF_COALESCE_MIN}" =~ ^[0-9]+$ ]] || (( ${#_cn} > 2 )) || (( ${_cn:-0} < 2 )) || (( ${_cn:-0} > 16 )); then
+    echo "start-server: XEN_PF_COALESCE_MIN=${XEN_PF_COALESCE_MIN}: integer prompts in 2..16" >&2
+    exit 1
+  fi
+  unset _cn
+fi
+case "${XEN_PLE_RESIDENT:-}" in
+  ""|0|off|1|on) ;;
+  *) echo "start-server: XEN_PLE_RESIDENT=${XEN_PLE_RESIDENT}: use 0/off (the default, also when empty) or 1/on" >&2; exit 1 ;;
+esac
+for _k in XEN_DECODE_WIRE XEN_DECODE_MOE_WIRE; do
+  case "${!_k:-}" in
+    ""|auto|bf16|fp32) ;;
+    *) echo "start-server: ${_k}=${!_k}: use auto (the default, also when empty), bf16 or fp32" >&2; exit 1 ;;
+  esac
+done
+unset _k
+if [[ -n "${XEN_DEC_OWNER_MIN_ROWS:-}" ]]; then
+  _om="${XEN_DEC_OWNER_MIN_ROWS#"${XEN_DEC_OWNER_MIN_ROWS%%[!0]*}"}"
+  if ! [[ "${XEN_DEC_OWNER_MIN_ROWS}" =~ ^[0-9]+$ ]] || (( ${#_om} > 3 )) || (( ${_om:-0} < 4 )) || (( ${_om:-0} > 129 )); then
+    echo "start-server: XEN_DEC_OWNER_MIN_ROWS=${XEN_DEC_OWNER_MIN_ROWS}: integer rows in 4..129" >&2
+    exit 1
+  fi
+  unset _om
+fi
 # The launcher's models folder (the m list scans it); the server itself never reads it (empty = the project's models/).
 XEN_MODELS_DIR=${XEN_MODELS_DIR:-}
 # issue #9: the engine's bind defaults to loopback (127.0.0.1: this machine only). A non-loopback XEN_HOST needs an
@@ -146,7 +209,7 @@ XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0.02}
 XEN_DRAFTER_TREE=${XEN_DRAFTER_TREE:-7}
 XEN_DRAFTER_TREE_SEQS=${XEN_DRAFTER_TREE_SEQS:-2}
 XEN_DRAFTER_TREE_NOISE=${XEN_DRAFTER_TREE_NOISE:-auto}
-# 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards)
+# 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards; 128 opt-in on qwen38 TP4)
 XEN_STEP_ROWS=${XEN_STEP_ROWS:-0}
 XEN_SEG_ROWS=${XEN_SEG_ROWS:-16}
 XEN_DRAFT_DEPTHS=${XEN_DRAFT_DEPTHS:-}

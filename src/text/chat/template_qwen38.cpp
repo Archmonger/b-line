@@ -84,8 +84,11 @@ bool render_template_qwen38(const std::vector<Message> &msgs, const std::vector<
                      const text::ChatOptions &opt, std::string &out, std::string &err) {
   using text::Flag;
   out.clear();
-  if (opt.spans) opt.spans->assign(1, text::TextSpan{0, true});
-  const DataSpans ds{opt.spans, out};
+  // Qwen3.8 reports data spans only under the markup guard (opt.guard set by the server / the gates): without it the prompt
+  // stays tokenized flat, as before the guard existed (--markup-guard 0). Qwen4's own renderer fills spans unconditionally.
+  std::vector<text::TextSpan> *const sp = opt.guard ? opt.spans : nullptr;
+  if (sp) sp->assign(1, text::TextSpan{0, true});
+  const DataSpans ds{sp, out};
   // reasoning_effort|default('xhigh') replaces only an undefined value (a null one counts as undefined);
   // anything defined must be one of the three names, else the raise prints it with str.
   std::string_view instructions;

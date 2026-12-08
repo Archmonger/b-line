@@ -1,11 +1,12 @@
-// Xenithium · the decode MoE combine's two-card sum (kernels::MoeWire, TP2's pair wire): the exact host form of both
-// wires, shared by the host reference (kernels::moe_ref) and the host gate (tests/test_moe_cpu_host.cpp). Host only.
+// Xenithium · the decode MoE combine's two- and four-card sums (kernels::MoeWire): the exact host form of both wires
+// (fp32 and bf16), shared by the host reference (kernels::moe_ref) and the host gates (tests/test_moe_cpu_host.cpp,
+// tests/test_q38_wins_host.cpp). Host only (no SYCL dependency).
 //
-// fp32 wire (today): each card sends its fp32 partial, both write bf16(own + peer) (fp32 addition commutes: the same
-// bits on both cards). bf16 wire (MoeWire::bf16 / XEN_MOE_WIRE_BF16): each card sends bf16(own) packed two per
-// mailbox word (element 2i in the low half) and both write bf16(bf16(own) + bf16(peer)) with the add in fp32 - half the
-// combine's link words, one more bf16 rounding of each partial (a numerics change: KL-gated).
-// Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+// fp32 wire (default): each card sends its fp32 partial; TP2 writes bf16(p0 + p1), TP4 writes bf16((p0 + p1) + (p2 + p3)).
+// bf16 wire (MoeWire::bf16 / --decode-moe-wire bf16 / XEN_MOE_WIRE_BF16): each card sends bf16(own) packed two per
+// mailbox word (element 2i in the low half); TP2 writes bf16(bf16(p0) + bf16(p1)) and TP4 writes
+// bf16((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3))) with all adds in fp32 (no reassociation: identical bits across
+// WireQuad, owner mailbox, owner copy, host-staged, and prefill PairSplit). A numerics change (KL-gated).
 #pragma once
 
 #include <cstdint>
@@ -37,10 +38,20 @@ inline float moe_wire_bf16_round(float f) { return moe_wire_bf16_float(moe_wire_
 // The value one card adds for its partial p: p itself on the fp32 wire, bf16(p) on the bf16 wire.
 inline float moe_wire_operand(float p, bool wire_bf16) { return wire_bf16 ? moe_wire_bf16_round(p) : p; }
 
-// A row element of the combine's output (bf16 bits) from the two cards' fp32 partials: the same bits whichever card
+// A row element of the TP2 combine's output (bf16 bits) from the two cards' fp32 partials: the same bits whichever card
 // computes it (own / peer swapped).
 inline uint16_t moe_pair_sum16(float own, float peer, bool wire_bf16) {
   return moe_wire_bf16_bits(moe_wire_operand(own, wire_bf16) + moe_wire_operand(peer, wire_bf16));
+}
+
+// A row element of the TP4 combine's output (bf16 bits) from the four cards' fp32 partials in the exact four-card
+// reduction order ((p0 + p1) + (p2 + p3)) (volatile pair sums prevent reassociation under fast-math, matching device
+// mail::opaque): identical bits across quad, owner mailbox, owner copy, host-staged, and prefill split.
+inline uint16_t moe_quad_sum16(float p0, float p1, float p2, float p3, bool wire_bf16) {
+  volatile float lo = moe_wire_operand(p0, wire_bf16) + moe_wire_operand(p1, wire_bf16);
+  volatile float hi = moe_wire_operand(p2, wire_bf16) + moe_wire_operand(p3, wire_bf16);
+  volatile float sum = static_cast<float>(lo) + static_cast<float>(hi);
+  return moe_wire_bf16_bits(static_cast<float>(sum));
 }
 
 // The bf16 wire's mailbox word of two values (lo = element 2i, hi = element 2i + 1), as mail_send stores it: a word equal

@@ -86,6 +86,9 @@ struct Model::Card {
     // the QSA selection shared by owner rows, a flag line of its own per lane (on the lane's line, a peer's next write
     // could land before this card read the out projection's flag value: a wait on == seq)
     kernels::PairSplit sel[kPfLaneBufs];
+    // Host-staged PairSplit staging controls (cards_[0] owns them when Fabric::host_staged(); null in peer mode).
+    std::unique_ptr<kernels::SplitHost> split_host[kPfLaneBufs];
+    std::unique_ptr<kernels::SplitHost> sel_host[kPfLaneBufs];
     // The split sums' flag lines (pf.split's): [0] the launches' (the lines pf.split names at load), [1 + i] prompt-call
     // graph flag set i (Model::pf_flag_set). A recorded graph replays its sequence numbers, so it owns its lines: a
     // line then only ever holds that graph's numbers (or 0), and its first wait never matches the line's old value.
@@ -324,8 +327,9 @@ struct Model::PfRun {
     uint32_t share_seq = 0;    // the lane's last share's
   };
   std::vector<Lane> lanes;
-  bool merged = false;         // one lane per sequence (Model::prefill_begin(PrefillSeg *, count))
-  // PF_FUSED: the lanes above are GROUPS of members (pfm::fuse); `members` are the per-prompt lanes (empty unless merged: then
+  bool merged = false;         // c108x: one lane per sequence (Model::prefill_begin(PrefillSeg *, count))
+  bool merged_all_last = true; // q38-q4 (B3): every member of a merged call has next < 0 (prompt end)
+  // c110x PF_FUSED: the lanes above are GROUPS of members (pfm::fuse); `members` are the per-prompt lanes (empty unless merged: then
   // the lanes themselves are the members) and groups[j] names lane j's member range.
   bool fused = false;
   std::vector<Lane> members;
