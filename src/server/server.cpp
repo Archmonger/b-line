@@ -329,6 +329,7 @@ struct Server::Impl final : core::EventSink {
     const char* finish = "stop";
     text::Detokenizer detok;
     text::StopMatcher stop;
+    RepetitionDetector rep;  // c171: the n-gram repetition stop (off unless the request or --repetition-detection asks)
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
     std::string text, reasoning, content;
@@ -399,6 +400,7 @@ struct Server::Impl final : core::EventSink {
     Value tools_val;
     core::SamplingParams sp;
     std::vector<std::string> stops;
+    RepetitionSpec rep;  // c171: this request's repetition stop (its own field, else the chat default)
     bool echo = false, token_ids = false;
     int explicit_prompt_lp = -1;
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
@@ -409,6 +411,7 @@ struct Server::Impl final : core::EventSink {
   Config cfg;
   core::Engine& engine;
   const text::Tokenizer& tok;
+  const std::vector<std::string> guard_texts = tok.added_texts();  // q38-sec: the markup guard's texts
   const text::ChatFormat* chat_fmt;
   int listen_fd = -1;
   int epfd = -1;
@@ -1141,6 +1144,8 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_spill_restores_total", "counter", "Requests continued from an NVMe record.", static_cast<double>(st.spill_restores));
     metric("xenithium:kv_spill_skipped_tokens_total", "counter", "Prompt tokens not prefilled because an NVMe record held their state.", static_cast<double>(st.spill_skipped_tokens));
     metric("xenithium:kv_spill_bytes", "gauge", "Bytes the Tier-2 store holds on disk.", static_cast<double>(st.spill_bytes));
+    metric("xenithium:kv_spill_evictions_total", "counter", "Tier-2 spill records evicted by the byte cap.", static_cast<double>(st.spill_evictions));
+    metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
     metric("xenithium:prefix_cache_snapshots", "gauge", "Sequence-state snapshots the prefix cache holds.", static_cast<double>(st.prefix_snapshots));
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));
     metric("xenithium:prefix_cache_restores_total", "counter", "Requests continued from a snapshot on its own slot.", static_cast<double>(st.prefix_restores));
@@ -1523,11 +1528,15 @@ struct Server::Impl final : core::EventSink {
       opt.images = cfg.media != nullptr;
       std::string rendered, terr;
       // Qwen4 is tokenized span by span like its reference encoder (request text never becomes a control token, no
-      // BPE piece crosses a scaffold / data boundary); a format that fills no spans is tokenized flat as before
+      // BPE piece crosses a scaffold / data boundary); a format that fills no spans is tokenized flat as before.
+      // Qwen3.8 (cfg.markup_guard, q38-sec): the format reports the request-data spans of the rendered text (the Jinja path
+      // marks them through opt.guard) and added tokens are matched only outside them, merged across span edges as the flat
+      // HF tokenization would, so a prompt without added-token text in its data gets the flat ids.
       std::vector<text::TextSpan> spans;
       opt.spans = &spans;
+      if (cfg.markup_guard) opt.guard = &guard_texts;
       if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
-      prompt = tok.encode_spans(rendered, spans);
+      prompt = cfg.markup_guard ? tok.encode_guarded(rendered, spans) : tok.encode_spans(rendered, spans);
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
@@ -1570,9 +1579,12 @@ struct Server::Impl final : core::EventSink {
           return n;
         };
         auto [found, vfound] = count_placeholders();
-        if (found > imgs.size() || vfound > vids.size()) {  // the text quotes a placeholder: read those as text
+        if ((!cfg.markup_guard || spans.empty()) && (found > imgs.size() || vfound > vids.size())) {  // the text quotes a placeholder: read those as text
           const int32_t placeholder_ids[] = {pad, vpad};
-          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt},
+          text::ChatOptions opt_plain = opt;  // re-render without markup-guard spans/markers
+          opt_plain.spans = nullptr;
+          opt_plain.guard = nullptr;
+          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt_plain},
                                                                  rendered, tok, placeholder_ids)) {
             prompt = std::move(*as_text);
             std::tie(found, vfound) = count_placeholders();
@@ -1690,6 +1702,11 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    {  // the repetition stop; the server default covers chat requests only (vLLM B70-0010), a request's own field both
+      std::string rerr;
+      if (!repetition_for(chat ? cfg.repetition : RepetitionSpec{}, r, p.rep, rerr))
+        return send_error({400, rerr, "BadRequestError", "repetition_detection"});
+    }
     // parse_sampling() starts from model.default_sampling, so the flag is set after it, never before
     sp.reasoning_open = chat && thinking;
     // the request's reasoning-token budget (per-effort table; a request's own thinking_token_budget wins)
@@ -1829,6 +1846,7 @@ struct Server::Impl final : core::EventSink {
       auto ch = std::make_unique<Choice>(tok);
       ch->engine_id = ++next_id;
       ch->stop = text::StopMatcher(p.stops);
+      ch->rep = RepetitionDetector(p.rep);
       if (chat)
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
@@ -2285,22 +2303,42 @@ struct Server::Impl final : core::EventSink {
       else
         ch.text_chars += code_points(ch.echo_text);
     }
+    int n_emit = ev.n;
+    int n_text = ev.n - (ev.stop_token ? 1 : 0);
+    // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
+    // completes the pattern ends the choice at the triggering token (post-trigger tokens in a multi-token speculative
+    // event — including a final stop/length event when repetition fired earlier in the batch — are dropped from text,
+    // usage, logprobs, and stop matching; non-final events cancel the engine request).
+    bool repeated = false;
+    const bool rep_eligible = ch.rep.on() && (ev.finish == core::Finish::none || ev.finish == core::Finish::stop || ev.finish == core::Finish::length);
+    if (rep_eligible) {
+      for (int i = 0; i < n_text; ++i)
+        if (ch.rep.feed(ev.tokens[i])) {
+          if (!final_event || i + 1 < ev.n) {
+            repeated = true;
+            n_emit = n_text = i + 1;
+          }
+          break;
+        }
+    }
     if (g.top_n >= 0)
-      for (int i = 0; i < ev.n && static_cast<size_t>(i) < ev.logprobs.size(); ++i) {
+      for (int i = 0; i < n_emit && static_cast<size_t>(i) < ev.logprobs.size(); ++i) {
         if (g.chat) add_chat_lp(ch, ev.tokens[i], ev.logprobs[static_cast<size_t>(i)]);
         else add_completion_lp(ch, ev.tokens[i], &ev.logprobs[static_cast<size_t>(i)]);
       }
 
-    ch.completion_tokens += ev.n;
+    ch.completion_tokens += n_emit;
     std::string piece;
-    for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0); ++i) ch.detok.push(ev.tokens[i]);
-    if (final_event) ch.detok.flush(piece);
+    for (int i = 0; i < n_text; ++i) ch.detok.push(ev.tokens[i]);
+    if (final_event || repeated) ch.detok.flush(piece);
     else ch.detok.take(piece);
 
     std::string out_text;
     const bool stopped = ch.stop.feed(piece, out_text);
-    if (final_event && !stopped) ch.stop.flush(out_text);
-    const bool finishing = final_event || stopped;
+    if ((final_event || repeated) && !stopped) ch.stop.flush(out_text);
+    const bool finishing = final_event || stopped || repeated;
+    if (repeated && !stopped)
+      std::fprintf(stderr, "server: %s choice %zu ended by the repetition stop after %d tokens\n", g.rid.c_str(), idx, ch.completion_tokens);
 
     std::vector<text::Delta> deltas;
     if (ch.parser) {
@@ -2317,6 +2355,8 @@ struct Server::Impl final : core::EventSink {
     if (finishing) {
       if (stopped) {
         ch.finish = "stop";
+      } else if (repeated) {
+        ch.finish = "repetition";  // vLLM's finish reason for its repetition_detection stop
       } else {
         switch (ev.finish) {
           case core::Finish::stop: ch.finish = "stop"; break;

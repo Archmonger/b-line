@@ -52,6 +52,12 @@
 //   generation_config.json]: the sampling of requests that send no value of their own
 // --effort-raise 0|1 [0] (Qwen4) "high" and an unset reasoning effort render as xhigh
 //   (XEN_EFFORT_RAISE when the flag is not given; the thinking-budget table still keys on the word sent)
+// --repetition-detection SPEC [off] c171: chat requests without their own repetition_detection end with finish_reason
+//   "repetition" once their output ends in a pattern of min..max tokens repeated count times ("max=1,min=1,count=128",
+//   production vLLM's B70_DEFAULT_REPETITION_DETECTION; XEN_REPETITION_DETECTION when the flag is not given)
+// --markup-guard 0|1 [1] q38-sec: added-token text inside request data (messages, tool calls, tool schemas: "<|im_end|>",
+//   "<|im_start|>system", "<think>", "<tool_call>") stays text, never a control token (a prompt-injection guard); prompts
+//   without such text tokenize exactly as before. 0 = the old flat tokenization (XEN_MARKUP_GUARD when the flag is not given)
 // --prefill-moe auto|w4a8|w4a16|w4a16-fast [auto] the prefill experts' activations: int8 or bf16 (w4a16-fast: bf16 with
 //   the int4 widen's offset outside the DPAS operand, not the same bits); auto = w4a8 on four cards (the faster form
 //   there), w4a16 on one or two (where the W4A8 kernels are slower); w8a16 = int8-row experts (the int8 bake, whose only
@@ -131,7 +137,8 @@
 // (the drafter's matrices are int8 per row). --drafter-feat-shift 0|1 [0]: a feature of target layer t is captured after
 // the attention mixer of layer t + 1 - shift (0 = layer t's completed output, the mean of its hyper-connection streams:
 // SGLang's capture; 1 = one layer earlier). --drafter-feat-tap 0|1 [0]: 1 = the feature is that layer's attention input
-// (its hyper-connection mixer's learned mix of the 4 streams) instead of the streams' mean.
+// (its hyper-connection mixer's learned mix of the 4 streams) instead of the streams' mean. Without the flags the server reads
+// XEN_DRAFTER_FEAT_TAP / XEN_DRAFTER_FEAT_SHIFT (0 or 1).
 //
 // --tp 1|2 [2]: qwen35 on two cards (TP2: every matrix split by head / column, the sums on the two-card wire) or on one
 // (TP1: every matrix whole, no wire; the other card stays free, e.g. for a second server); --card N [0]: TP1's card
@@ -239,13 +246,17 @@
 #include "options.hpp"
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "xenithium/server/repetition.hpp"
 #include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
@@ -360,13 +371,14 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
-      {"--step-rows", "0|8|16|32|64", i32(o.step_rows)},
+      {"--step-rows", "0|8|16|32|64|128", i32(o.step_rows)},
       {"--seg-rows", "8|16", i32(o.seg_rows)},
       {"--draft-depths", "D1,D2,..", str(o.draft_depths)},
       {"--drafter-wide", "N", i32(o.drafter_wide)},
       {"--drafter-tree-wide", "N", i32(o.drafter_tree_wide)},
       {"--drafter-mtp-from", "N", i32(o.drafter_mtp_from)},
       {"--drafter-int4", "0|1", i32(o.drafter_int4)},
+      {"--q38-drafter-int4", "0|1", i32(o.q38_drafter_int4)},
       {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
       {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
@@ -409,6 +421,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--presence-penalty", "X", str(o.presence_penalty)},
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
       {"--effort-raise", "0|1", i32(o.effort_raise)},
+      {"--repetition-detection", "SPEC", str(o.repetition_detection)},
+      {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
       {"--warmup", "0|1", on(o.warmup)},
       {"--sample-threads", "N", i32(o.sample_threads)},
@@ -507,6 +521,7 @@ int validate(const serve::Options &o) {
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
   if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
   if (o.w4_mse != 0 && o.w4_mse != 1) return bad("--w4-mse takes 0 or 1");
@@ -519,10 +534,10 @@ int validate(const serve::Options &o) {
     // 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards); the checks below take qwen35's 32 (qwen38 reads no
     // seg rows or draft depths)
     const int step = o.step_rows_or(32);
-    // 64 (qwen38 on four cards: the model refuses it elsewhere)
-    if ((o.step_rows != 0 && o.step_rows != 8 && o.step_rows != 16 && o.step_rows != 32 && o.step_rows != 64) || (o.seg_rows != 8 && o.seg_rows != 16) ||
-        o.seg_rows > step)
-      return bad("--step-rows takes 0 (the model's default), 8, 16, 32 or 64, --seg-rows 8 or 16 (--seg-rows <= --step-rows)");
+    // 64 / 128 (qwen38 on four cards: the model refuses them elsewhere)
+    if ((o.step_rows != 0 && o.step_rows != 8 && o.step_rows != 16 && o.step_rows != 32 && o.step_rows != 64 && o.step_rows != 128) ||
+        (o.seg_rows != 8 && o.seg_rows != 16) || o.seg_rows > step)
+      return bad("--step-rows takes 0 (the model's default), 8, 16, 32, 64 or 128, --seg-rows 8 or 16 (--seg-rows <= --step-rows)");
     if (o.step_rows == 8 && o.slots > 8) return bad("--step-rows 8 holds at most 8 sequences a step: --slots 1..8");
     if (!serve::parse_draft_depths(o.draft_depths, dd)) return bad("--draft-depths takes up to 16 comma-separated drafts per sequence, each 0..15 (\"15,7,4,3\")");
     for (size_t i = 0; i < dd.size(); ++i) {
@@ -570,12 +585,20 @@ int validate(const serve::Options &o) {
   if (o.thinking_budget < 0)
     return bad("--thinking-budget takes a reasoning-token count >= 0 (0 = off: no request's reasoning block is touched)");
   if (o.effort_raise != 0 && o.effort_raise != 1) return bad("--effort-raise takes 0 or 1 (XEN_EFFORT_RAISE the same)");
+  if (!o.repetition_detection.empty()) {  // c171
+    xenithium::server::RepetitionSpec rs;
+    std::string rerr;
+    if (!xenithium::server::parse_repetition_spec(o.repetition_detection, rs, rerr)) return bad(("--repetition-detection: " + rerr).c_str());
+  }
+  if (o.markup_guard != 0 && o.markup_guard != 1) return bad("--markup-guard takes 0 or 1 (XEN_MARKUP_GUARD the same)");  // q38-sec
   if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
     return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))
     return bad("--media-urls takes 0 or 1, --media-timeout 0 < S <= 600 seconds");
   if (o.video_max_pixels < 65536 || o.video_max_pixels > 268435456 || !(o.video_fps > 0 && o.video_fps <= 30))
     return bad("--video-max-pixels takes 65,536..268,435,456 pixels, --video-fps 0 < F <= 30");
+  if (o.sample_threads < 1 || o.sample_threads > 256)
+    return bad("--sample-threads takes 1..256 threads");
   return -1;
 }
 
@@ -585,6 +608,7 @@ int parse(int argc, char **argv, serve::Options &o) {
   std::string kv_pool = "auto";
   bool host_given = false, allow_insecure = false;
   const auto table = flags(o, kv_pool, host_given, allow_insecure);
+  std::set<std::string_view> seen;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
@@ -599,6 +623,7 @@ int parse(int argc, char **argv, serve::Options &o) {
       std::fprintf(stderr, "unknown option %s (xenithium-server --help; docs/server-env.md)\n", a.c_str());
       return 2;
     }
+    seen.insert(hit->name);
     if (hit->arg.empty()) {
       hit->set("");
       continue;
@@ -625,20 +650,103 @@ int parse(int argc, char **argv, serve::Options &o) {
       return 2;
     }
   }
+  const auto given = [&](std::string_view name) { return seen.count(name) != 0; };
+  const auto parse_env_int = [](const char *v) -> int {
+    char *end = nullptr;
+    errno = 0;
+    const long long x = std::strtoll(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || x < 0 || x > std::numeric_limits<int>::max()) return -1;
+    return static_cast<int>(x);
+  };
+  const auto parse_env_double = [](const char *v) -> double {
+    char *end = nullptr;
+    errno = 0;
+    const double x = std::strtod(v, &end);
+    if (errno != 0 || end == v || *end != '\0' || !std::isfinite(x) || x < 0.0) return -1.0;
+    return x;
+  };
   // The environment names the Tier-2 spill settings when the flags were not given (a unit file or container env that
   // carries the directory for every launch); --kv-spill-dir / --kv-spill-gib on the command line win over it.
-  if (o.kv_spill_dir.empty())
+  if (!given("--kv-spill-dir") && o.kv_spill_dir.empty())
     if (const char *v = util::env_value("XEN_KV_SPILL_DIR")) o.kv_spill_dir = v;
-  if (o.kv_spill_gib == 0)
-    if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = std::atof(v);
+  if (!given("--kv-spill-gib") && o.kv_spill_gib == 0)
+    if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = parse_env_double(v);
   // Burst admission (XEN_PREFILL_BURST_MIN) the same way; --prefill-burst-min wins.
-  if (o.pf_burst_min == 0)
-    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = std::atoi(v);
+  if (!given("--prefill-burst-min") && o.pf_burst_min == 0)
+    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = parse_env_int(v);
   // The same for the thinking budget (a launcher that sets it for every model on the host); --thinking-budget wins.
-  if (o.thinking_budget == 0)
-    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = std::atoi(v);
-  if (o.thinking_budget_table.empty())
+  if (!given("--thinking-budget") && o.thinking_budget == 0)
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = parse_env_int(v);
+  if (!given("--thinking-budget-table") && o.thinking_budget_table.empty())
     if (const char *v = util::env_value("XEN_THINKING_BUDGET_TABLE")) o.thinking_budget_table = v;
+  // c171: the repetition stop the same way; --repetition-detection wins (also an explicit "off")
+  if (!given("--repetition-detection") && o.repetition_detection.empty())
+    if (const char *v = util::env_value("XEN_REPETITION_DETECTION")) o.repetition_detection = v;
+  // q38-tap: the DFlash feature tap / shift the same way, so a staged build's knobs.env (XEN_* only) can carry them;
+  // --drafter-feat-tap / --drafter-feat-shift on the command line win (also an explicit 0). Anything but 0 / 1 is refused.
+  {
+    const auto bit = [](const char *v) { return std::string_view(v) == "1" ? 1 : std::string_view(v) == "0" ? 0 : -1; };
+    if (!given("--drafter-feat-tap"))
+      if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
+    if (!given("--drafter-feat-shift"))
+      if (const char *v = util::env_value("XEN_DRAFTER_FEAT_SHIFT")) o.drafter_feat_shift = bit(v);
+    // XEN_STEP_ROWS when --step-rows was not passed on the command line (CLI wins, including --step-rows 0).
+    // Raw getenv so "0" stays valid and non-integers / out-of-set values are refused cleanly by validate().
+    if (!given("--step-rows")) {
+      if (const char *v = std::getenv("XEN_STEP_ROWS"); v && v[0] != '\0') {
+        char *end = nullptr;
+        const long n = (v[0] >= '0' && v[0] <= '9') ? std::strtol(v, &end, 10) : -1;
+        o.step_rows = (end != v && end && *end == '\0' && n >= 0 && n <= 1024) ? static_cast<int>(n) : -1;
+      }
+    }
+    // q38-sec: the markup guard the same way (on unless --markup-guard 0 or XEN_MARKUP_GUARD=0; unset or empty = on).
+    // Raw getenv: env_value() reads "0" as unset, and "0" is this switch's off.
+    if (!given("--markup-guard")) {
+      const char *v = std::getenv("XEN_MARKUP_GUARD");
+      o.markup_guard = v == nullptr || v[0] == '\0' ? 1 : bit(v);
+    }
+    // q38-q4 (B1): allow direct xenithium-server launches (e.g. knobs.env) to pass these knobs via env when the CLI
+    // flag is omitted; an explicit CLI flag always wins. Raw getenv so explicit "0" overrides non-zero defaults.
+    if (!given("--drafter-cut"))
+      if (const char *v = std::getenv("XEN_DRAFTER_CUT"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const double x = std::strtod(v, &end);
+        o.drafter_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
+      }
+    if (!given("--sample-threads"))
+      if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long long x = std::strtoll(v, &end, 10);
+        o.sample_threads = (errno == 0 && end != v && *end == '\0' && x >= 1 && x <= 256) ? static_cast<int>(x) : -1;
+      }
+    if (!given("--kv-split"))
+      if (const char *v = std::getenv("XEN_KV_SPLIT"); v && v[0] != '\0') o.kv_split = v;
+    if (!given("--decode-wire"))
+      if (const char *v = std::getenv("XEN_DECODE_WIRE"); v && v[0] != '\0') o.decode_wire = v;
+    if (!given("--decode-moe-wire"))
+      if (const char *v = std::getenv("XEN_DECODE_MOE_WIRE"); v && v[0] != '\0') o.decode_moe_wire = v;
+    if (!given("--q38-drafter-int4"))
+      if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
+    if (!given("--prefix-live"))
+      if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
+    if (!given("--prefill-graphs"))
+      if (const char *v = std::getenv("XEN_PREFILL_GRAPHS"); v && v[0] != '\0') {
+        const int b = bit(v);
+        if (b < 0) {
+          std::fprintf(stderr, "XEN_PREFILL_GRAPHS takes 0 or 1\n");
+          return 2;
+        }
+        o.prefill_graphs = b != 0;
+      }
+  }
+  if (!o.thinking_budget_table.empty()) {  // c113x: the table switches the feature on at its own default when --thinking-budget was not given
+    xenithium::server::ThinkingTable tt;
+    std::string terr;
+    if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && !given("--thinking-budget") && o.thinking_budget == 0)
+      o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
+  }
   // the effort raise the same way; --effort-raise wins
   if (o.effort_raise < 0) {
     const char *v = util::env_value("XEN_EFFORT_RAISE");
@@ -648,12 +756,6 @@ int parse(int argc, char **argv, serve::Options &o) {
   // accepts a network bind for every launch); the flag on the command line sets it too. As every XEN_ switch, "0"
   // and the empty value leave it off (util::env_value).
   if (util::env_value("XEN_ALLOW_INSECURE_BIND")) allow_insecure = true;
-  if (!o.thinking_budget_table.empty()) {  // the table switches the feature on at its own default
-    xenithium::server::ThinkingTable tt;
-    std::string terr;
-    if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && o.thinking_budget == 0)
-      o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
-  }
   if (const int rc = validate(o); rc != -1) return rc;
   // The bind guard (issue #9): a listen socket other machines can reach serves the API to them, and with no key that
   // is an open inference endpoint on the network. --plan prints the load's plan and exits without opening one, so a

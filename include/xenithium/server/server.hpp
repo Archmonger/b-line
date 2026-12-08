@@ -32,6 +32,7 @@
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
 #include "xenithium/server/chat_request.hpp"
+#include "xenithium/server/repetition.hpp"
 #include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -101,6 +102,14 @@ struct Config {
   // Qwen4: "high" and an unset reasoning effort render as xhigh (text::ChatOptions::effort_raise).
   // --effort-raise 1 / XEN_EFFORT_RAISE=1.
   bool effort_raise = false;
+  // the default n-gram repetition stop of chat requests (off = none; a request's own repetition_detection wins; see
+  // repetition.hpp). Production vLLM's B70_DEFAULT_REPETITION_DETECTION.
+  RepetitionSpec repetition;
+  // the q38 markup guard (text::ChatOptions::spans + guard + Tokenizer::encode_guarded), the Qwen3.8 prompt path: added-token
+  // text inside request data is ordinary text; prompts whose data holds none get the same ids as without it. Off (the
+  // default here) = the span encoder of the format's own reference (Qwen4: Tokenizer::encode_spans). tools/server/main.cpp
+  // turns it on for qwen38 unless --markup-guard 0 / XEN_MARKUP_GUARD=0.
+  bool markup_guard = false;
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;

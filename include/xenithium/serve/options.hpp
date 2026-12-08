@@ -125,7 +125,8 @@ struct Options {
   // ModelOptions::dflash_feat_tap)
   int drafter_feat_tap = 0;
   // qwen35 step rows:
-  // step_rows: a step's rows in all, 8, 16 or 32 (llama / flint run 8 at any setting; 8 needs slots <= 8);
+  // step_rows: a step's rows in all, 8, 16, 32, 64 or 128 (64 / 128: qwen38 on four cards only; llama / flint run 8 at
+  // any setting; 8 needs slots <= 8);
   // seg_rows: one sequence's verify, 8 or 16 (16 = the default: a drafter trained on a 16-token block, DSpine b16;
   // the GDN's pending logs hold 16 rows per slot: more VRAM per slot; 8 = a drafter trained on an 8-token block,
   // DFlash 2; llama / flint run 8 at any setting);
@@ -133,8 +134,8 @@ struct Options {
   // entries and "" keep the default table 7,7,4,3,1,1,1,1,0..); each <= seg_rows - 1, n x (depth + 1) <= step_rows;
   // drafter_wide: with seg_rows 16, one stream drafts 15 (a 16-row tree of drafter_tree_wide nodes, or a chain without
   // trees) after a verify that accepted this many drafts or more, else the table's pick (0 = the table only).
-  // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count);
-  // step_rows_or(d) reads it
+  // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count; 128 is
+  // opt-in via --step-rows 128 / XEN_STEP_ROWS=128); step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
   int rows32_from = 0;  // (qwen38, step_rows >= 32): streams from which a step takes the 32-row budget, 2..6; 0 = 6
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }
@@ -148,6 +149,9 @@ struct Options {
   // The block drafter's q, o, gate | up and down matrices as int4 (round-to-nearest per 128-k group
   // at load) on the W4A16 decode GEMMs, 0 = int8 per row. Drafts only (the output is the same); arch flint keeps int8.
   int drafter_int4 = 1;
+  // qwen38 DFlash2 opt-in 4-bit drafter weights (0 = int8 default unchanged, 1 = int4 g128 RTN + fused w4a16 swiglu;
+  // --q38-drafter-int4 / XEN_Q38_DRAFTER_INT4). Separate from drafter_int4 (1) so qwen38's default stays unchanged.
+  int q38_drafter_int4 = 0;
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
@@ -210,6 +214,13 @@ struct Options {
   // Qwen4: 1 = "high" and an unset reasoning effort render as xhigh (the
   // thinking-budget table still keys on the word the client sent). -1 = not given: XEN_EFFORT_RAISE, else 0.
   int effort_raise = -1;
+  // c171: the n-gram repetition stop of chat requests that send no repetition_detection of their own (production vLLM's
+  // B70_DEFAULT_REPETITION_DETECTION): "max=1,min=1,count=128" = one token 128 times in a row ends the choice with
+  // finish_reason "repetition". Empty = off. XEN_REPETITION_DETECTION names the same setting when the flag is not given.
+  std::string repetition_detection;
+  // q38-sec: 1 = the markup guard (request text such as "<|im_end|>" or "<think>" never becomes a control token; the
+  // default), 0 = the old flat tokenization of the rendered prompt. -1 = not given: XEN_MARKUP_GUARD, else 1.
+  int markup_guard = -1;
 
   // ---- serving loop ----
   bool warmup = true;

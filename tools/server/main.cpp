@@ -200,6 +200,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.conf_rows = o.conf_rows != 0;
   bc.verify_fetch = xenithium::util::env_flag("XEN_VERIFY_FETCH");  // env only, off by default
   bc.step_timers = xenithium::util::env_flag("XEN_STEP_TIMERS");
+  core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
   // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): the closing string is encoded once here, with the
   // checkpoint's own tokenizer, so the engine injects tokens the model was trained on. Without either the closing
   // string's tokens or the block's own end token there is nothing to inject, and the engine leaves every request alone.
@@ -222,6 +223,14 @@ int server_main(int argc, char **argv) {
   core::AdmissionConfig adm;
   if (!core::parse_queue_policy(o.queue_policy, adm.policy)) {
     std::fprintf(stderr, "--queue-policy takes fifo or sjf\n");
+    return 2;
+  }
+  try {  // validate env-only coalescing knobs before opening devices / loading weights
+    double cms = 0;
+    int cmin = 4;
+    core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, cms, cmin);
+  } catch (const std::invalid_argument &e) {
+    std::fprintf(stderr, "%s\n", e.what());
     return 2;
   }
   adm.aging_s = o.queue_aging_s;
@@ -337,10 +346,17 @@ int server_main(int argc, char **argv) {
   scfg.idle_timeout_s = o.idle_timeout_s;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
-  if (!o.api_key_file.empty()) {  // the key comes from a file, never from argv
+  if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
     std::ifstream kf(o.api_key_file);
     std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
-    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ' || key.back() == '\t')) key.pop_back();
+    if (key.size() >= 3 && static_cast<unsigned char>(key[0]) == 0xEF && static_cast<unsigned char>(key[1]) == 0xBB &&
+        static_cast<unsigned char>(key[2]) == 0xBF)
+      key.erase(0, 3);  // strip optional UTF-8 BOM
+    auto is_ws = [](char ch) { return ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t'; };
+    size_t lead = 0;
+    while (lead < key.size() && is_ws(key[lead])) ++lead;
+    key.erase(0, lead);
+    while (!key.empty() && is_ws(key.back())) key.pop_back();
     if (key.empty()) {
       std::fprintf(stderr, "server: --api-key-file %s is missing or empty; refusing to start without the key\n", o.api_key_file.c_str());
       return 2;
@@ -361,6 +377,22 @@ int server_main(int argc, char **argv) {
   }
   scfg.effort_raise = o.effort_raise == 1;
   if (scfg.effort_raise) std::fprintf(stderr, "server: effort raise on (Qwen4: \"high\" and an unset effort render as xhigh)\n");
+  if (!o.repetition_detection.empty()) {  // c171: the default repetition stop of chat requests (validated at option parsing)
+    std::string rerr;
+    if (!xenithium::server::parse_repetition_spec(o.repetition_detection, scfg.repetition, rerr)) {
+      std::fprintf(stderr, "server: --repetition-detection: %s\n", rerr.c_str());
+      return 2;
+    }
+    if (scfg.repetition.on)
+      std::fprintf(stderr, "server: repetition stop on for chat requests without their own (pattern %d..%d tokens x %d)\n",
+                   scfg.repetition.min_pattern, scfg.repetition.max_pattern, scfg.repetition.min_count);
+  }
+  // q38-sec: the markup guard is the Qwen3.8 prompt path (default on there); every other arch keeps its own span encoder
+  // (Qwen4: Tokenizer::encode_spans), so its prompts are tokenized exactly as before.
+  scfg.markup_guard = o.markup_guard != 0 && arch->id() == "qwen38";
+  if (arch->id() == "qwen38")
+    std::fprintf(stderr, "server: markup guard %s\n", scfg.markup_guard ? "on (request text never becomes a control token)"
+                                                                         : "OFF (--markup-guard 0 / XEN_MARKUP_GUARD=0: spans without the guard)");
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
