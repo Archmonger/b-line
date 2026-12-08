@@ -3771,12 +3771,14 @@ struct FakeMedia final : xenithium::server::MediaHook {
 };
 
 // A message that quotes a placeholder's text (a pasted chat log, engine source) next to a real image: the quote is read
-// as text, the image fills the template's placeholder; a request without media keeps the tokenizer's plain encoding.
+// as text, the image fills the template's placeholder. With markup_guard on (default), quoted added tokens stay text
+// without media too; with markup_guard off (--markup-guard 0), upstream's encode_placeholder_literals_as_text handles
+// the media case while a request without media keeps the tokenizer's plain encoding.
 template <class Body>
 void test_placeholder_literals(const std::string &base, RecEngine &rec, const FakeMedia &media, const text::Tokenizer &tok,
-                               const text::ChatFormat &chat, const std::string &img_obj, Body body) {
+                               const text::ChatFormat &chat, const std::string &img_obj, Body body, bool guarded) {
   const std::string quote = "Quoted: <|video_pad|> and <|image_pad|>, twice <|image_pad|>.";
-  {  // the tokenizer: spans read their bytes as text, no spans == encode(text)
+  if (guarded) {  // the tokenizer: spans read their bytes as text, no spans == encode(text)
     const text::Tokenizer::TextSpan spans[] = {{.begin = 8, .end = 21}, {.begin = 26, .end = 39}};
     const auto plain = tok.encode(quote), as_text = tok.encode(quote, spans);
     const bool same = tok.encode(quote, {}) == plain;
@@ -3799,10 +3801,10 @@ void test_placeholder_literals(const std::string &base, RecEngine &rec, const Fa
   for (int32_t t : got) image_ids += t >= img0 && t < img0 + 1000;
   const auto pads = std::count(got.begin(), got.end(), media.pad) + std::count(got.begin(), got.end(), media.vpad);
   const std::string text = tok.decode(got, false);
+  const std::string mode = guarded ? "guarded" : "unguarded";
   expect(st == 200 && pads == 0 && image_ids > 0 && text.find(quote) != std::string::npos && text.find("reads <|image_pad|> tokens") != std::string::npos,
-         "server: an image beside text quoting <|image_pad|> / <|video_pad|> (message and tool text): the quotes stay text, the image fills its part (" +
+         "server (" + mode + "): an image beside text quoting <|image_pad|> / <|video_pad|> (message and tool text): the quotes stay text, the image fills its part (" +
              std::to_string(st) + ", " + std::to_string(pads) + " placeholder ids left)");
-  // no media: the prompt is the tokenizer's plain encoding of the render, quotes parsed as before
   int st2 = 0;
   const std::string req = R"({"messages":[{"role":"user","content":")" + quote + R"("}],"max_tokens":4})";
   post(base + "/v1/chat/completions", req, &st2);
@@ -3810,9 +3812,19 @@ void test_placeholder_literals(const std::string &base, RecEngine &rec, const Fa
   json::parse(req, parsed);
   text::ChatOptions opt;
   opt.images = true;
+  std::vector<text::TextSpan> dsp;
+  const auto guard_texts = tok.added_texts();
+  if (guarded) opt.spans = &dsp, opt.guard = &guard_texts;
   std::string rendered, err;
   chat.render(*parsed.get("messages"), nullptr, opt, rendered, err);
-  expect(st2 == 200 && last_prompt() == tok.encode(rendered), "server: text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
+  const auto want = guarded ? tok.encode_guarded(rendered, dsp) : tok.encode(rendered);
+  const auto p2 = last_prompt();
+  const auto pads2 = std::count(p2.begin(), p2.end(), media.pad) + std::count(p2.begin(), p2.end(), media.vpad);
+  if (guarded)
+    expect(st2 == 200 && p2 == want && pads2 == 0,
+           "server (guarded): text quoting a placeholder without media stays ordinary text (" + std::to_string(st2) + ", " + std::to_string(pads2) + " pads)");
+  else
+    expect(st2 == 200 && p2 == want, "server (unguarded): text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
 }
 
 void test_images(const std::string &tokdir) {
@@ -3937,7 +3949,16 @@ void test_images(const std::string &tokdir) {
     post(r.base + "/v1/chat/completions", body("{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}"), &st3);
     expect(st3 == 400, "server: a video the hook refuses gets 400 (" + std::to_string(st3) + ")");
   }
-  test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body);
+  test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body, true);
+  {  // --markup-guard 0: exercises upstream's encode_placeholder_literals_as_text fallback directly
+    core::StubEngine stub_u(sc);
+    RecEngine rec_u(stub_u);
+    FakeMedia media_u;
+    media_u.pad = media.pad, media_u.vpad = media.vpad, media_u.vs = vs, media_u.ve = ve;
+    Running ru;
+    start_server(ru, rec_u, tok, chat.get(), 0, {}, 2, &media_u, kVocab, nullptr, [](xenithium::server::Config &c) { c.markup_guard = false; });
+    test_placeholder_literals(ru.base, rec_u, media_u, tok, *chat, img_obj, body, false);
+  }
   // http(s) image URLs, fetched by the server (a local file server; the fetcher's own gate is test-fetch)
   FileServer files({{"/c.png", png}});
   const std::string url = "http://127.0.0.1:" + std::to_string(files.port());

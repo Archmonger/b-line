@@ -448,7 +448,7 @@ void test_route_record(xenithium::Fabric &f) {
     for (int e = 0; e < per; ++e) hb[static_cast<size_t>(e)] = reinterpret_cast<const uint8_t *>(0x7000000000ull + 0x1000ull * static_cast<uint64_t>(e));
     const uint8_t **blobs = sycl::aligned_alloc_device<const uint8_t *>(4096, hb.size(), q);
     q.memcpy(blobs, hb.data(), hb.size() * sizeof(void *)).wait();
-    for (int rows : {1, 3, 4, 7, 8, 13, 16, 29, 32, 40, 64}) {
+    for (int rows : {1, 3, 4, 7, 8, 13, 16, 29, 32, 40, 64, 65, 96, 128}) {
       const int shape = k::row_shape(rows);
       std::vector<float> lg(static_cast<size_t>(shape) * ld);
       for (size_t j = 0; j < lg.size(); ++j) {
@@ -499,12 +499,16 @@ void test_route_record(xenithium::Fabric &f) {
       for (int e = l0; e < l1; ++e) {
         const auto &rs = listed_rows[static_cast<size_t>(e)];
         if (rs.empty()) continue;
-        uint32_t lo = 0u, hi = 0u;
-        for (int r : rs) (r < 32 ? lo : hi) |= 1u << (r & 31);
+        uint32_t mw[4] = {0u, 0u, 0u, 0u};
+        for (int r : rs) mw[r >> 5] |= 1u << (r & 31);
         w.expert[u] = e;
         w.blob[u] = hb[static_cast<size_t>(e - l0)];
-        w.mask[u] = lo;
-        if (shape > k::kStepRows32) w.mask_hi[u] = hi;
+        w.mask[u] = mw[0];
+        if (shape > k::kStepRows32) w.mask_hi[u] = mw[1];
+        if (shape > k::kStepRows64) {
+          w.mask_hi2[u] = mw[2];
+          w.mask_hi3[u] = mw[3];
+        }
         if (shape <= k::kStepRows32)
           for (int r = 0; r < shape; ++r) w.weight[r][u] = 0.f;
         slot_of[static_cast<size_t>(e)] = u++;
@@ -673,43 +677,46 @@ void test_wide(xenithium::Fabric &f, const Model &m0, const char *tag) {
   s.cards = 1;
   s.card = 0;
   const size_t H = static_cast<size_t>(s.hidden);
-  constexpr int kHalf = k::kStepRows32;  // the step's first launch as its own step
-  for (int rows : {64, 48, 33})
-    for (int same : {0, 12, 40})
+  constexpr int kHalf = k::kStepRows32;  // the 64-row step's first launch as its own step
+  for (int rows : {128, 96, 65, 64, 48, 33})
+    for (int same : {0, 12, 40, 80})
       for (int ks : {0, 1, 8}) {
-        if (same >= rows || (same && ks == 1)) continue;
+        if (same >= rows || (same && ks == 1) || (rows <= k::kStepRows64 && same > 40)) continue;
+        const int split = rows > k::kStepRows64 ? k::kStepRows64 : kHalf;
         auto xb = bits_of(make_x(s.hidden, 1300u + rows, k::kMoeRows));
-        for (int r = 1; r < same; ++r) std::copy_n(xb.begin(), H, xb.begin() + static_cast<size_t>(r * (rows / same)) * H);  // over both windows
+        for (int r = 1; r < same; ++r) std::copy_n(xb.begin(), H, xb.begin() + static_cast<size_t>(r * (rows / same)) * H);  // over windows
         d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
         k::moe_decode(*d.q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
         const auto all = read16(*d.q, d.out, static_cast<size_t>(rows) * H);
-        k::moe_decode(*d.q, s, kHalf, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
-        auto parts = read16(*d.q, d.out, static_cast<size_t>(kHalf) * H);
-        k::moe_decode(*d.q, s, rows - kHalf, d.x + static_cast<size_t>(kHalf) * H, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
-        const auto tail = read16(*d.q, d.out, static_cast<size_t>(rows - kHalf) * H);
+        k::moe_decode(*d.q, s, split, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
+        auto parts = read16(*d.q, d.out, static_cast<size_t>(split) * H);
+        k::moe_decode(*d.q, s, rows - split, d.x + static_cast<size_t>(split) * H, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
+        const auto tail = read16(*d.q, d.out, static_cast<size_t>(rows - split) * H);
         parts.insert(parts.end(), tail.begin(), tail.end());
         size_t bad = 0;
         for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
           bad += !std::equal(all.begin() + static_cast<std::ptrdiff_t>(r * H), all.begin() + static_cast<std::ptrdiff_t>((r + 1) * H),
                              parts.begin() + static_cast<std::ptrdiff_t>(r * H));
-        char what[240];
-        std::snprintf(what, sizeof what, "%s one card rows %d ks %d, %d equal rows (64-row shape) == rows 0-31 and 32-%d as their own steps, bit for bit (%zu rows differ)",
-                      tag, rows, ks, same, rows - 1, bad);
+        char what[260];
+        std::snprintf(what, sizeof what, "%s one card rows %d ks %d, %d equal rows (%d-row shape) == rows 0-%d and %d-%d as their own steps, bit for bit (%zu rows differ)",
+                      tag, rows, ks, same, k::row_shape(rows), split - 1, split, rows - 1, bad);
         expect(bad == 0, what);
       }
-  {  // a step past the scratch, and a form the 64-row shape does not run, are refused
-    auto refused = [&](const k::MoeShape &shape) {
+  {  // a step past the scratch, and a form the wide shapes do not run, are refused
+    auto refused = [&](const k::MoeShape &shape, int rows) {
       try {
-        k::moe_decode(*d.q, shape, kHalf + 1, d.x, d.w, d.sc, nullptr, 0, d.out);
+        k::moe_decode(*d.q, shape, rows, d.x, d.w, d.sc, nullptr, 0, d.out);
       } catch (const std::invalid_argument &) {
         return true;
       }
       return false;
     };
-    k::MoeShape small = s, rotated = s;
+    k::MoeShape small = s, cap64 = s, rotated = s;
     small.rows_cap = kHalf;
+    cap64.rows_cap = k::kStepRows64;
     rotated.rot = true;
-    expect(refused(small) && refused(rotated), std::string(tag) + " one card: 33 rows refused on a 32-row scratch and with rotated experts");
+    expect(refused(small, kHalf + 1) && refused(cap64, k::kStepRows64 + 1) && refused(rotated, kHalf + 1),
+           std::string(tag) + " one card: 33 / 65 rows refused past rows_cap and with rotated experts");
   }
   free_card(f, d);
 }
@@ -1036,9 +1043,24 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
       parts.insert(parts.end(), tail.begin(), tail.end());
       wide_ok &= !all.empty() && all == parts;
     }
+    bool wide128_ok = true;
+    if (m.s.rows_cap > k::kStepRows64) {
+      constexpr int kFirst64 = k::kStepRows64;
+      for (const int r : {128, 96, 65}) {
+        const auto all = step(r, 0, parity++);
+        auto parts = step(kFirst64, 0, parity++);
+        const auto tail = step(r - kFirst64, kFirst64, parity++);
+        parts.insert(parts.end(), tail.begin(), tail.end());
+        wide128_ok &= !all.empty() && all == parts;
+      }
+    }
     for (int c = 0; c < C; ++c) f.release(wide[c]);
     std::snprintf(what, sizeof what, "%s: steps of 64 / 48 / 33 rows (64-row shape) == rows 0-31 and 32.. as their own steps, every card", who.c_str());
     expect(wide_ok, what);
+    if (m.s.rows_cap > k::kStepRows64) {
+      std::snprintf(what, sizeof what, "%s: steps of 128 / 96 / 65 rows (128-row shape) == rows 0-63 and 64.. as their own steps, every card", who.c_str());
+      expect(wide128_ok, what);
+    }
     if (C == k::kWireCardsMax) {  // the owner sum's mailbox holds kPairRows / 4 rows per card: a longer step is refused
       k::MoeWire w = d[0].wire;
       k::OwnerMail mail;
@@ -1152,41 +1174,50 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     }
     const bf16 sentinel = bf16(-777.f);
     const uint16_t sentinel_bits = bits_of(std::vector<float>{-777.f})[0];
-    bool own_ok = true, others_untouched = true;
-    int parity = 0;
-    for (const int r : {4, 5, 8, 16, 20, 32, 8}) {
-      const size_t elems = static_cast<size_t>(r) * m.s.hidden;
-      for (int c = 0; c < C; ++c) k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &d[c].wire, parity, dout[c][0]);
-      for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
-      const auto want = read16(f.compute(0), dout[0][0], elems);
-      for (int c = 0; c < C; ++c) {
-        k::MoeWire w = d[c].wire;
-        w.owner = mail, w.owner.card = c;
-        f.compute(c).fill(dout[c][1], sentinel, elems);
-        k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &w, parity, dout[c][1]);
-      }
-      for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
-      for (int c = 0; c < C; ++c) {
-        const auto got = read16(f.compute(c), dout[c][1], elems);
-        for (size_t e = 0; e < elems; ++e) {
-          if (k::row_owner(static_cast<int>(e / m.s.hidden), r) == c) own_ok &= got[e] == want[e];
-          else others_untouched &= got[e] == sentinel_bits;
+    for (const bool b16 : {false, true}) {
+      bool own_ok = true, others_untouched = true;
+      int parity = 0;
+      for (const int r : {4, 5, 8, 16, 20, 32, 8}) {
+        const size_t elems = static_cast<size_t>(r) * m.s.hidden;
+        for (int c = 0; c < C; ++c) {
+          k::MoeWire wq = d[c].wire;
+          wq.bf16 = b16;
+          k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &wq, parity, dout[c][0]);
         }
+        for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+        const auto want = read16(f.compute(0), dout[0][0], elems);
+        for (int c = 0; c < C; ++c) {
+          k::MoeWire w = d[c].wire;
+          w.bf16 = b16;
+          w.owner = mail, w.owner.card = c;
+          f.compute(c).fill(dout[c][1], sentinel, elems);
+          k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &w, parity, dout[c][1]);
+        }
+        for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+        for (int c = 0; c < C; ++c) {
+          const auto got = read16(f.compute(c), dout[c][1], elems);
+          for (size_t e = 0; e < elems; ++e) {
+            if (k::row_owner(static_cast<int>(e / m.s.hidden), r) == c) own_ok &= got[e] == want[e];
+            else others_untouched &= got[e] == sentinel_bits;
+          }
+        }
+        parity ^= 1;
       }
-      parity ^= 1;
+      for (int c = 0; c < C; ++c) f.compute(c).memcpy(&err[c], d[c].wire.error, 4).wait();
+      bool no_timeout = std::all_of(err.begin(), err.end(), [](uint32_t e) { return e == 0; });
+      for (int c = 0; c < C; ++c) {
+        std::vector<uint32_t> box(sum_words);
+        f.compute(c).memcpy(box.data(), mail.inbox[c], box.size() * 4).wait();
+        for (uint32_t v : box) no_timeout &= v == k::kMoeMailEmpty;
+      }
+      std::snprintf(what, sizeof what, "%s (%s): the combine as an owner sum, 4 / 5 / 8 / 16 / 20 / 32 rows: each card's own rows == the four-card wire's",
+                    who.c_str(), b16 ? "bf16" : "fp32");
+      expect(own_ok, what);
+      std::snprintf(what, sizeof what, "%s (%s): the owner sum writes no other card's rows; no mailbox timeout, inboxes empty after",
+                    who.c_str(), b16 ? "bf16" : "fp32");
+      expect(others_untouched && no_timeout, what);
     }
-    for (int c = 0; c < C; ++c) f.compute(c).memcpy(&err[c], d[c].wire.error, 4).wait();
-    bool no_timeout = std::all_of(err.begin(), err.end(), [](uint32_t e) { return e == 0; });
-    for (int c = 0; c < C; ++c) {
-      std::vector<uint32_t> box(sum_words);
-      f.compute(c).memcpy(box.data(), mail.inbox[c], box.size() * 4).wait();
-      for (uint32_t v : box) no_timeout &= v == k::kMoeMailEmpty;
-      f.release(mail.inbox[c]);
-    }
-    std::snprintf(what, sizeof what, "%s: the combine as an owner sum, 4 / 5 / 8 / 16 / 20 / 32 rows: each card's own rows == the four-card wire's", who.c_str());
-    expect(own_ok, what);
-    std::snprintf(what, sizeof what, "%s: the owner sum writes no other card's rows; no mailbox timeout, inboxes empty after", who.c_str());
-    expect(others_untouched && no_timeout, what);
+    for (int c = 0; c < C; ++c) f.release(mail.inbox[c]);
   }
   for (int c = 0; c < C; ++c) {
     for (auto *p : dx[c]) f.release(p);
@@ -2583,6 +2614,7 @@ int main() {
       test_one(f, tp, "small, TP");
       test_wide(f, tp, "small, TP");
       if (two) test_cards(f, tp, "small, TP");
+      if (two) test_moe_peer_vs_host(loader, tp, 2, "small, TP");
       for (int M : {1, 37, 300}) test_rows(f, small, "small, moe_rows", M);
       // the routed experts in a block-Hadamard basis (x: 128-blocks, h: 64-blocks)
       Model rot = small;
@@ -2643,10 +2675,11 @@ int main() {
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);
       tp4.s.tp = true;
       test_cards(f4, tp4, "model dims, TP4");
-      Model tp4_wide = tp4;  // the 64-row scratch
+      Model tp4_wide = tp4;  // the 128-row scratch (tests both 64- and 128-row shapes)
       tp4_wide.s.rows_cap = k::kMoeRows;
-      test_cards(f4, tp4_wide, "model dims, TP4, 64-row scratch");
+      test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
+      test_moe_peer_vs_host(loader, tp4, k::kWireCardsMax, "model dims, TP4");
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
     }
