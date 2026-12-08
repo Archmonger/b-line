@@ -88,7 +88,11 @@ case "${XEN_UNCOMPRESSED:-}" in
 esac
 # The launcher's models folder (the m list scans it); the server itself never reads it (empty = the project's models/).
 XEN_MODELS_DIR=${XEN_MODELS_DIR:-}
-XEN_HOST=${XEN_HOST:-0.0.0.0}
+# issue #9: the engine's bind defaults to loopback (127.0.0.1: this machine only). A non-loopback XEN_HOST needs an
+# API key (--api-key-file, via server.env or extra arguments) or XEN_ALLOW_INSECURE_BIND=1, or the server refuses
+# to start (tools/server/options.cpp's bind guard); the engine reads XEN_ALLOW_INSECURE_BIND itself, and the flag is
+# passed below so the dry run shows it.
+XEN_HOST=${XEN_HOST:-127.0.0.1}
 XEN_PORT=${XEN_PORT:-8000}
 XEN_SERVED_NAME=${XEN_SERVED_NAME:-xenithium}
 XEN_SLOTS=${XEN_SLOTS:-4}
@@ -257,6 +261,9 @@ cmd+=(--moe-cpu "$XEN_MOE_CPU" --moe-cpu-threads "$XEN_MOE_CPU_THREADS" --moe-cp
 [[ -n "$XEN_MOE_CPU_CORES" ]] && cmd+=(--moe-cpu-cores "$XEN_MOE_CPU_CORES")
 [[ "$XEN_STUB" == 1 ]] && cmd+=(--stub)
 [[ "$XEN_REPORT_LAUNCH" == 1 ]] && cmd+=(--report-launch)
+# issue #9: the bind guard's escape hatch, passed through (the engine reads the same env; "0" and empty leave it
+# off, as every XEN_ switch). A non-loopback bind then starts without an API key only when this is set.
+if [[ -n "${XEN_ALLOW_INSECURE_BIND:-}" && "${XEN_ALLOW_INSECURE_BIND}" != "0" ]]; then cmd+=(--allow-insecure-bind); fi
 cmd+=("$@")
 
 if [[ "${SERVE_DRY_RUN:-0}" == 1 ]]; then

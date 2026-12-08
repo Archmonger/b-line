@@ -8,7 +8,10 @@
 // The model directory supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling
 // defaults and EOS ids). Options, defaults in brackets:
 //
-// --host H [0.0.0.0] --port P [8000] --served-model-name S [xenithium]
+// --host H [127.0.0.1] --port P [8000] --served-model-name S [xenithium]
+//   the bind address: loopback by default, so a bare start is reachable from this machine only. A host other machines
+//   can reach (0.0.0.0, this machine's own address) needs --api-key-file FILE, or --allow-insecure-bind
+//   (XEN_ALLOW_INSECURE_BIND=1) to say the openness is meant. --plan opens no socket and is never refused.
 // --slots N [4] sequences decoded at once, one state slot each (qwen38 / qwen35 1..16, llama / flint 1..8)
 // --context N [32768] the max context: one request's most tokens (prompt + output; max_model_len), not a per-slot
 //   reservation (the slots share the KV pool). Past the checkpoint's trained positions (262,144 on qwen35 / qwen38,
@@ -235,6 +238,7 @@
 
 #include "options.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -255,7 +259,9 @@ struct Flag {
   std::function<void(const std::string &)> set;
 };
 
-std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
+// `host_given` records that --host was on the command line (the loopback default applies only without it);
+// `allow_insecure` is --allow-insecure-bind, the bind guard's escape hatch below.
+std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_given, bool &allow_insecure) {
   auto str = [](std::string &f) { return [&f](const std::string &v) { f = v; }; };
   auto i32 = [](int &f) { return [&f](const std::string &v) { f = std::atoi(v.c_str()); }; };
   auto i64 = [](auto &f) { return [&f](const std::string &v) { f = std::atoll(v.c_str()); }; };
@@ -265,7 +271,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       // what and where
       {"--model", "DIR", str(o.model_dir)},
       {"--chat-template", "auto|builtin|jinja|FILE", str(o.chat_template)},
-      {"--host", "H", str(o.host)},
+      {"--host", "H", [&o, &host_given](const std::string &v) { o.host = v; host_given = true; }},
       {"--port", "P", i32(o.port)},
       {"--served-model-name", "S", str(o.served_name)},
       {"--stub", "", [&o](const std::string &) { o.stub = true; }},
@@ -413,6 +419,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--idle-timeout", "S", i32(o.idle_timeout_s)},
       {"--cors-origin", "O", str(o.cors_origin)},
       {"--api-key-file", "FILE", str(o.api_key_file)},
+      {"--allow-insecure-bind", "", [&allow_insecure](const std::string &) { allow_insecure = true; }},
       {"--model-alias", "A,B", str(o.model_alias)},
       {"--log-interval", "S", f64(o.log_interval_s)},
   };
@@ -424,6 +431,56 @@ bool one_of(const std::string &v, std::initializer_list<std::string_view> set) {
   return false;
 }
 
+// Four parts of 0..255 separated by dots, or not ("127.0.0.1" yes; "1.2.3", "127.0.0.256", "1.2.3.4.5" no).
+bool valid_ipv4(const std::string &s) {
+  int parts = 0;
+  size_t pos = 0;
+  while (true) {
+    const size_t dot = s.find('.', pos);
+    const std::string part = s.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+    if (part.empty() || part.size() > 3) return false;
+    for (const char c : part)
+      if (c < '0' || c > '9') return false;
+    if (std::atoi(part.c_str()) > 255) return false;
+    if (++parts > 4) return false;
+    if (dot == std::string::npos) break;
+    pos = dot + 1;
+  }
+  return parts == 4;
+}
+
+bool eq_ignore_case(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+  return true;
+}
+
+// Loopback: the only addresses no other machine can reach this server on - 127.0.0.0/8, ::1 and the name
+// "localhost". Everything else (0.0.0.0, this machine's LAN address, a host name, an IPv6 global or unique-local
+// address, and the empty host, which getaddrinfo reads as every interface) is reachable from outside, so it needs a
+// key. An unusual spelling of ::1 ("0:0:0:0:0:0:0:1") counts as not loopback and is refused: the safe direction.
+bool host_is_loopback(const std::string &h) {
+  if (eq_ignore_case(h, "localhost")) return true;
+  if (h == "::1") return true;
+  return h.rfind("127.", 0) == 0 && valid_ipv4(h);
+}
+
+// Issue #9 (B-Line): the engine bound 0.0.0.0 and started with no API key unless --api-key-file was given, so
+// running start-server.sh directly on a shared machine left an open inference endpoint on every network. The default
+// bind is loopback now, and a non-loopback bind without a key is refused unless the operator asks for it. The
+// message names the host and the three ways out; it never carries a key.
+int refuse_insecure_bind(const std::string &host) {
+  std::fprintf(stderr,
+               "server: refusing to bind %s: it is not loopback and no --api-key-file is set, so the API would be open "
+               "to every machine that can reach it\n",
+               host.c_str());
+  std::fprintf(stderr,
+               "      bind 127.0.0.1 (the default: this machine only), name --api-key-file FILE, or accept it "
+               "explicitly with --allow-insecure-bind (XEN_ALLOW_INSECURE_BIND=1)\n");
+  return 2;
+}
+
 // The checks every backend relies on; arch-specific limits are the backends' (serve:OptionError).
 int validate(const serve::Options &o) {
   auto bad = [](const char *msg) {
@@ -431,6 +488,10 @@ int validate(const serve::Options &o) {
     return 2;
   };
   if (o.model_dir.empty()) return bad("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
+  if (o.host.empty())
+    return bad("--host takes an address (127.0.0.1 is the default: this machine only; 0.0.0.0 or this machine's own address opens the API to the network, and then --api-key-file is required)");
+  if (o.host.find_first_not_of("0123456789.") == std::string::npos && !valid_ipv4(o.host))
+    return bad(("--host: " + o.host + " is not an IPv4 address (four parts of 0..255); give an address or a host name getaddrinfo resolves").c_str());
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
   if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
@@ -522,7 +583,8 @@ int validate(const serve::Options &o) {
 
 int parse(int argc, char **argv, serve::Options &o) {
   std::string kv_pool = "auto";
-  const auto table = flags(o, kv_pool);
+  bool host_given = false, allow_insecure = false;
+  const auto table = flags(o, kv_pool, host_given, allow_insecure);
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
@@ -547,6 +609,10 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
     hit->set(argv[++i]);
   }
+  // The engine's own default bind is loopback (issue #9): with no --host the server listens on 127.0.0.1 only, so a
+  // bare start-server.sh run is not open to the network. --host on the command line wins; an empty --host is refused
+  // by validate() below.
+  if (!host_given) o.host = "127.0.0.1";
   if (kv_pool != "auto") {
     char *end = nullptr;
     o.kv_pool_tokens = std::strtoll(kv_pool.c_str(), &end, 10);
@@ -578,13 +644,22 @@ int parse(int argc, char **argv, serve::Options &o) {
     const char *v = util::env_value("XEN_EFFORT_RAISE");
     o.effort_raise = v ? std::atoi(v) : 0;
   }
+  // XEN_ALLOW_INSECURE_BIND names the same switch as --allow-insecure-bind (a unit file or a container env that
+  // accepts a network bind for every launch); the flag on the command line sets it too. As every XEN_ switch, "0"
+  // and the empty value leave it off (util::env_value).
+  if (util::env_value("XEN_ALLOW_INSECURE_BIND")) allow_insecure = true;
   if (!o.thinking_budget_table.empty()) {  // the table switches the feature on at its own default
     xenithium::server::ThinkingTable tt;
     std::string terr;
     if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && o.thinking_budget == 0)
       o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
   }
-  return validate(o);
+  if (const int rc = validate(o); rc != -1) return rc;
+  // The bind guard (issue #9): a listen socket other machines can reach serves the API to them, and with no key that
+  // is an open inference endpoint on the network. --plan prints the load's plan and exits without opening one, so a
+  // plan run beside a live server is never refused for the host it would have used.
+  if (!o.plan && !allow_insecure && o.api_key_file.empty() && !host_is_loopback(o.host)) return refuse_insecure_bind(o.host);
+  return -1;
 }
 
 }  // namespace xenithium:server_cli
