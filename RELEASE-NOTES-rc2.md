@@ -2,19 +2,11 @@
 
 B-Line is our modified fork of Niluthon's Xenithium. rc2 is a pre-release: the card gate passed, but we want more hardware reports before calling it final.
 
-## Numbers (card gate, 8 Dec 2026, build 1b749a3)
+## Numbers (card gate, 8 Dec 2026, build 1b749a3, two Arc Pro B70 on an otherwise idle pair)
 
-Basis: the int4 rc2 candidate against our live 8-bit Qwen4 server, same box (2 x Arc Pro B70), same day. The live server was serving real traffic during the run, so its numbers are what a working server gives, not an idle best case.
-
-| Users at once | Live 8-bit server (tok/s) | rc2 int4 (tok/s) | Change |
-|---:|---:|---:|---:|
-| 1 (one answer's speed) | 316.2 | 430.7 | +36 % |
-| 4 (all answers together) | 593 | 717 | +21 % |
-| 16 (all answers together) | 568 | 1,060 | +86 % |
-
-- Quality is the same within noise: question bank 86/105 against 87 for live; code set 30/36 against 31.
-- Greedy answers match the public int4 reference: 8/8 raw prompts, 6/6 chat prompts.
-- One card (one B70): 264 tok/s for one user, a needle hidden in a 132,095-token prompt (about 128K) was found, prefill 5,668 tok/s.
+- Two cards: 431 tok/s for one user (one answer's speed), 717 tok/s for 4 users and 1,060 tok/s for 16 users (all answers together).
+- One card: 264 tok/s for one user, a needle hidden in a 132,095-token prompt (about 128K) found, prefill 5,668 tok/s.
+- Quality: greedy answers identical to the previous public int4 build on 8 of 8 raw and 6 of 6 chat prompts; question bank 86/105 and code set 30/36, each within 1 of the reference (87 and 31).
 - The prompt-cache crash check (`gate-lend-uaf`, issue #5) passed on the cards, and the safety guards all held.
 
 ## What is in rc2
@@ -37,7 +29,7 @@ Defaults changed: loopback bind; media URLs may not name internal addresses; `co
 
 ## Known issues
 
-- Host tests `launch` (3 checks: the "ranking none yet" pair and the `XEN_W8_ONE_CARD` schema row) and `thinking-budget-host` (4 checks) fail the same way as before rc2. They are test-side problems, not found in the card gate.
+- Host tests `launch` (3 checks: the "ranking none yet" pair and the `XEN_W8_ONE_CARD` schema row), `thinking-budget-host` (4 checks) and `bench` (the HTML output masks `$HOME` in paths, reported in #6 and #9) fail the same way as before rc2: test-side path/schema checks, serving is unaffected. rc2 does not fix them.
 - The `moe_rows` near-tie checks (two experts with almost equal router scores picking differently) are tolerated: a row passes when the chosen experts match or their fp32 scores are within 2^-8 relative. Test change only; no engine code changed. Same numbers on released main.
 - Five kernel tests need icpx and were not built in the gate (kernels, w4kn, gdn, rows16, tqsa-accept).
 
@@ -45,4 +37,4 @@ Defaults changed: loopback bind; media URLs may not name internal addresses; `co
 
 - Niluthon, for Xenithium, which B-Line forks.
 - RadixArk, for the Qwen4 DFlash2 drafter (downloaded from their page, never re-hosted).
-- Testers: issue #5 (one-card crash report), issue #6 (Arc Pro B60), issue #9 (security notes, benchmark numbers, prefix-cache report, slow-download report), and nicois for PR #3.
+- Testers: issue #5 (one-card crash report), issue #6 (Arc Pro B60), issue #9 (security notes, benchmark numbers, prefix-cache report), a Reddit user for the slow-download report, and nicois for PR #3.
