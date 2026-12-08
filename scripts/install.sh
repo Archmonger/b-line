@@ -786,6 +786,13 @@ if [ "$MODEL_KIND" = qwen38 ]; then
   ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES ${COPIES_OF}-card Qwen3.8 cop$([ "$MAX_COPIES" = 1 ] && echo y || echo ies) (at least $Q38_RAM_NEED GiB each)"
 else
   MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_GIB ))
+  if [ "$N_SMALL" -gt 0 ]; then
+    # a small-card copy also keeps the experts that do not fit its card in RAM (docs/SMALLCARD.md: 8.9 GiB at 12 GB, 5.4 at 16, ~12 at 10 GB)
+    SMALL_COLD_GIB=6; [ "$SMALL_CLASS" != 12 ] || SMALL_COLD_GIB=9; [ "$N_B570" = 0 ] || SMALL_COLD_GIB=12
+    MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / (ENGRAM_GIB + SMALL_COLD_GIB) ))
+    # never refuse the first copy here: the warning below says what a smaller host must set
+    [ "$MAX_COPIES" -ge 1 ] || MAX_COPIES=1
+  fi
   if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ]; }; then
     # the first copy is a 1-card copy: the table plus the experts that do not fit its card
     W8_NEED=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB + RAM_MARGIN_GIB))

@@ -62,7 +62,7 @@ run in the cookbook, 1,048,576 KV tokens on a card with all 10,240 experts resid
 | cold experts in host RAM | 8.9 GiB | 5.4 GiB | the rest (more with a mirror: see host RAM) |
 
 What moves it (12 GB class, from the script): 32K context 4,544 hot experts; 128K context 4,015; the 4,096-row prompt chunk
-3,283 (the chunk is the biggest single lever: 1.9 GiB). Stricter caps: 11.2 GiB (Xe Serve's B580 value) gives 3,970 hot experts
+3,283 (the chunk is the biggest single lever: 1.6 GiB). Stricter caps: 11.2 GiB (Xe Serve's B580 value) gives 3,970 hot experts
 at 64K context; 15.0 GiB (their Pro B50 value) gives 6,133 at 128K. A 10 GB Arc B570 (9.8 GiB) at 32K context gets 3,220 hot
 experts (31 %): it fits the budget but is the stretch case and is untested.
 
@@ -98,8 +98,8 @@ row as "between 35 and 50" and the 12 GB row as "between 50 and 90" until a nati
 
 **Prompt reading is the weak spot.** A 1,024-row chunk touches nearly every expert of every layer, so the cold share of
 the model crosses PCIe once per chunk: 12 GB class about 9.5 GB, about 0.95 s, so **about 1,100 tok/s** for prompts; 16 GB class
-5.8 GB, about 1,700 tok/s. (A B70 on one card reads 4,800-6,200 tok/s.) A 2,048-row chunk halves the per-token PCIe cost and costs
-0.8 GiB (about 500 hot experts). Xe Serve's layer-major super-chunks (B580-cap 8.5K prefill 1,867 to 2,386 tok/s, H2D -31 %) are
+5.8 GB, about 2,100 tok/s (PCIe time alone; the card's own compute adds to both). (A B70 on one card reads 4,800-6,200 tok/s.) A 2,048-row chunk halves the per-token PCIe cost and costs
+0.55 GiB (about 350 hot experts). Xe Serve's layer-major super-chunks (B580-cap 8.5K prefill 1,867 to 2,386 tok/s, H2D -31 %) are
 the known better answer; B-Line has `--prefill-fetch` (layer-ahead fetch of cold experts) but not layer-major super-chunks.
 
 ## How to test it on our 32 GB B70 (cap the usable VRAM)
