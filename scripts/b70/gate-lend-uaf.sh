@@ -515,7 +515,7 @@ PY
     echo "--- kv-lend-warmup cold start ${run}/${WARMUP_RUNS} ---"
     XEN_UNCOMPRESSED=peer XEN_PLE_RESIDENT=1 XEN_GRAPH_LOG=1 \
       start_gate_server "$log" \
-      --kv-pool-tokens 1048576 --kv-lend on --expert-exchange on
+      --context 1048576 --kv-pool-tokens 1048576 --kv-lend on --expert-exchange on
     wait_health_200 360 "$log"
     grep -q "server: KV lending on:" "$log" || { echo "[FAIL] kv-lend-warmup run $run: KV lending not active in $log" >&2; return 1; }
     grep -q "server: warm-up took" "$log" || { echo "[FAIL] kv-lend-warmup run $run: warm-up did not complete in $log" >&2; return 1; }
@@ -564,7 +564,7 @@ gate_kv_lend_exchange() {
   # and --kv-lend-park-s 1 drops parked sequences during the idle gap to trigger lend_idle() refills.
   XEN_UNCOMPRESSED=peer XEN_PLE_RESIDENT=1 \
     start_gate_server "$log" \
-    --hot 4096 --kv-pool-tokens 524288 --kv-lend on --kv-lend-keep 16384 --kv-lend-park-s 1 \
+    --hot 4096 --context 524288 --kv-pool-tokens 524288 --kv-lend on --kv-lend-keep 16384 --kv-lend-park-s 1 \
     --expert-exchange on
   wait_health_200 360 "$log"
   grep -q "server: KV lending on:" "$log" || { echo "[FAIL] kv-lend-exchange: KV lending not active in $log" >&2; return 1; }

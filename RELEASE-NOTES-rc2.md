@@ -44,6 +44,6 @@ Defaults are unchanged apart from these: the loopback bind; media URLs may not n
 The gate's own verdict for that run is FAIL, and rc2 should not be called released until these are closed:
 
 - Speed and quality rows above passed their bars.
-- `gate-lend-uaf.sh` (the issue #5 check) failed 5 of 5 because the servers it started exited at start-up: a local `models/<id>.env` with a 1M context made them refuse the 262,144-token pool. This candidate carries the fix (`cff0215`: the script pins `--context 262144`). It needs one more card run to count as green.
+- `gate-lend-uaf.sh` (the issue #5 check) failed 5 of 5 because the servers it started exited at start-up: a local `models/<id>.env` with a 1M context made them refuse the 262,144-token pool. This candidate carries the fix (`cff0215`: the script pins `--context 262144`; the kv-lend-warmup and kv-lend-exchange launches, which use other pool sizes, now pin their own `--context` too). It needs one more card run to count as green.
 - The Qwen4 ctest gate showed 6 failing `moe_rows` near-tie lines; this candidate carries the test-only tolerance for them (see above). Five more kernel tests were not built in that run.
 - Greedy answers of the candidate matched the current release on 1 of 8 raw prompts and 4 of 6 chat prompts (prompt-text equality passed). This is not explained yet and needs a look before release.
