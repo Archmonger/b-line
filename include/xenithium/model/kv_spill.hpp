@@ -39,12 +39,17 @@
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #pragma once
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -557,7 +562,151 @@ class KvSpillIndex {
   // --kv-spill-records 128 every save past the 128th left one such pair behind).
   std::vector<std::pair<uint64_t, uint64_t>> take_trimmed() { return std::exchange(trimmed_, {}); }
 
+  template <class Pred>
+  void prune(Pred &&keep) {
+    size_t out = 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < ent_.size(); ++i) {
+      if (keep(ent_[i])) {
+        total += ent_[i].bytes;
+        if (out != i) ent_[out] = std::move(ent_[i]);
+        ++out;
+      }
+    }
+    ent_.resize(out);
+    bytes_ = total;
+  }
+
+  bool save_index(const std::string &path, uint64_t model_tag) const {
+    if (path.empty()) return false;
+    std::vector<uint8_t> buf;
+    auto push = [&](const void *p, size_t n) {
+      const auto *b = static_cast<const uint8_t *>(p);
+      buf.insert(buf.end(), b, b + n);
+    };
+    auto push_u32 = [&](uint32_t v) { push(&v, sizeof(v)); };
+    auto push_u64 = [&](uint64_t v) { push(&v, sizeof(v)); };
+    auto push_i64 = [&](int64_t v) { push(&v, sizeof(v)); };
+    auto push_i32 = [&](int32_t v) { push(&v, sizeof(v)); };
+
+    const uint32_t magic = 0x58534958u;  // "XSIX"
+    const uint32_t ver = 1;
+    push_u32(magic);
+    push_u32(ver);
+    push_u64(model_tag);
+    push_u64(static_cast<uint64_t>(ent_.size()));
+    for (const Entry &e : ent_) {
+      push_i64(e.pos);
+      push_i32(static_cast<int32_t>(e.tier));
+      push_u64(e.kv_key);
+      push_i64(e.kv_tokens);
+      push_u64(e.snap_key);
+      push_u64(e.bytes);
+      push_u64(e.tick);
+      push_u64(static_cast<uint64_t>(e.hist.size()));
+      if (!e.hist.empty()) push(e.hist.data(), e.hist.size() * sizeof(int32_t));
+    }
+    const uint32_t crc = crc32_ieee(buf.data(), buf.size());
+    push_u32(crc);
+
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    size_t done = 0;
+    bool ok = true;
+    while (done < buf.size()) {
+      const ssize_t w = ::write(fd, buf.data() + done, buf.size() - done);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        ok = false;
+        break;
+      }
+      done += static_cast<size_t>(w);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      return false;
+    }
+    return true;
+  }
+
+  bool load_index(const std::string &path, uint64_t model_tag) {
+    clear();
+    if (path.empty()) return false;
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    std::vector<uint8_t> buf;
+    uint8_t chunk[65536];
+    for (;;) {
+      const ssize_t r = ::read(fd, chunk, sizeof(chunk));
+      if (r == 0) break;
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return false;
+      }
+      buf.insert(buf.end(), chunk, chunk + r);
+      if (buf.size() > (size_t{256} << 20)) {
+        ::close(fd);
+        return false;
+      }
+    }
+    ::close(fd);
+    if (buf.size() < 28) return false;
+
+    size_t off = 0;
+    auto pull = [&](void *p, size_t n) -> bool {
+      if (off + n > buf.size() - 4) return false;
+      std::memcpy(p, buf.data() + off, n);
+      off += n;
+      return true;
+    };
+    uint32_t magic = 0, ver = 0;
+    uint64_t tag = 0, count = 0;
+    if (!pull(&magic, 4) || !pull(&ver, 4) || !pull(&tag, 8) || !pull(&count, 8)) return false;
+    if (magic != 0x58534958u || ver != 1 || tag != model_tag) return false;
+
+    uint32_t want_crc = 0;
+    std::memcpy(&want_crc, buf.data() + buf.size() - 4, 4);
+    if (crc32_ieee(buf.data(), buf.size() - 4) != want_crc) return false;
+
+    std::vector<Entry> loaded;
+    uint64_t total_bytes = 0;
+    uint64_t max_tick = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+      Entry e;
+      int32_t tier = -1;
+      uint64_t hlen = 0;
+      if (!pull(&e.pos, 8) || !pull(&tier, 4) || !pull(&e.kv_key, 8) || !pull(&e.kv_tokens, 8) ||
+          !pull(&e.snap_key, 8) || !pull(&e.bytes, 8) || !pull(&e.tick, 8) || !pull(&hlen, 8))
+        return false;
+      if (hlen > (size_t{32} << 20)) return false;
+      e.tier = tier;
+      e.hist.resize(static_cast<size_t>(hlen));
+      if (hlen > 0 && !pull(e.hist.data(), static_cast<size_t>(hlen) * sizeof(int32_t))) return false;
+      total_bytes += e.bytes;
+      if (e.tick > max_tick) max_tick = e.tick;
+      loaded.push_back(std::move(e));
+    }
+    if (off != buf.size() - 4) return false;
+    ent_ = std::move(loaded);
+    bytes_ = total_bytes;
+    tick_ = max_tick;
+    trim();
+    return true;
+  }
+
  private:
+  static uint32_t crc32_ieee(const uint8_t *p, size_t n) {
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+      c ^= p[i];
+      for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xedb88320u & (~(c & 1u) + 1u));
+    }
+    return ~c;
+  }
   void trim() {
     while (max_ > 0 && ent_.size() > max_) {
       size_t victim = 0;

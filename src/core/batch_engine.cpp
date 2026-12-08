@@ -147,15 +147,36 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   // Tier-2 spill: only with a directory named and a model that has the store open. Off, nothing below runs.
   spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
   spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
-  if (spill_on_)
+  if (spill_on_) {
     std::fprintf(stderr, "engine: Tier-2 KV spill on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
                  cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
+    const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+    if (spill_idx_.load_index(idx_path, static_cast<uint64_t>(m_.vocab()))) {
+      spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+        return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
+      });
+      spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+      for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
+      if (spill_idx_.size() > 0) {
+        std::fprintf(stderr, "engine: Tier-2 KV spill restored %zu persistent sequence(s) from %s\n", spill_idx_.size(),
+                     idx_path.c_str());
+        stats_.spill_bytes = m_.spill_disk_bytes();
+      }
+    }
+  }
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
 }
 
 BatchEngine::~BatchEngine() {
   stop();
+  // Flush parked slots to Tier-2 NVMe before freeing their snapshots so active sessions survive restarts.
+  if (spill_on_) {
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s)
+      if (!pc_[static_cast<size_t>(s)].hist.empty() && !pc_[static_cast<size_t>(s)].snaps.empty())
+        pc_tier2_write(s, pc_[static_cast<size_t>(s)].hist);
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
+  }
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -1745,6 +1766,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
+  spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
@@ -1771,16 +1793,19 @@ bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
   if (kv_key != 0 && snap_key != 0 && !m_.spill_has(snap_key)) {
     spill_idx_.erase(entry);
     m_.spill_drop(kv_key, snap_key);
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
     return false;
   }
   if (kv_key != 0 && !m_.kv_restore(dst, kv_key, kv_tokens)) {
     spill_idx_.erase(entry);  // the bytes are gone (the cap took the record): cold prefill
     m_.spill_drop(kv_key, snap_key);  // the dead record's files no longer leak against the cap
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
     return false;
   }
   if (!m_.snap_restore_disk(dst, snap_key)) {
     spill_idx_.erase(entry);
     m_.spill_drop(kv_key, snap_key);
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
     return false;
   }
   m_.spill_drop(kv_key, snap_key);  // the bytes live on the slot now: the room they took comes back to the cap
@@ -1793,6 +1818,7 @@ bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
     ++pc_count_;
   }
   spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
+  spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
   stats_.spill_restores++;
