@@ -204,6 +204,18 @@ numbers.
   `XEN_OTHER_CONTAINERS_OK=1` skips it. The launcher's own check (`tools/launch`) is unchanged.
   The check is `xen_gpu_containers` in the new `scripts/container-check.sh`. `start-server.sh` also refuses an
   `XEN_UNCOMPRESSED` other than `peer`, `all` or `none` before launch (the engine does the same, later and less friendly).
+- Structured output: a JSON schema's string `pattern` is supported instead of answering 400 (`src/text/json_regex.cpp`:
+  the ECMA-262 subset without lookaround, backreferences or `\b`, compiled to a byte DFA over the decoded value; ^ / $
+  only at the ends of top-level alternatives). It also applies to a `tool_choice` named / required tool's parameters,
+  where agents such as omp put patterns. A schema the grammar cannot express under `tool_choice` now answers 400 with
+  `param` `tool_choice` instead of `response_format`. Compiling is bounded: a pattern's DFA states keep only the NFA
+  states with byte edges (and the end), the unanchored ends share one loop, a state that has matched with nothing
+  required after it is one state, and a schema's patterns share a work budget (~0.4 s), with at most 128 different
+  patterns of up to 4096 bytes (const / enum patterns count). The server compiles a schema outside its lock and caches
+  refusals as it caches grammars. With `minLength` / `maxLength`, a patterned string only takes bytes that still leave
+  a match of an allowed length; `\` and `\u` are offered only where an escape can continue (not mid-UTF-8, not after
+  the last character a pattern takes). A `pattern` next to `anyOf` / `oneOf` / `allOf` applies to their string
+  branches; next to `$ref`, or with a different pattern in a branch, it answers 400 (it is never ignored).
 - `scripts/oneapi-env.sh`: a component-layout oneAPI with neither the umbrella folder nor `setvars.sh` is found through
   `compiler/2026.2*` / `compiler/latest` (and `dnnl/...`).
 
