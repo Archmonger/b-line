@@ -66,7 +66,7 @@ bool g_pf_moe_a8 = false;  // (user): W4A16 only by default
 bool g_pf_moe_fast = false;
 // --pf-dense-a8 0|1|2 (2 = per row): ModelOptions:prefill_dense_a8 (+ _row) for every model command.
 int g_pf_dense_a8 = 0;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC on W8A16
-// --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
+// --pf-wire / --dec-wire / --dec-moe-wire fp32|bf16: qwen38 ModelOptions wire switches for every qwen38 model command.
 bool g_q38_pf_wire_bf16 = false;
 bool g_q38_dec_wire_bf16 = false;  // --dec-wire bf16 (ModelOptions::decode_wire_bf16)
 bool g_q38_dec_moe_wire_bf16 = false;  // --dec-moe-wire bf16 (ModelOptions::decode_moe_wire_bf16; env XEN_MOE_WIRE_BF16 too)

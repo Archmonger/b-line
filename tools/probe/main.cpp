@@ -1882,8 +1882,10 @@ int main(int argc, char **argv) {
     else if (a == "--pf-moe-fast") g_pf_moe_fast = v != 0;
     else if (a == "--pf-dense-a8") g_pf_dense_a8 = static_cast<int>(v);
     else if (a == "--pf-wire") g_q38_pf_wire_bf16 = std::string(val) == "bf16";
-    else if (a == "--dec-wire") g_q38_dec_wire_bf16 = std::string(val) == "bf16";
-    else if (a == "--dec-moe-wire") {  // (any other value, e.g. 1 / on, would leave the KL gate on fp32 silently)
+    else if (a == "--dec-wire") {
+      if (std::string(val) != "bf16" && std::string(val) != "fp32") throw std::invalid_argument("--dec-wire fp32|bf16");
+      g_q38_dec_wire_bf16 = std::string(val) == "bf16";
+    } else if (a == "--dec-moe-wire") {
       if (std::string(val) != "bf16" && std::string(val) != "fp32") throw std::invalid_argument("--dec-moe-wire fp32|bf16");
       g_q38_dec_moe_wire_bf16 = std::string(val) == "bf16";
     }
