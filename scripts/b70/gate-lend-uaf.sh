@@ -175,7 +175,7 @@ gate_snap_evict() {
   kernel_fault_snapshot "$before"
   XEN_UNCOMPRESSED=all \
     start_gate_server "$log" \
-    --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
+    --context 262144 --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
     --prefix-cache 1 --prefix-cache-gib 0.5 --slots 16
   wait_health_200 300 "$log"
   run_py_workload "$ROUNDS" <<'PY'
@@ -274,7 +274,7 @@ gate_health_ready() {
   local log_a="$OUT_DIR/health-ready-nowarm.server.log" rec_a="$OUT_DIR/health-ready-nowarm.rec"
   XEN_UNCOMPRESSED=all \
     start_gate_server "$log_a" \
-    --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
+    --context 262144 --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
     --prefix-cache 1 --prefix-cache-gib 2 --slots 16 --warmup 0
   wait_health_200 300 "$log_a" "$rec_a"
   echo "  health-ready (warmup=0) probe: $(tr '\n' ' ' <"$rec_a")"
@@ -315,7 +315,7 @@ PY
   local log_b="$OUT_DIR/health-ready-warm.server.log" rec_b="$OUT_DIR/health-ready-warm.rec"
   XEN_UNCOMPRESSED=all \
     start_gate_server "$log_b" \
-    --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
+    --context 262144 --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
     --prefix-cache 1 --prefix-cache-gib 2 --slots 16 --warmup 1
   wait_health_200 300 "$log_b" "$rec_b"
   echo "  health-ready (warmup=1) probe: $(tr '\n' ' ' <"$rec_b")"
@@ -360,7 +360,7 @@ gate_uaf_abort() {
   fi
   MALLOC_PERTURB_=170 MALLOC_MMAP_THRESHOLD_=4096 XEN_UNCOMPRESSED=all \
     start_gate_server "$log" \
-    --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
+    --context 262144 --kv-pool-tokens 262144 --kv-lend off --expert-exchange off \
     --prefix-cache 1 --prefix-cache-gib 2 --slots 16 "${mtp_flags[@]}"
   wait_health_200 300 "$log"
 
@@ -483,7 +483,7 @@ gate_kv_lend_warmup() {
   local base_log="$OUT_DIR/kv-lend-warmup.baseline.log" base_out="$OUT_DIR/kv-lend-warmup.baseline.txt"
   XEN_UNCOMPRESSED=all XEN_PLE_RESIDENT=1 \
     start_gate_server "$base_log" \
-    --kv-pool-tokens 262144 --kv-lend off --expert-exchange off
+    --context 262144 --kv-pool-tokens 262144 --kv-lend off --expert-exchange off
   wait_health_200 300 "$base_log"
   run_py_workload "$base_out" <<'PY'
 import http.client, json, sys
