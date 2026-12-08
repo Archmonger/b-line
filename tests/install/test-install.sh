@@ -671,8 +671,10 @@ CARD_DEV_ID=0xe211 machine b60_1 1
 inst --dry-run --port $BP
 chk "1x B60 dry-run: exit 0, accepted as Arc Pro B60 (24 GB), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc Pro B60 (24 GB)' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 chk "1x B60 dry-run: plain note (smaller KV pool, fewer hot experts) and measured speeds (201 / 273 / 332)" bash -c "grep -q 'smaller KV pool' <<<\"\$1\" && grep -q 'fewer hot experts' <<<\"\$1\" && grep -q '1x B60 201 tok/s' <<<\"\$1\" && grep -q '2x B60 332 tok/s' <<<\"\$1\" && grep -q '1 user 201 tok/s; 16 users together 273 tok/s' <<<\"\$1\" && grep -q 'serve-1card.sh --api-key-file KEY' <<<\"\$1\"" _ "$OUT"
+chk "1x B60 dry-run: warns and names the 24 GB preset" bash -c "grep -q 'Arc Pro B60 (24 GB) found' <<<\"\$1\" && grep -q 'XEN_CONTEXT=131072, XEN_SLOTS=4, XEN_KV_POOL_TOKENS=262144, XEN_RESERVE=1.6, XEN_VISION=0' <<<\"\$1\"" _ "$OUT"
 inst --yes --port $((BP+130))
 chk "1x B60 real run: serves with serve-1card CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+130)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "1x B60 real run: copies.env holds the 24 GB preset" bash -c "grep -qx 'XEN_CONTEXT=131072' '$D/home/.bline/copies.env' && grep -qx 'XEN_SLOTS=4' '$D/home/.bline/copies.env' && grep -qx 'XEN_KV_POOL_TOKENS=262144' '$D/home/.bline/copies.env' && grep -qx 'XEN_RESERVE=1.6' '$D/home/.bline/copies.env' && grep -qx 'XEN_VISION=0' '$D/home/.bline/copies.env'"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 
 CARD_DEV_ID=0xe211 machine b60_2 2

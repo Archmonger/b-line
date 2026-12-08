@@ -534,7 +534,9 @@ N_B70=0 N_B65=0 N_B60=0
 for ((i = 0; i < USE_CARDS; i++)); do
   case ${CARD_DEV[$i]} in e223) N_B70=$((N_B70+1)) ;; e222) N_B65=$((N_B65+1)) ;; e211) N_B60=$((N_B60+1)) ;; esac
 done
+B60_PRESET="XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0"   # 24 GB preset (issue #6)
 if [ "$N_B60" -gt 0 ]; then
+  warn "Arc Pro B60 (24 GB) found: it works (testers measured it) but is less tried than the B70. A smaller 24 GB preset is used: ${B60_PRESET// /, }. Edit $BLINE_HOME/copies.env to change it."
   info "Arc Pro B60 (24 GB): smaller KV pool than a 32 GB card, and fewer hot experts fit on a 1-card copy (on 2 cards all 4-bit experts fit). Measured 4-bit speeds (tester reports): 1x B60 201 tok/s 1 user (273 total at 16), 2x B60 332 tok/s 1 user."
 fi
 if [ "$N_B65" -gt 0 ]; then
@@ -1127,6 +1129,7 @@ probe_map
 layout_summary
 spill_arg() { [ "$SPILL" = off ] || echo " --kv-spill-dir $BLINE_HOME/spill/$1 --kv-spill-gib $SPILL"; }
 if [ $DRY = 1 ]; then
+  [ "$N_B60" -eq 0 ] || plan "24 GB preset in $BLINE_HOME/copies.env (only if the file does not exist yet): ${B60_PRESET// /, }"
   plan "write $BLINE_HOME/layout and start: $CTL start  (a small supervisor in the background; restarts a copy that dies)"
   for i in "${!LAY_NAME[@]}"; do
     case ${LAY_CARDS[$i]} in
@@ -1144,6 +1147,11 @@ else
     info "kept your $envfile as $envfile.before-bline (the serve scripts rewrite it; --uninstall puts it back)"
   elif [ ! -e "$envfile" ]; then added file "$envfile"; fi
   mkhome; mkdir -p "$BLINE_HOME/logs" "$BLINE_HOME/run"
+  # 24 GB cards: seed copies.env with the smaller preset, once (a file you already have, or edited, is never touched)
+  if [ "$N_B60" -gt 0 ] && [ ! -e "$BLINE_HOME/copies.env" ]; then
+    ( umask 077; printf '# 24 GB (Arc Pro B60) preset written by install.sh; edit freely, it is not rewritten\n'; for kv in $B60_PRESET; do printf '%s\n' "$kv"; done ) > "$BLINE_HOME/copies.env"
+    ok "24 GB preset written to $BLINE_HOME/copies.env (${B60_PRESET// /, })"
+  fi
   write_layout
   if sup_running && cmp -s "$BLINE_HOME/layout.new" "$BLINE_HOME/layout" && BLINE_HOME=$BLINE_HOME "$CTL" status >/dev/null 2>&1; then
     rm -f "$BLINE_HOME/layout.new"
