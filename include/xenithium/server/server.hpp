@@ -107,9 +107,10 @@ struct Config {
   RepetitionSpec repetition;
   // the q38 markup guard (text::ChatOptions::spans + guard + Tokenizer::encode_guarded), the Qwen3.8 prompt path: added-token
   // text inside request data is ordinary text; prompts whose data holds none get the same ids as without it. Off (the
-  // default here) = the span encoder of the format's own reference (Qwen4: Tokenizer::encode_spans). tools/server/main.cpp
-  // turns it on for qwen38 unless --markup-guard 0 / XEN_MARKUP_GUARD=0.
-  bool markup_guard = false;
+  // default) = the format's flat or span encoding. A format that is span-native (Qwen4: ChatFormat::native_spans) always
+  // keeps its own span encoder, whatever this says; tools/server/main.cpp sets it only for arch qwen38 (--markup-guard 0 /
+  // XEN_MARKUP_GUARD=0 turn it off there).
+  bool markup_guard = true;
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;

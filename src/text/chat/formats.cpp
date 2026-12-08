@@ -217,6 +217,7 @@ class Glm47Chat final : public text::ChatFormat {
 class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
+  bool native_spans() const override { return tpl_ == ChatTemplate::qwen4; }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
@@ -442,6 +443,7 @@ class JinjaChat final : public text::ChatFormat {
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
   void finish_content(std::string &content, bool tool_markup) const override { base_->finish_content(content, tool_markup); }
   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
+  bool native_spans() const override { return base_->native_spans(); }
   const Value *effort_alias(const Value *e, Value &store) const override { return base_->effort_alias(e, store); }
   const Value *effort_for(const text::ChatOptions &opt, Value &store) const override { return base_->effort_for(opt, store); }
 

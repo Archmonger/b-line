@@ -93,6 +93,9 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
+  // The format reports its own reference tokenization's spans (Qwen4: encoding_qwen4.py's segments) whatever the markup guard
+  // says: the server then tokenizes with Tokenizer::encode_spans and never with the Qwen3.8 guard path.
+  virtual bool native_spans() const { return false; }
   // The reasoning effort the template sees for the request's (nullptr = unset): the format's aliases resolved (Qwen4:
   // none -> off, minimal -> low, medium -> high, max / ultra -> xhigh), else the value itself. `store` may hold the
   // result.

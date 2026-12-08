@@ -1533,10 +1533,11 @@ struct Server::Impl final : core::EventSink {
       // marks them through opt.guard) and added tokens are matched only outside them, merged across span edges as the flat
       // HF tokenization would, so a prompt without added-token text in its data gets the flat ids.
       std::vector<text::TextSpan> spans;
+      const bool guard_on = cfg.markup_guard && !chat_fmt->native_spans();  // a span-native format (Qwen4) keeps its own encoder
       opt.spans = &spans;
-      if (cfg.markup_guard) opt.guard = &guard_texts;
+      if (guard_on) opt.guard = &guard_texts;
       if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
-      prompt = cfg.markup_guard ? tok.encode_guarded(rendered, spans) : tok.encode_spans(rendered, spans);
+      prompt = guard_on ? tok.encode_guarded(rendered, spans) : tok.encode_spans(rendered, spans);
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
@@ -1579,7 +1580,7 @@ struct Server::Impl final : core::EventSink {
           return n;
         };
         auto [found, vfound] = count_placeholders();
-        if ((!cfg.markup_guard || spans.empty()) && (found > imgs.size() || vfound > vids.size())) {  // the text quotes a placeholder: read those as text
+        if ((!guard_on || spans.empty()) && (found > imgs.size() || vfound > vids.size())) {  // the text quotes a placeholder: read those as text
           const int32_t placeholder_ids[] = {pad, vpad};
           text::ChatOptions opt_plain = opt;  // re-render without markup-guard spans/markers
           opt_plain.spans = nullptr;
