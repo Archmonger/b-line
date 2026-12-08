@@ -159,8 +159,8 @@ scripts/launch.sh
 <summary><b>Docker</b></summary>
 
 ```bash
-docker compose build
-docker compose up -d server
+scripts/docker.sh build
+scripts/docker.sh up -d server
 ```
 
 </details>
