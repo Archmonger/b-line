@@ -12,6 +12,8 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "comm/mailbox_esimd.hpp"
+
 namespace xenithium::kernels {
 namespace {
 
@@ -37,17 +39,19 @@ class PickChunks;
 template <bool WIRE>
 class PickMerge;
 
-// One ESIMD work-item per row. The wire words cross PCIe and the receiving card's caches are
-// not coherent with peer writes (a cached load can return a stale key), so every mailbox access
-// is an uncached L1/L3 load or store, with a fence inside the spin so the load is not hoisted.
+// One ESIMD work-item per row (capped at 64 threads/work-group for Xe2 ESIMD; 128-row steps run 2 rows/thread).
+// The wire words cross PCIe and the receiving card's caches are not coherent with peer writes (a cached load can return
+// a stale key), so every mailbox access is an uncached L1/L3 load or store, with a fence inside the spin so the load
+// is not hoisted.
 template <bool WIRE>
 sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, PickWire w, int32_t *tokens) {
   namespace esimd = sycl::ext::intel::esimd;
-  return q.parallel_for<PickMerge<WIRE>>(sycl::nd_range<1>(kPickMaxRows, kPickMaxRows), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_local_id(0));
+  constexpr int kMergeGroup = kStepRows64;
+  return q.parallel_for<PickMerge<WIRE>>(sycl::nd_range<1>(kMergeGroup, kMergeGroup), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int lid = static_cast<int>(it.get_local_id(0));
     int parity = 0;
     if constexpr (WIRE) parity = w.step[0] & 1;
-    if (r < rows) {
+    for (int r = lid; r < rows; r += kMergeGroup) {
       uint64_t best = 0;
       for (int c0 = 0; c0 < chunks; c0 += 8) {
         uint64_t v[8];
@@ -60,21 +64,24 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
         constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                               esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<8>};
         // one hop: store best into the peer's region, spin on this card's, keep the max; on four cards a second hop
-        // with card ^ 2 (its own region)
-        auto hop = [&](uint32_t *peer, size_t region) SYCL_ESIMD_FUNCTION {
+        // with card ^ 2 (its own region). When w.hop1_inbox is set (hybrid intra-RC topo), hop 1 exchanges through
+        // local VRAM with zero backoff while hop 2 stays in host-pinned w.inbox / w.peer2_inbox.
+        auto hop = [&](uint32_t *own_in, uint32_t *peer, size_t region, uint32_t backoff) SYCL_ESIMD_FUNCTION {
           const size_t slot = region + (static_cast<size_t>(parity) * kPickMaxRows + r) * 2;
           esimd::simd<uint32_t, 2> mine;
           mine[0] = static_cast<uint32_t>(best >> 32);
           mine[1] = static_cast<uint32_t>(best);
           esimd::block_store<uint32_t, 2>(peer + slot, mine, uc);
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-          esimd::simd<uint32_t, 2> got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
+          esimd::simd<uint32_t, 2> got = esimd::block_load<uint32_t, 2>(own_in + slot, uc);
           bool ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
+            uint32_t delay = 0;
             while (!ok) {
+              mail::spin_pause(delay, backoff);
               esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-              got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
+              got = esimd::block_load<uint32_t, 2>(own_in + slot, uc);
               ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
               if (!ok && esimd::rdtsc() - t0 > w.wait_cycles) break;
             }
@@ -82,19 +89,20 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
           if (ok) {
             const uint64_t other = (static_cast<uint64_t>(static_cast<uint32_t>(got[0])) << 32) | static_cast<uint32_t>(got[1]);
             best = other > best ? other : best;
-            esimd::block_store<uint32_t, 2>(w.inbox + slot, esimd::simd<uint32_t, 2>(kMailEmpty), uc);
+            esimd::block_store<uint32_t, 2>(own_in + slot, esimd::simd<uint32_t, 2>(kMailEmpty), uc);
           } else {
             w.error[0] = 1u;  // every writer stores the same value
           }
         };
-        hop(w.peer_inbox, 0);
-        if (w.peer2_inbox) hop(w.peer2_inbox, kPickWireWords);
+        uint32_t *const h1_in = w.hop1_inbox ? w.hop1_inbox : w.inbox;
+        hop(h1_in, w.peer_inbox, 0, w.hop1_inbox ? 0u : w.spin_backoff);
+        if (w.peer2_inbox) hop(w.inbox, w.peer2_inbox, kPickWireWords, w.spin_backoff);
       }
       tokens[r] = static_cast<int32_t>(0xFFFFFFFEu - static_cast<uint32_t>(best));
     }
     if constexpr (WIRE) {
       esimd::barrier();
-      if (r == 0) w.step[0] = w.step[0] + 1;
+      if (lid == 0) w.step[0] = w.step[0] + 1;
     }
   });
 }

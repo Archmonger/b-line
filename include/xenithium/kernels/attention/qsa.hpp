@@ -198,6 +198,7 @@ struct QsaPairMail {
   uint32_t *error = nullptr;       // device word, 1 after a timed-out wait
   uint64_t wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz (a prefill call's partner may still be selecting)
   int rows_max = 0;                // rows per parity
+  uint32_t spin_backoff = 0;       // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t qsa_pair_words(int rows_max, int hq);
 size_t qsa_pair_floats(int rows_max, int hq);  // QsaScratch::pend

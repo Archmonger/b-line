@@ -1219,12 +1219,13 @@ sycl::event pair_combine(sycl::queue &q, const QsaShape &s, int rows, int ldy, c
   const int hq = s.hq(), side = s.kv_side(), rmax = pm.rows_max;
   uint32_t *inbox = pm.inbox, *error = pm.error;
   const uint64_t wait = pm.wait_cycles;
+  const uint32_t backoff = pm.spin_backoff;
   return q.parallel_for<QsaPairCombineK>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(hq)}, {1, static_cast<size_t>(hq)}),
                                          [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_group(0)), h = static_cast<int>(it.get_local_id(1));
     uint32_t *slot = inbox + pair_slot(parity, rmax, r, hq, h);
-    esimd::simd<uint32_t, kD> po = mail::mail_take_words<kD>(slot, kPairMailEmpty, wait, error, mail::kNanWord);
-    esimd::simd<uint32_t, 16> pml = mail::mail_take<16>(slot + kD, kPairMailEmpty, wait, error, mail::kNanWord);
+    esimd::simd<uint32_t, kD> po = mail::mail_take_words<kD>(slot, kPairMailEmpty, wait, error, mail::kNanWord, backoff);
+    esimd::simd<uint32_t, 16> pml = mail::mail_take<16>(slot + kD, kPairMailEmpty, wait, error, mail::kNanWord, backoff);
     const float *pd = pend + (static_cast<size_t>(r) * hq + h) * kQsaPairWords;
     const esimd::simd<float, kD> mo = esimd::block_load<float, kD>(pd);
     const esimd::simd<float, 16> mml = esimd::block_load<float, 16>(pd + kD);
@@ -1403,7 +1404,7 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_decode: rows 1..8");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_decode: rows 1.." + std::to_string(kMaxRows));
   check_heads(s, "qsa_decode");
   if (s.hidden % 64) throw std::invalid_argument("qsa_decode: hidden % 64 == 0");
   if (w.qkv.n < s.qkv_n() || w.qkv.k != s.hidden || w.idx.n < s.idx_n() || w.idx.k != s.hidden || w.o.n != s.hidden || w.o.k != s.o_k() ||
@@ -1443,7 +1444,7 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
 
 QsaEvents qsa_store(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                     const QsaStep &step, const QsaScratch &sc, int qkv_ks) {
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_store: rows 1..8");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_store: rows 1.." + std::to_string(kMaxRows));
   if (w.qkv.n < s.qkv_n() || w.qkv.k != s.hidden || w.idx.n < s.idx_n() || w.idx.k != s.hidden || !w.q_norm || !w.k_norm || !w.iq_norm || !w.ik_norm)
     throw std::invalid_argument("qsa_store: weight shapes do not match the shape");
   if (c.max_tokens % kQsaPage || c.max_tokens > kQsaMaxTokens || step.pos_bound < rows || step.pos_bound > c.max_tokens)

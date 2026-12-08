@@ -7,6 +7,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -48,6 +49,7 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
   const uint32_t *want = w.want, *word = w.word;
   uint32_t *err = w.error;
   const uint64_t cycles = w.wait_cycles;
+  const uint32_t spin_backoff = w.spin_backoff;
   const uint32_t *src = reinterpret_cast<const uint32_t *>(emb_host);
   uint32_t *dst = reinterpret_cast<uint32_t *>(emb_dev);
   return q.parallel_for<PleWaitK>(sycl::nd_range<1>(kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -63,7 +65,9 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
       bool ok = d[0] == wv;
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
+        uint32_t delay = 0;
         while (!ok) {
+          mail::spin_pause(delay, spin_backoff);
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
           d = esimd::block_load<uint32_t, 16>(word, uc64);
           ok = d[0] == wv;
@@ -84,7 +88,7 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
 PleEvents ple_decode(sycl::queue &q, const PleShape &s, int rows, const ple_bf16 *emb_host, const PleWeights &w, const PleState &st,
                      const int32_t *pos, const PleScratch &sc, ple_bf16 *res, int kv_ks, int rec_stride, int seg_rows, bool tree) {
   const int S = s.streams, H = s.hidden, C = s.width(), KV = s.kv_n();
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("ple_decode: rows must be 1..8");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("ple_decode: rows must be 1.." + std::to_string(kMaxRows));
   const int gate_n = gate_items(H);
   if (!gate_n) throw std::invalid_argument("ple_decode: no gate work-group shape for this hidden size");
   if (!w.kv.valid() || w.kv.n < KV || w.kv.k != s.emb) throw std::invalid_argument("ple_decode: kv weights do not match the shape");
