@@ -241,5 +241,13 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   `XEN_W8_ONE_CARD=1` and the `qwen4-35b-a3b-w8` preset (vision off by default, as measured) instead of refusing it,
   and prints one speed note. Before this, both refused. The 4-bit paths are unchanged (the installer's dry-run output
   for 1-8 cards is byte-identical to before).
+  Web UI (7 Dec 2026): a built-in localhost chat and status page at `/ui`. New: `scripts/bline_ui_lib.py` (the shared
+  Python 3 standard-library pieces: the Prometheus scrape and the 6 s decode-rate window, the status payload, the
+  security headers), `scripts/bline-ui.py` (the single-copy dashboard server, loopback only), the router's `/ui` and
+  `/ui/api/status` routes, and `scripts/ui/index.html` (one self-contained page: Chat, Status, Setup and Models tabs).
+  The key is typed once per tab (`sessionStorage`), sent only as a Bearer header, never in a URL or a log; `/ui` itself
+  needs no key and the status payload names the key file's path, never its content. `install.sh` gains `--no-ui` and
+  `--ui-port N`; `bline-ctl.sh` gains `logs ui`. Tests: `tests/install/test-ui.py` (offline), and `/ui`, `--no-ui` and
+  key-leak checks in `test-router.py` and `test-install.sh`.
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.
