@@ -38,6 +38,9 @@ struct ChatOptions {
   // not null = a format that knows its reference tokenization (Qwen4: encoding_qwen4.py's segments) fills the
   // rendered text's spans here (Tokenizer::encode_spans); left empty = tokenize the text flat (Tokenizer::encode).
   std::vector<TextSpan> *spans = nullptr;
+  // q38 markup guard (Qwen3.8): the added-token texts to keep as text inside request data (Tokenizer::added_texts()); the Jinja
+  // path needs it (Marker). Null = no guard (the Qwen4 span encoder path above).
+  const std::vector<std::string> *guard = nullptr;
 };
 
 // One piece of parsed output, in order.

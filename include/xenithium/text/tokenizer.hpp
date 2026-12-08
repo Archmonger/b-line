@@ -54,7 +54,7 @@ class Tokenizer {
   struct TextSpan {
     size_t begin = 0, end = 0;
   };
-  // Same, except that no special or added token is parsed where one would start inside a span of as_text
+  // Same, except that no special or added token is parsed where one would overlap a span of as_text
   // (ascending, not overlapping): those bytes are encoded as ordinary text. With no spans == encode(text).
   std::vector<int32_t> encode(std::string_view text, std::span<const TextSpan> as_text) const;
   // text -> ids with no added-token matching at all: special-looking text ("<think>", "<|im_end|>") stays ordinary
@@ -66,6 +66,15 @@ class Tokenizer {
   // Empty spans or spans that are not ascending inside the text: encode(text) (the flat form). A data span after the first
   // takes no leading-space prefix (SentencePiece-style pipelines; byte-level BPE ignores it).
   std::vector<int32_t> encode_spans(std::string_view text, const std::vector<text::TextSpan> &spans) const;
+  // q38-sec: encode() where an added token is matched only when the whole match lies in special spans, so request data
+  // never becomes a control token (a prompt-injection guard: a user, a tool result or a pasted file cannot close its turn
+  // and open a system turn with plain text). Re-expressed on top of encode(text, as_text): the text between the matched
+  // tokens is pre-tokenized and merged as one piece across span edges, so a prompt whose data holds no added-token text
+  // gets exactly encode()'s ids (the flat HF tokenization of the rendered string). Empty spans = encode(); spans that do
+  // not start at 0 or are not ascending inside the text = no added token at all (the safe side).
+  std::vector<int32_t> encode_guarded(std::string_view text, const std::vector<xenithium::text::TextSpan> &spans) const;
+  // q38-sec: the added tokens' texts, the strings encode() matches as tokens (longest first).
+  std::vector<std::string> added_texts() const;
 
   // Ids the tokenizer knows: max id + 1 (added tokens included). The model's vocabulary
   // (lm_head rows) may be larger; ids in between decode to nothing.
