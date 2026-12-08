@@ -5,7 +5,7 @@
 #   PYTHONDONTWRITEBYTECODE=1 python3 -I tests/install/test-update-core.py [WORKDIR]
 # Section 1: version, repo-clean, disk preflight, lock, snapshot. Section 2: git/tarball/rollback.
 # Section 3: engine staging, smoke test primitives.
-import hashlib, importlib.util, json, os, shutil, subprocess, sys, tempfile, time
+import hashlib, importlib.util, json, os, shutil, subprocess, sys, tarfile, tempfile, time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -140,6 +140,169 @@ check("snapshot: tarball install snapshots scripts/ and models/presets/",
       not meta2["git"] and os.path.isfile(os.path.join(snap2, "repo", "scripts", "b70", "build.sh"))
       and os.path.isfile(os.path.join(snap2, "repo", "models", "presets", "demo.env")))
 check("was_running: False without a tagged supervisor pid", LIB.was_running(home) is False)
+
+print("== section 2: git fast-forward, tarball safety, rollback")
+
+
+def io_bytes(b):
+    import io
+    return io.BytesIO(b)
+
+
+def mkremote(name, files):
+    """A bare 'origin' plus a working clone of it (real git, local file transport, no network)."""
+    seed = mkgit(os.path.join(WORK, name + "-seed"), files)
+    bare = os.path.join(WORK, name + ".git")
+    sh("git", "clone", "-q", "--bare", seed, bare)
+    clone = os.path.join(WORK, name + "-clone")
+    sh("git", "clone", "-q", bare, clone)
+    sh("git", "-C", clone, "config", "user.email", "t@t")
+    sh("git", "-C", clone, "config", "user.name", "t")
+    return bare, clone
+
+
+def head_of(path):
+    return sh("git", "-C", path, "rev-parse", "HEAD").stdout.strip()
+
+
+V1 = {"VERSION": "v1\n", "scripts/b70/build.sh": "#!/bin/sh\necho v1\n", "models/presets/demo.env": "XEN_DEMO=1\n"}
+bare, clone = mkremote("ff", V1)
+# a second clone that has not seen v2 yet: it must fast-forward once v2 is pushed
+clone2 = os.path.join(WORK, "ff-late")
+sh("git", "clone", "-q", bare, clone2)
+sh("git", "-C", clone2, "config", "user.email", "t@t")
+sh("git", "-C", clone2, "config", "user.name", "t")
+# push v2 to the bare origin, then fast-forward clone2
+with open(os.path.join(clone, "VERSION"), "w") as f:
+    f.write("v2\n")
+sh("git", "-C", clone, "add", "-A")
+sh("git", "-C", clone, "commit", "-qm", "v2")
+sh("git", "-C", clone, "push", "-q", "origin", "HEAD")
+v2sha = head_of(clone)
+LIB.apply_git_update(clone2)
+check("apply_git_update: fast-forward pull succeeds and the tree is v2",
+      head_of(clone2) == v2sha and open(os.path.join(clone2, "VERSION")).read() == "v2\n")
+check("git_ahead: zero when up to date", LIB.git_ahead(clone2) == 0)
+
+# diverged history: a refusal (exit 2), the local tree untouched
+bare_d, cloneD = mkremote("div", V1)
+with open(os.path.join(cloneD, "VERSION"), "w") as f:
+    f.write("remote-v2\n")
+sh("git", "-C", cloneD, "commit", "-aqm", "remote v2")
+sh("git", "-C", cloneD, "push", "-q", "origin", "HEAD")
+cloneB = os.path.join(WORK, "div-cloneB")
+sh("git", "clone", "-q", bare_d, cloneB)
+sh("git", "-C", cloneB, "config", "user.email", "t@t")
+sh("git", "-C", cloneB, "config", "user.name", "t")
+with open(os.path.join(cloneB, "VERSION"), "w") as f:
+    f.write("local-v2\n")
+sh("git", "-C", cloneB, "commit", "-aqm", "local v2")
+localb = head_of(cloneB)
+try:
+    LIB.apply_git_update(cloneB)
+    check("apply_git_update: diverged history refused", False)
+except LIB.UpdateError as e:
+    check("apply_git_update: diverged history refused with exit 2", e.code == LIB.EXIT_PREFLIGHT)
+check("apply_git_update: diverged refusal leaves the tree unchanged",
+      head_of(cloneB) == localb and open(os.path.join(cloneB, "VERSION")).read() == "local-v2\n")
+
+# an unreachable remote is a plain failure
+os.environ["BLINE_UPDATE_REMOTE"] = "no-such-remote"
+try:
+    LIB.apply_git_update(cloneB)
+    check("apply_git_update: bad remote fails with a message", False)
+except LIB.UpdateError as e:
+    check("apply_git_update: bad remote fails with a message", "git fetch" in str(e))
+del os.environ["BLINE_UPDATE_REMOTE"]
+
+# tarball: a good one swaps scripts/ and models/presets/ atomically; the old trees are kept as .old
+tar_src = mkgit(os.path.join(WORK, "tar-src"),
+                {"VERSION": "v2\n", "scripts/b70/build.sh": "#!/bin/sh\necho v2\n", "models/presets/demo.env": "XEN_DEMO=1-v2\n"})
+sh("git", "-C", tar_src, "archive", "--format=tar", "--prefix=bline-2.0/", "HEAD", "-o", os.path.join(WORK, "rel.tar"))
+good_sha = sha(os.path.join(WORK, "rel.tar"))
+bare_t, clone_t = mkremote("tar", V1)
+olds = LIB.apply_tarball_update(os.path.join(WORK, "rel.tar"), clone_t, good_sha)
+check("apply_tarball_update: verified tarball swaps scripts/ and models/presets/",
+      open(os.path.join(clone_t, "scripts", "b70", "build.sh")).read() == "#!/bin/sh\necho v2\n"
+      and open(os.path.join(clone_t, "models", "presets", "demo.env")).read() == "XEN_DEMO=1-v2\n"
+      and os.path.isdir(os.path.join(clone_t, "scripts.old")))
+# wrong sha, missing sha for a URL, and local-without-sha (warns, then works)
+before = open(os.path.join(clone_t, "scripts", "b70", "build.sh")).read()
+try:
+    LIB.apply_tarball_update(os.path.join(WORK, "rel.tar"), clone_t, "0" * 64)
+    check("apply_tarball_update: wrong sha256 refused", False)
+except LIB.UpdateError as e:
+    check("apply_tarball_update: wrong sha256 refused with exit 2", e.code == LIB.EXIT_PREFLIGHT)
+check("apply_tarball_update: refusal changed nothing", open(os.path.join(clone_t, "scripts", "b70", "build.sh")).read() == before)
+try:
+    LIB.apply_tarball_update("https://example.invalid/rel.tar", clone_t, None)
+    check("apply_tarball_update: URL without --tarball-sha256 refused", False)
+except LIB.UpdateError as e:
+    check("apply_tarball_update: URL without --tarball-sha256 refused with exit 2", e.code == LIB.EXIT_PREFLIGHT)
+LIB.apply_tarball_update(os.path.join(WORK, "rel.tar"), clone_t, None)
+check("apply_tarball_update: local tarball without sha warns but proceeds",
+      open(os.path.join(clone_t, "scripts", "b70", "build.sh")).read() == "#!/bin/sh\necho v2\n")
+
+# malicious members are refused before anything is extracted
+def mk_bad_tar(path, kind):
+    with tarfile.open(path, "w") as t:
+        if kind == "traversal":
+            ti = tarfile.TarInfo("../escape"); ti.size = 2
+            t.addfile(ti, io_bytes(b"x\n"))
+        elif kind == "symlink":
+            ti = tarfile.TarInfo("link"); ti.type = tarfile.SYMTYPE; ti.linkname = "/etc/passwd"
+            t.addfile(ti)
+        else:
+            ti = tarfile.TarInfo("/etc/evil"); ti.size = 1
+            t.addfile(ti, io_bytes(b"x"))
+
+
+for kind in ("traversal", "symlink", "absolute"):
+    bad = os.path.join(WORK, "bad-%s.tar" % kind)
+    mk_bad_tar(bad, kind)
+    try:
+        LIB.apply_tarball_update(bad, clone_t, None)
+        check("safe_extract_tar: %s member refused" % kind, False)
+    except LIB.UpdateError as e:
+        check("safe_extract_tar: %s member refused" % kind, e.code == LIB.EXIT_PREFLIGHT)
+
+# rollback on a git repo: HEAD, binaries and state come back byte-identically
+rrepo = mkgit(os.path.join(WORK, "rbrepo"), {"VERSION": "v1\n", "scripts/b70/build.sh": "#!/bin/sh\n"})
+rhome = os.path.join(WORK, "rbhome")
+os.makedirs(os.path.join(rhome, "run"), exist_ok=True)
+rbd = os.path.join(WORK, "rbbuild")
+os.makedirs(rbd)
+open(os.path.join(rbd, "xenithium-server"), "w").write("ENGINE-V1")
+open(os.path.join(rhome, "copies.env"), "w").write("XEN_DEMO=1\n")
+open(os.path.join(rhome, "layout"), "w").write("repo=%s\n" % rrepo)
+snap, _ = LIB.create_snapshot(rhome, rrepo, rbd, os.path.join(rhome, "layout"), False)
+bin_sha = sha(os.path.join(rbd, "xenithium-server"))
+rrepo_v1 = head_of(rrepo)
+# the "update": new commit, new binaries, changed state
+with open(os.path.join(rrepo, "VERSION"), "w") as f:
+    f.write("v2\n")
+sh("git", "-C", rrepo, "commit", "-aqm", "v2")
+open(os.path.join(rbd, "xenithium-server"), "w").write("ENGINE-V2")
+open(os.path.join(rhome, "copies.env"), "w").write("XEN_NEW=1\n")
+res = LIB.rollback(snap, rhome)
+check("rollback: ok with nothing running", res["ok"] and res["healthy"] is None and not res["errors"])
+check("rollback: HEAD restored to the old commit", head_of(rrepo) == rrepo_v1
+      and open(os.path.join(rrepo, "VERSION")).read() == "v1\n")
+check("rollback: engine binary restored byte-identically", sha(os.path.join(rbd, "xenithium-server")) == bin_sha
+      and open(os.path.join(rbd, "xenithium-server")).read() == "ENGINE-V1")
+check("rollback: state files restored", open(os.path.join(rhome, "copies.env")).read() == "XEN_DEMO=1\n")
+# rollback of a tarball install (no .git): the code trees are restored from the snapshot
+nrepo = os.path.join(WORK, "norepo")
+os.makedirs(os.path.join(nrepo, "scripts", "b70"))
+os.makedirs(os.path.join(nrepo, "models", "presets"))
+open(os.path.join(nrepo, "scripts", "b70", "build.sh"), "w").write("#!/bin/sh\nv1\n")
+open(os.path.join(nrepo, "models", "presets", "demo.env"), "w").write("XEN_DEMO=1\n")
+nsnap, _ = LIB.create_snapshot(rhome, nrepo, rbd, os.path.join(rhome, "layout"), False)
+LIB.apply_tarball_update(os.path.join(WORK, "rel.tar"), nrepo, good_sha)
+res = LIB.rollback(nsnap, rhome)
+check("rollback: tarball install restores the code trees from the snapshot",
+      res["ok"] and open(os.path.join(nrepo, "scripts", "b70", "build.sh")).read() == "#!/bin/sh\nv1\n"
+      and not os.path.exists(os.path.join(nrepo, "scripts.old")))
 
 print()
 print("%d passed, %d failed" % (PASS, FAIL))
