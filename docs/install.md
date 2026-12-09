@@ -69,7 +69,7 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
 | 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `autoround-gpu-public-q4-g128` or `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `ca440bc` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
 | 5 | bake | Skipped with the pre-baked model. Otherwise `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk (`--bits 8`: `BITS=8`, about 2 minutes, about 107 GB). It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
-| 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh`, waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
+| 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh` (with one copy it also starts the web dashboard there, unless `--no-ui`), waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
 | 7 | router + smoke test | With more than one copy, starts the router. Asks one question through it, checks that a request without the key is refused, prints the URL, the key file path and how to stop and start. | |
 
 Disk: about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter. With
@@ -286,15 +286,38 @@ port and sends requests to the copies:
 
 With one copy there is no router: the server itself listens on your port with `--api-key-file`.
 
+## Web UI
+
+The install starts a built-in localhost web chat and status page at `/ui`: `scripts/ui/index.html`, one self-contained
+document (Chat, Status, Setup and Models tabs; no external resources of any kind; it talks only to this machine).
+
+- With several copies the router serves it on your port: `http://127.0.0.1:8000/ui`.
+- With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) serves it on its own port: your
+  `--port + 1` by default, `--ui-port N` to change (1024-65000, never the copy's own port). Loopback only.
+- `--no-ui` starts no dashboard at all; with several copies the router then runs without its own `/ui` too.
+- The API key is typed once per browser tab and lives only in that tab's `sessionStorage` ("bline_api_key"); the page
+  sends it as `Authorization: Bearer` on its API calls and nowhere else: never in a URL, never in a log, never in the
+  page source. Closing the tab forgets it; the theme choice is the only thing kept. The key file itself is never served.
+- `GET /ui` needs no key (the static shell). `GET /ui/api/status` needs the key and reports each copy (decode rate,
+  requests waiting), the cards' sensors, and the key file's path, never its content.
+- `/ui` and `/ui/api/status` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a strict
+  content-security policy (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`).
+
 ## Start, stop, status
 
 ```bash
 scripts/bline-ctl.sh status        # each copy and the router: healthy / down
 scripts/bline-ctl.sh stop
 scripts/bline-ctl.sh start
-scripts/bline-ctl.sh logs [copy1|router|supervisor]
+scripts/bline-ctl.sh logs [copy1|router|ui|supervisor]
 scripts/bline-ctl.sh unit          # prints an optional systemd --user unit
+scripts/bline-ctl.sh update        # the transactional day-2 upgrade (below)
+scripts/bline-ctl.sh check-settings  # warn about saved settings that conflict (below)
+scripts/bline-ctl.sh reset-settings  # back up and reset the saved settings (below)
 ```
+
+`logs ui` follows the dashboard of a single copy (`scripts/bline-ui.py`, `logs/ui.log`); with several copies the router
+serves `/ui` itself and its request lines go to `logs/router.log`.
 
 `stop` sends SIGTERM and waits `BLINE_STOP_WAIT` seconds (default 30) before SIGKILL; with `BLINE_STOP_KILL=0` it never
 sends SIGKILL, names what still runs and exits 1.
@@ -327,10 +350,94 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
 
+## Updating B-Line (day-2 upgrades)
+
+`scripts/bline-ctl.sh update` upgrades an installed B-Line transactionally: either the stack runs
+the new version with a verified chat answer, or it runs the old version exactly as before.
+
+```bash
+scripts/bline-ctl.sh update                     # git: fetch, fast-forward, stage, swap, smoke test
+scripts/bline-ctl.sh update --check             # what would happen; changes nothing
+scripts/bline-ctl.sh update --dry-run           # the whole plan; changes nothing
+scripts/bline-ctl.sh update --yes               # no confirmation prompt (needed without a terminal)
+scripts/bline-ctl.sh update --from-tarball REL.tar --tarball-sha256=HEX
+scripts/bline-ctl.sh update --no-restart        # swap code + engine; do not touch the running servers
+scripts/bline-ctl.sh update --keep-backups 5    # keep the 5 newest backups (default 3)
+```
+
+The order is fixed: arguments, lock, free-disk check, repo-clean check, snapshot, apply, stage the
+new engine, swap, smoke test. A second `update` while one runs is refused with the running PID; a
+leftover lock file whose holder died is reclaimed. The snapshot
+(`~/.local/share/bline/backups/update-<UTC stamp>/`) holds the code, the layout, your settings and
+the engine binaries before anything changes; `backups/last-successful-update` names the snapshot a
+successful update ended with, and pruning never removes it. The tarball path verifies the sha256
+before extracting (required for a URL), refuses members with `..`, absolute paths, symlinks,
+hardlinks or device nodes, and swaps `scripts/` and `models/presets/` atomically.
+
+What the smoke test does: waits for every copy's (and the router's) `/health`, asks one question
+with the key from the key file (read into memory, never printed, never a command-line argument),
+checks the answer is not empty, and checks a keyless `/v1/models` is refused with 401.
+
+**Exit codes.**
+
+| code | meaning |
+|---|---|
+| 0 | updated and smoke-verified, or already up to date, or `--check` / `--dry-run` / `--no-restart` |
+| 1 | the update failed and rolled back cleanly (the old stack is healthy, or nothing was running) |
+| 2 | a preflight refusal (bad arguments, another update running, too little disk, uncommitted changes, a diverged history): nothing changed |
+| 3 | the update failed and rolled back, but the old stack did not come back healthy: the printed backup path and the manual steps |
+| 4 | the rollback itself hit errors: the printed backup path and the manual steps |
+
+**Rollback guarantees.** A failure while staging the engine never touches the running servers (the
+old code is rolled back and the staged copy removed; the same holds for `--no-restart`). A failure
+after the swap (a crash, a failed health wait, a failed smoke test) stops the new stack, restores
+code, engine binaries, layout and settings from the snapshot, starts the old stack again and
+verifies `/health`. `--no-restart` swaps code and engine binaries but leaves the running servers
+alone; run `scripts/bline-ctl.sh restart` to activate it.
+
+**Manual recovery** (exit 3 or 4): `scripts/bline-ctl.sh stop`, copy back what
+`backups/update-<stamp>/meta.json` lists (the folder holds the old code, layout, settings and
+engine binaries), then `scripts/bline-ctl.sh start`. The API key is never printed, logged or
+snapshotted; it stays in `~/.local/share/bline/api-key`.
+
+## Resetting saved settings
+
+`start` and `status` run a quiet check (`check-settings --quiet-ok`): it never blocks and never
+changes the exit status; when there is something to say, it says it.
+`scripts/bline-ctl.sh check-settings` shows the same report on demand (`--json` for machines).
+
+It warns (never errors) when:
+
+- a `XEN_*` key in `~/.local/share/bline/copies.env` or in a `models/*.env` file is not one this
+  version knows (the key and the file are named);
+- a model settings file exists whose preset changed since the settings were saved, or whose preset
+  hash was never recorded. A file with no preset of its own is custom: never touched, never warned.
+
+A plain commit difference with nothing conflicting is an info, not a warning, and a missing
+`settings.meta` (a first run after an upgrade) warns about nothing: it only says what it would do.
+
+`scripts/bline-ctl.sh reset-settings` fixes what the warnings name. It backs everything up first
+(`~/.local/share/bline/backups/settings-<UTC stamp>/`, with a sha256 manifest and an operations
+log, complete before any mutation), then resets `copies.env` (a commented template, mode 600) and
+the preset-backed `models/<id>*.env` files only. Custom model files, weights, the API key and the
+layout are never touched.
+
+```bash
+scripts/bline-ctl.sh reset-settings --dry-run   # what would be reset; changes nothing
+scripts/bline-ctl.sh reset-settings --yes       # back up, then reset (no confirmation prompt)
+scripts/bline-ctl.sh reset-settings --target copies   # only copies.env
+scripts/bline-ctl.sh reset-settings --restore ~/.local/share/bline/backups/settings-<stamp>
+```
+
+Without `--yes` it asks for confirmation; without a terminal that is a refusal (exit 2, re-run with
+`--yes`). `--restore` verifies the backup's sha256s before copying anything back, snapshots the
+current state first (so a wrong restore is undoable), and verifies every file after the copy.
+
 ## What it writes, what needs root
 
 Under `~/.local/share/bline` (`BLINE_HOME`, mode 700): `state`, `added.list`, `paths.conf`, `layout`, `api-key` (mode
-600, random, never printed), `copies.env`, `run/` (pid files), `logs/`, `spill/copyN/`, `experts/` (with several copies),
+600, random, never printed), `copies.env`, `settings.meta` (the commit and the preset hashes the settings checks compare
+against), `backups/` (the snapshots updates and settings resets keep), `run/` (pid files), `logs/`, `spill/copyN/`, `experts/` (with several copies),
 `clocks.saved` and `aspm.saved` (if you let it set the clocks). Outside it: `~/neo-26.44.40734.8`, `~/ze-loader-1.34.0`
 and its `.src` folder (if built), the repo's `build/`, the model folders, `models/qwen4-35b-a3b.env` in the repo (an own
 copy of yours is kept as `models/qwen4-35b-a3b.env.before-bline` first).
@@ -351,7 +458,7 @@ repository and the PPA.
 
 `scripts/install.sh --uninstall` stops the servers and removes only what `added.list` says the installer created (driver
 and loader folders, the build folder, models it downloaded or baked, also half-done ones, only with `--purge-models`, the
-repo's `models/*.env` it wrote, state, key, logs), puts back your own `models/qwen4-35b-a3b.env` (or `-w8.env`), and puts the card clocks
+repo's `models/*.env` it wrote, state, key, logs, `settings.meta`, `backups/`), puts back your own `models/qwen4-35b-a3b.env` (or `-w8.env`), and puts the card clocks
 and the PCIe power policy back. It does not remove apt packages and never touches model files you supplied with
 `--model-dir`. A `BLINE_HOME` without B-Line state is left alone. If a server does not stop (`BLINE_STOP_KILL=0`), it
 stops there and removes nothing, so `bline-ctl.sh` can still find and stop it. Try it with `--uninstall --dry-run` first.
@@ -369,6 +476,14 @@ Arc Pro B70 / B65 / B60), distributions without `dpkg-deb`, and any layout of mo
 restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
 `--pci`, busy cards and other programs with and without `--share-host`, card numbers never guessed with `--pci` /
 `--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI, and
-`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag; 1-card and 2-card Arc Pro B60 / B65 runs and memlock checks) and
-`python3 -I tests/install/test-router.py` (the router against fake backends).
+`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag; 1-card and 2-card Arc Pro B60 / B65 runs and memlock checks,
+and the web UI: `/ui` up in 1-copy and 3-copy runs, `--no-ui` skips `bline-ui.py`, `--uninstall` stops it, the key never in `/ui`,
+`/ui/api/status` or a log) and
+`python3 -I tests/install/test-router.py` (the router against fake backends, its `/ui` routes and their auth) and
+`python3 -I tests/install/test-ui.py` (the UI library, the single-copy server and the page, offline).
+The update machinery has its own host-only suites, all against fakes (a local bare git remote, a real `bline-ctl.sh`
+supervisor over fake serve scripts, failure hooks for every rollback trigger): `tests/install/test-update-core.py`
+(the primitives), `tests/install/test-settings.py` (staleness, reset, restore) and
+`tests/install/test-update-e2e.py` (the end-to-end update, rollback, preflight, lock and prune scenarios, including
+the check that the API key never reaches an output, a log or a backup).
 They run on any Linux host: no GPU, no downloads, no sudo.

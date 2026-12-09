@@ -34,6 +34,9 @@ Qwen4 also runs on one 12 GB or 16 GB Arc card (B580, Pro B50) by keeping most e
 2 x Arc Pro B70 with Intel compute-runtime 26.44.
 
 - [docs/install.md](docs/install.md): `scripts/install.sh`, one command from a fresh box to a served model (1-8 cards).
+  Day-2: `scripts/bline-ctl.sh update` upgrades transactionally (stages the new engine first, smoke-tests it, rolls
+  code, engine binaries and the running stack back on any failure); `check-settings` / `reset-settings` handle the
+  saved settings. See docs/install.md, "Updating B-Line" and "Resetting saved settings".
 - [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits (the manual path).
 - [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
   acceptance, numbers with it on and off, its licence (Apache-2.0) and download.
@@ -254,7 +257,9 @@ the container, no oneAPI on the host). Testers have also reported native runs on
 [Replications](#replications)), though that native path is reported-working only with exact install details unknown.
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
-small router. Every step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
+small router. A built-in localhost web chat and status page is served at `/ui` (the router's port with several copies,
+`--port + 1` with one copy; `--no-ui` skips it; the key is typed once per browser tab and kept only in that tab). Every
+step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
 manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New:** run end to end once on real cards (two
 of our B70s, 5 Dec 2026; results in [docs/install.md](docs/install.md)), otherwise tested with fakes. If a step fails, the
 cookbook is the proven route, and an issue with the installer's output helps.

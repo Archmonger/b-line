@@ -12,9 +12,25 @@ W=$(realpath -m "${1:?WORKDIR}"); [ -n "$W" ] && [ "$W" != / ] || exit 2; mkdir 
 cleanup() { pkill -f -- "--key-file $W/" 2>/dev/null; pkill -f -- "$W/repo/scripts/bline-" 2>/dev/null; [ ! -f "$W/busy.pid" ] || kill "$(cat "$W/busy.pid")" 2>/dev/null
   [ ! -f "$W/holders.pid" ] || kill $(cat "$W/holders.pid") 2>/dev/null; true; }
 trap cleanup EXIT INT TERM
+# only processes this test started count as "another server": a pgrep that keeps pids this test listed (holders.pid) or whose
+# environment names this WORKDIR (its own copies, tagged BLINE_TAG=$BLINE_HOME:...). A real xenithium-server of the machine or the
+# fake ones of another job running the same test are invisible to the installer and bline-ctl here.
+mkdir -p "$W/pbin"
+cat > "$W/pbin/pgrep" <<PGREP
+#!/usr/bin/env bash
+out=\$(/usr/bin/pgrep "\$@") || exit 1
+keep=""
+while IFS= read -r line; do
+  pid=\${line%% *}; [[ \$pid =~ ^[0-9]+\$ ]] || continue
+  if { [ -f "$W/holders.pid" ] && grep -qx "\$pid" "$W/holders.pid"; } || tr '\\0' '\\n' < /proc/\$pid/environ 2>/dev/null | grep -qF -- "$W/"; then keep="\$keep\$line"\$'\\n'; fi
+done <<<"\$out"
+[ -n "\$keep" ] || exit 1
+printf '%s' "\$keep"
+PGREP
+chmod +x "$W/pbin/pgrep"; export PATH="$W/pbin:$PATH"
 PASS=0 FAIL=0
 # the installer runs from a scratch copy of the repo's scripts (it writes models/*.env and reads server.env in its repo)
-RR=$W/repo; rm -rf "$RR"; mkdir -p "$RR/models"; cp -r "$REPO/scripts" "$RR/"
+RR=$W/repo; rm -rf "$RR"; mkdir -p "$RR/models"; cp -r "$REPO/scripts" "$RR/"; cp -r "$REPO/docs" "$RR/"
 chk() { local n=$1; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS+1)); echo "PASS  $n"; else FAIL=$((FAIL+1)); echo "FAIL  $n"; fi; }
 has() { grep -qF -- "$1" <<<"$OUT"; }           # OUT contains
 hasnt() { ! grep -qF -- "$1" <<<"$OUT"; }
@@ -54,13 +70,56 @@ hold() {  # hold FILE [TAG] : a process that keeps FILE open (as a program keeps
   if [ -n "${2:-}" ]; then ( export BLINE_TAG=$2; exec 3<"$1"; exec sleep 300 ) & else ( exec 3<"$1"; exec sleep 300 ) & fi
   HP=$!; echo "$HP" >> "$W/holders.pid"; for _ in $(seq 1 30); do [ -e "/proc/$HP/fd/3" ] && break; sleep 0.1; done
 }
-BP=${BLINE_TEST_PORT:-28300}
+# the test's base port: BLINE_TEST_PORT, else a random window of 200 ports that are all free on 127.0.0.1 right now (other jobs
+# on this machine run the same test; a fixed base made two runs share ports and fail in a cascade)
+free_window() { python3 -I - <<'PY'
+import random, socket
+for _ in range(200):
+    base = random.randrange(20000, 60000)
+    socks = []
+    try:
+        for p in range(base, base + 200):
+            s = socket.socket(); s.bind(("127.0.0.1", p)); socks.append(s)
+        print(base); break
+    except OSError:
+        pass
+    finally:
+        for s in socks: s.close()
+else:
+    print(28300)
+PY
+}
+BP=${BLINE_TEST_PORT:-$(free_window)}
+echo "test ports: $BP..$((BP+199))"
 
 echo "== syntax"
 for f in scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh scripts/b70/serve-qwen38.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
 if command -v shellcheck >/dev/null 2>&1; then chk "shellcheck -S error install.sh bline-ctl.sh" shellcheck -S error "$REPO/scripts/install.sh" "$REPO/scripts/bline-ctl.sh"; fi
 chk "py_compile router" python3 -I -c "import ast,sys; ast.parse(open('$REPO/scripts/bline-router.py').read())"
 chk "py_compile check-pcie-topo" python3 -I -c "import ast; ast.parse(open('$REPO/scripts/b70/check-pcie-topo.py').read())"
+for f in scripts/bline-update.py scripts/bline_update_lib.py scripts/bline_settings.py; do chk "python parses $f" python3 -I -c "import ast; ast.parse(open('$REPO/$f').read())"; done
+
+echo "== update/settings wiring (bline-ctl.sh dispatch, guards, refusals) =="
+W0=$W/wire; rm -rf "$W0"; mkdir -p "$W0"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" check-settings 2>&1); RC=$?
+chk "check-settings works without a layout (the repo is the script's folder) and says there is no settings.meta" \
+  bash -c "[ $RC = 0 ] && grep -q 'no settings.meta' <<<\"\$1\"" _ "$OUT"
+OUT=$(BLINE_HOME="$W0" BLINE_FAKE_DISK_GB=500 "$RR/scripts/bline-ctl.sh" update --yes 2>&1); RC=$?
+chk "update on a folder that is not a git checkout refuses with exit 2, nothing changed" \
+  bash -c "[ $RC = 2 ] && grep -q 'no upstream branch' <<<\"\$1\"" _ "$OUT"
+printf 'repo=%s\nscripts=%s\nmodel=x\ndrafter=\nkeyfile=%s\nhost=127.0.0.1\ncopy_host=127.0.0.1\nport=1\nspill_gib=off\nshare_host=0\nbuild=%s\n' "$RR" "$RR/scripts" "$W0/api-key" "$W0/build" > "$W0/layout"
+: > "$W0/api-key"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" badcmd 2>&1); RC=$?
+chk "bline-ctl.sh usage names update, check-settings and reset-settings" \
+  bash -c "[ $RC = 2 ] && grep -q 'update|check-settings|reset-settings' <<<\"\$1\"" _ "$OUT"
+mv "$RR/scripts/bline-update.py" "$W0/bu-moved"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" status 2>&1); RC=$?
+mv "$W0/bu-moved" "$RR/scripts/bline-update.py"
+chk "status still works when bline-update.py is missing (the settings hook is guarded; no python error)" \
+  bash -c "[ $RC != 2 ] && ! grep -q Traceback <<<\"\$1\"" _ "$OUT"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" status 2>&1); RC=$?
+chk "status still works with bline-update.py back (the hook runs, silent when clean)" \
+  bash -c "[ $RC != 2 ] && ! grep -q Traceback <<<\"\$1\" && ! grep -q 'not a setting this version knows' <<<\"\$1\"" _ "$OUT"
 
 echo "== dry-run plans (nothing may be written)"
 for n in 1 2 3 5 8; do
@@ -158,6 +217,10 @@ chk "first run fails in the build step and says how to resume" bash -c "[ $RC !=
 chk "driver was fetched once before the failure" test "$(calls get-neo)" = 1
 inst --yes --port $((BP+10)); echo "$OUT" > "$W/e2e-run2.txt"
 chk "second run completes" test $RC = 0
+chk "install writes settings.meta (a fresh install starts clean)" test -f "$D/home/.bline/settings.meta"
+SOUT=$(BLINE_HOME="$D/home/.bline" "$RR/scripts/bline-ctl.sh" status 2>&1) || true
+chk "bline-ctl.sh status after a fresh install: clean, no stale-settings warnings" \
+  bash -c "! grep -qE 'not a setting this version knows|no recorded hash|changed since' <<<\"\$1\"" _ "$SOUT"
 chk "resume: driver not fetched again" test "$(calls get-neo)" = 1
 chk "resume: 'driver already unpacked' shown" has "driver already unpacked"
 chk "build ran twice in all (failed once, then ok)" test "$(calls build)" = 2
@@ -196,6 +259,18 @@ chk "copy2 is down after kill" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+
 for _ in $(seq 1 15); do curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health >/dev/null 2>&1 && break; sleep 1; done
 chk "supervisor restarted copy2" curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health
 chk "router still answers after the restart" bash -c "curl -fsS -m 5 -H @'$A' http://127.0.0.1:$((BP+10))/v1/models"
+
+# --- the web UI, router-served: several copies here, so /ui lives on the router's own port ---
+for _ in $(seq 1 20); do curl -s -m 5 -H @"$A" -o "$W/e2e-ui.json" "http://127.0.0.1:$((BP+10))/ui/api/status" 2>/dev/null && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if len(d.get("copies",[]))==2 and all(c.get("up") for c in d["copies"]) else 1)' "$W/e2e-ui.json" 2>/dev/null && break; sleep 1; done
+chk "router /ui serves the dashboard shell: 200, the title, the security headers" bash -c "curl -s -m 5 -D '$W/e2e-ui.head' -o '$W/e2e-ui.body' 'http://127.0.0.1:$((BP+10))/ui' && head -1 '$W/e2e-ui.head' | grep -qE '^HTTP/[0-9.]+ 200' && grep -q '<title>B-Line' '$W/e2e-ui.body' && grep -qi '^content-security-policy:' '$W/e2e-ui.head' && grep -qi '^x-content-type-options: nosniff' '$W/e2e-ui.head' && grep -qi '^cache-control: no-store' '$W/e2e-ui.head'"
+chk "router /ui/api/status without the key: 401 with a Bearer challenge" bash -c "code=\$(curl -s -m 5 -D '$W/e2e-ui401.head' -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+10))/ui/api/status'); [ \$code = 401 ] && grep -qi '^www-authenticate: bearer' '$W/e2e-ui401.head'"
+chk "router /ui/api/status with the key: schema 1, mode router, copy1 and copy2 up" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"schema_version\"]==1 and d[\"mode\"]==\"router\" and {x[\"name\"]:x[\"up\"] for x in d[\"copies\"]}=={\"copy1\":True,\"copy2\":True} else 1)' '$W/e2e-ui.json'"
+chk "router /ui/api/status: names the key file and the api base, never the key itself" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"key_file_path\"]==sys.argv[2] and d[\"api_base_url\"]==\"http://127.0.0.1:%s/v1\" % sys.argv[3] else 1)' '$W/e2e-ui.json' '$K' $((BP+10))"
+chk "the /ui shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/e2e-ui.body' && ! grep -qF \"\$(cat '$K')\" '$W/e2e-ui.json'"
+chk "the multi-copy layout: router line, no ui port, no UI process" bash -c "grep -q '^router $((BP+10))$' '$D/home/.bline/layout' && ! grep -q '^ui_port=' '$D/home/.bline/layout' && [ ! -e '$D/home/.bline/run/ui.pid' ]"
+chk "the finished run says where the web UI is (the router's port)" has "Web UI  http://127.0.0.1:$((BP+10))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
+chk "the logs hint lists ui only when a UI process exists (none here)" hasnt '|ui|'
+
 # a copy that dies right at its start: retried after a growing pause, not in a tight loop
 touch "$D/crash"; pid=$(cat "$D/home/.bline/run/copy2.pid"); kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid"
 for _ in $(seq 1 10); do grep -q 'copy2 is down (died within' "$D/home/.bline/logs/supervisor.log" && break; sleep 1; done
@@ -226,6 +301,26 @@ inst --uninstall --yes
 chk "uninstall: servers stopped (router, both copies, supervisor)" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+10))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+11))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health && (! kill -0 $sup 2>/dev/null || grep -q '^State:[[:space:]]*Z' /proc/$sup/status 2>/dev/null)"
 chk "uninstall: added driver folder, build dir, state, key removed" bash -c "[ ! -e '$D/home/neo-26.44.40734.8' ] && [ ! -e '$D/build' ] && [ ! -e '$D/home/.bline' ]"
 chk "uninstall: model files kept (baked, source, drafter)" bash -c "[ -f '$D/home/models/qwen4-35b-a3b-w4/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]"
+
+echo "== the web UI: a single copy gets its own port; --no-ui starts none; uninstall stops it"
+machine ui1 1; K=$D/home/.bline/api-key; inst --yes --port $((BP+140))
+chk "single copy: the run completes" bash -c "[ $RC = 0 ]"
+chk "single copy: the summary points at its own UI port" has "Web UI  http://127.0.0.1:$((BP+141))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
+chk "single copy: the layout records ui_port and no router line" bash -c "grep -q '^ui_port=$((BP+141))$' '$D/home/.bline/layout' && ! grep -q '^router ' '$D/home/.bline/layout'"
+chk "single copy: the logs hint lists ui" has '|ui|'
+A2=$(authfile)
+code=000; for _ in $(seq 1 30); do code=$(curl -s -m 3 -o "$W/ui1.body" -w '%{http_code}' "http://127.0.0.1:$((BP+141))/ui"); [ "$code" = 200 ] && break; sleep 1; done
+chk "single copy: /ui answers on its own port (200, the title)" bash -c "[ $code = 200 ] && grep -q '<title>B-Line' '$W/ui1.body'"
+chk "single copy: /ui/api/status is 401 without the key, 200 with it, mode single" bash -c "[ \$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+141))/ui/api/status') = 401 ] && [ \$(curl -s -m 5 -H @'$A2' -o '$W/ui1.json' -w '%{http_code}' 'http://127.0.0.1:$((BP+141))/ui/api/status') = 200 ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))[\"mode\"]==\"single\" else 1)' '$W/ui1.json'"
+chk "single copy: the supervisor runs the UI (pid file, log line, ui.log)" bash -c "[ -s '$D/home/.bline/run/ui.pid' ] && kill -0 \$(cat '$D/home/.bline/run/ui.pid') 2>/dev/null && grep -q 'started ui (port' '$D/home/.bline/logs/supervisor.log' && [ -e '$D/home/.bline/logs/ui.log' ]"
+chk "single copy: ctl status points at the dashboard" bash -c "env BLINE_HOME='$D/home/.bline' BLINE_TICK=1 BLINE_STAGGER=0 '$RR/scripts/bline-ctl.sh' status | grep -q 'the web dashboard: http://127.0.0.1:$((BP+141))/ui (loopback only)'"
+chk "single copy: the UI shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/ui1.body' && ! grep -qF \"\$(cat '$K')\" '$W/ui1.json'"
+inst --uninstall --yes
+chk "uninstall stops the UI too: its port closes and .bline is gone" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+141))/ui' && [ ! -e '$D/home/.bline' ]"
+machine uino 1; inst --yes --port $((BP+142)) --no-ui
+chk "--no-ui single copy: RC 0, the copy serves, no UI process, no ui_port and no no_ui line" bash -c "[ $RC = 0 ] && curl -fsS -m 5 'http://127.0.0.1:$((BP+142))/health' >/dev/null && [ ! -e '$D/home/.bline/run/ui.pid' ] && ! grep -q '^ui_port=' '$D/home/.bline/layout' && ! grep -q '^no_ui=1' '$D/home/.bline/layout'"
+chk "--no-ui: nothing listens where a UI would be" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+143))/ui'"
+chk "--no-ui: neither the summary nor the logs hint mention the web UI" bash -c "! grep -qF 'Web UI' <<<\"\$1\" && ! grep -qF '|ui|' <<<\"\$1\"" _ "$OUT"
 
 machine pr 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+50))
 chk "probe without PCI addresses: warned, PCI order used, still serves" bash -c "[ $RC = 0 ] && grep -q 'xenithium-probe gave no PCI addresses (it shows 1 device(s))' <<<\"\$1\"" _ "$OUT"
