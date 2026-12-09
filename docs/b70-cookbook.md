@@ -513,6 +513,17 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 70 (2 cards) and 48 (1 card) for the B70s. The tables above give the decode speed each stream sees while it streams:
 80 and 56. Both come from the same runs (1,122 / 16 and 773 / 16 for the image).
 
+### Community results
+
+A tester's own numbers, from nxtlvlyt/b-line issue #12 (shared with their OK; their setup in their words):
+
+- Setup: 2 x Arc Pro B70 run as two one-card servers (the cards sit on separate root complexes, so no TP2), i9-14900KF, 32 GB RAM; bline-rc3 with the calibrated Qwen4 int4 checkpoint (`d22d73d8`); 16 slots, 262K context, `int8-v4` KV, DFlash 2 drafter.
+- Card 0, 1 user: code 335 tok/s, prose 247. 4 users: 509 tok/s total. 16 users: 897 tok/s total. A 41K-token prompt: first token after 6.72 s.
+- Quality 34 of 34 on their set. No DEVICE_LOST or reset since 8 Dec 2026 over several hundred million tokens.
+- With all 10,240 experts on the card the largest KV pool was about 750-800K tokens.
+
+For a 32 GB host, see "Low-RAM hosts" in [install.md](install.md) (the same tester's settings).
+
 ## Known limits
 
 - **One or two cards only.** Four cards are refused at load (the attention kernel is built for 8 query heads per KV
