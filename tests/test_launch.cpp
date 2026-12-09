@@ -987,8 +987,9 @@ void test_app(const std::string &root) {
   cfg.experts_dir = t + "/experts";
   cfg.live = false;
   App app(cfg);
+  // wide enough that the experts chip fits on the model card next to the longer "server not built" text (a tree with no build/ folder, as a fresh clone)
   Canvas c;
-  c.resize(120, 38);
+  c.resize(160, 38);
   auto run = [&](std::initializer_list<Key> ks) {
     for (const Key &k : ks) {
       app.handle(k);
@@ -1512,7 +1513,7 @@ void test_experts(const std::string &root) {
   cfg.live = false;
   App app(cfg);
   Canvas c;
-  c.resize(120, 40);
+  c.resize(160, 40);
   auto run = [&](std::initializer_list<Key> ks) {
     for (const Key &k : ks) {
       app.handle(k);
