@@ -87,8 +87,11 @@ sudo usermod -aG render,video "$USER"       # GPU access; log out and in again
 
 After logging in again: `cd ~/qwen4-port` and check that the cards show up (`ls /dev/dri/renderD*`).
 
-`install-deps.sh` installs Xenithium's pinned GPU runtime (26.35) system-wide. That is not the runtime we measured;
-step 2 is required, not optional. A oneAPI 2026.2 installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
+`install-deps.sh` installs Xenithium's pinned GPU runtime (26.35) system-wide, unless a newer one is already installed
+(then it keeps that one and never downgrades without `--allow-downgrade`). 26.35 is not the runtime we measured;
+step 2 is required, not optional. If Launchpad does not answer, the script stops after about 2 minutes: install only
+oneAPI from Intel's apt repository (`sudo apt install intel-oneapi-compiler-dpcpp-cpp-2026.2 intel-oneapi-dnnl-devel-2026.1`)
+and continue with step 2. A oneAPI 2026.2 installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
 
 **oneAPI layouts.** The scripts find oneAPI 2026.2 in the umbrella folder (`$XEN_ONEAPI`, then
 `/opt/intel/oneapi/2026.2`) or in the component layout the apt packages alone give (`/opt/intel/oneapi/compiler/2026.2*`,
@@ -523,6 +526,40 @@ A tester's own numbers, from nxtlvlyt/b-line issue #12 (shared with their OK; th
 - With all 10,240 experts on the card the largest KV pool was about 750-800K tokens.
 
 For a 32 GB host, see "Low-RAM hosts" in [install.md](install.md) (the same tester's settings).
+
+#### Arc Pro B60 (24 GB preset) and 2 x B70 on an x16 desktop (issue #6)
+
+A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvlyt/b-line/issues/6) (jds1-ai; shared with their OK; their labels). Their measurements and report were produced with AI assistance (Claude Code). We did not repeat them.
+
+- **How:** one native build per release on the B60 host (icpx 2026.2.0, NEO 26.44.40734.8 unpacked by `get-neo-26.44.sh`, Level Zero loader 1.34.0 built from source, oneDNN 3.13; nothing installed system-wide, no Docker). Qwen4-35B-A3B int4 with the RadixArk DFlash2 drafter. Ubuntu 24.04, kernel 7.0.0-43, GPU clocks pinned to rp0. Thinking off (proven empty on every reply), greedy, 512-token answers, streamed. Decode is measured client-side as (completion tokens - 1) / (last chunk - first chunk), median of 4 prompts (one code prompt and three essays, so the mix is prose-heavy); two fresh launches per arm, which agree within 0.3%. C=4 is 4 prompts at once.
+- **B60 host:** 2 x Arc Pro B60 on a Xeon Platinum 8173M, 92 GiB RAM, each card under its own host bridge, PCIe 3.0 x8. The 24 GB preset as written by the installer: `XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0`. One card: `hot experts` 9060 of 10240 on the first rc2 launch (9180 on the second, 9938 with the drafter off), 9051 of 10240 on rc4. Two cards: 10240 of 10240.
+- **x16 desktop, one host:** 2 x Arc Pro B70 on a Threadripper PRO 3945WX, both cards alone in one root complex, PCIe 4.0 x16, 16 slots, 1,048,576-token context, `--reserve` 1.6 on one card and 0.9 on two. The same build tree as the B60 host. This host differs from ours in more than the link width (CPU, one root complex, two launches per arm), so the tester labels it "x16 desktop, one host" and does not credit the higher figure to x16 alone.
+
+**rc2 rows** (`bline-rc2`, checkpoint `52ea655b`, earlier than the pinned `d22d73d8`). Quality: structured-output battery 20/20; `tool_choice: "none"` fails ([#10](https://github.com/nxtlvlyt/b-line/issues/10)); on 2 cards `template_tool_response` fails.
+
+| rc2, decode tok/s | B60 1 card | B60 2 cards | B70 1 card (x16 desktop, one host) | B70 2 cards (x16 desktop, one host) |
+|---|---|---|---|---|
+| Median of 4 prompts | 177.5 | 256.1 | 259.2 | 327.6 |
+| Code prompt / three essays | 248 / 146, 209, 137 | 303 / 219, 293, 197 | 364 / 212, 307, 200 | 461 / 272, 383, 251 |
+| Drafter off (one card) | 97.2 | n/a | 143.9 | n/a |
+| C=4 aggregate | 291 | 438 | 458 | 619 |
+| 32K prompt, first token, cold | 8.97 s | 5.21 s | 5.25 s | 2.70 s |
+
+**rc4 rows** (`bline-rc4`, `b2eb177e`, pinned checkpoint `d22d73d8`, same B60 host and method). Quality: battery 20/20, needle 3/3, codeword recall 8/8; Golden Set 13/13 measured, including `template_tool_response` (`code_canonical` unmeasured, no sandbox on the host); `tool_choice: "none"` passes (#10).
+
+| rc4 (rc2 in brackets), decode tok/s | B60 1 card | B60 2 cards |
+|---|---|---|
+| Median of 4 prompts | 174.8 (177.5) | 261.5 (256.1) |
+| Code prompt / three essays | 238 / 149, 201, 133 | 307 / 216, 307, 209 |
+| Drafter off (one card) | 97.4 (97.2) | n/a |
+| C=4 aggregate | 297 (291) | 462 (438) |
+| 32K prompt, first token, cold | 8.95 s (8.97 s) | 5.19 s (5.21 s) |
+
+- Going from rc2 to rc4 changes both the code and the checkpoint, and the output text differs, so these columns are not a code-only comparison.
+- 2-card decode at 32K depth (serve-bench `--long 32768`, a needle task): 221 and 243 tok/s on the two rc4 launches, 223 and 246 on rc2. The launches differ by about 10%, so read it as a range. Prefill is about 6.35K tok/s on both.
+- Output identity: one card, drafter on vs off, byte-identical on 4 of 4 prompts on both hosts; the two-card text on the B60 host (separate root complexes) matches the B70 host (one root complex) byte for byte on 4 of 4 prompts.
+- **Correction on `template_tool_response` (2 cards, rc2 checkpoint `52ea655b`):** we first read the failure as a greedy near-tie. The tester's logprobs say it was a clear preference. The reply forks at its second token, after "I": `'ll` (starts "I'll look up...", which calls `get_order_status` again) at -0.413 against ` looked` (starts the read-back of the tool result) at -1.788, a lead of 1.375 nats. On `d22d73d8`, two cards read the result back (` looked` -0.219) and `'ll` is not in the top 2. So on two cards the checkpoint decides this case. One-card logprobs on `52ea655b` were not read.
+- **Cross-root peer:** the dual-B60 runs used the peer path across root complexes (`mode peer`, `XEN_P2P_MODE` unset): no reset, hang or error over three 2-card launches and their quality runs (rc2 and rc4), on one Xeon Platinum 8173M board. That is one data point, not a claim that cross-root peer is safe in general; for Qwen3.8 the installer keeps the host-staged default across root complexes (`docs/qwen38.md`).
 
 ## Known limits
 
