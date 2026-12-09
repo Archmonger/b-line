@@ -1,72 +1,72 @@
 {
-  "built_utc": "1970-01-01T00:00:00Z",
+  "built_utc": "2026-12-09T18:04:26Z",
   "credit": "B-Line, built on Niluthon's Xenithium",
   "files": [
     {
       "mode": "0644",
       "path": "LICENSE",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "9fec337d9e9c6e7bcb24314d9d40a8c2e1fafe5e2dce0942fd066264c811cb18",
+      "size": 11339
     },
     {
       "mode": "0644",
       "path": "NOTICE",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "56897ad242d4de6d759dffc2bdebecbf1eead6868d52275c22495ced54c06106",
+      "size": 6223
     },
     {
       "mode": "0755",
       "path": "libxenithium_kernels_xl.so",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "2fe05f61fb78f60c8c9ad61ab4492e958d469ea68a1f8f3b3a7c40b03460d108",
+      "size": 39511440
     },
     {
       "mode": "0755",
       "path": "xenithium-bake",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "1486fc5fe5612fc6310ab4e8c9e407c2d7f34acf6c7a7d429d06d7cf465d1662",
+      "size": 77098528
     },
     {
       "mode": "0755",
       "path": "xenithium-bench",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "a9b259293f28afbb80067da0187866fbc22f8e8d5350873c060798ed636d8844",
+      "size": 4465456
     },
     {
       "mode": "0755",
       "path": "xenithium-inspect",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "cf54f0ba9d137f8e423de13c4fbd063d71a31ae144c06b1a47fd34b2f49ed33b",
+      "size": 716960
     },
     {
       "mode": "0755",
       "path": "xenithium-launch",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "9f0a6f0a93af24dac4c0a5aa7e51997576d1bdd9dbced493131677955c0b660d",
+      "size": 2316528
     },
     {
       "mode": "0755",
       "path": "xenithium-probe",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "1408254e20b44c6f4b448f0819063e86480a75ff5aca01275fad4949e9ed498f",
+      "size": 87812480
     },
     {
       "mode": "0755",
       "path": "xenithium-render-tokens",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "b60cea5ec1043640bbacc010262361756c6305fcf6608bdd9544dbef4c79c269",
+      "size": 1426656
     },
     {
       "mode": "0755",
       "path": "xenithium-server",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "c39b064453423d493b25db5f093ef47c40760faee73eea76ab7f2d2a82d57d3e",
+      "size": 86682376
     }
   ],
-  "git_commit": "PLACEHOLDER",
-  "git_describe": "PLACEHOLDER",
+  "git_commit": "2c7ca3824ac1ab68786e987f9302daf29e3c206f",
+  "git_describe": "bline-rc7",
   "product": "bline-engine",
-  "release_tag": "PLACEHOLDER",
+  "release_tag": "v0.7.0-rc7",
   "requirements": {
     "compute_runtime": "26.44.40734.8",
     "glibc_min": "2.39",
@@ -80,12 +80,12 @@
     "ze_loader_min": "1.32.0"
   },
   "schema_version": 1,
-  "source_date_epoch": 0,
+  "source_date_epoch": 1796839466,
   "tarball": {
-    "name": "bline-engine-PLACEHOLDER-linux-x86_64-bmg-neo26.44.tar.gz",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "size": 0,
-    "url": "https://github.com/nxtlvlyt/b-line/releases/download/PLACEHOLDER/bline-engine-PLACEHOLDER-linux-x86_64-bmg-neo26.44.tar.gz"
+    "name": "bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz",
+    "sha256": "71d8f9c7ada9be7f8659c7226a4a5933d7d3e5a6a6e1046043cff023c4c9d3f2",
+    "size": 76934377,
+    "url": "https://github.com/nxtlvlyt/b-line/releases/download/bline-rc7/bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz"
   },
   "target": {
     "arch": "x86_64",
@@ -98,12 +98,12 @@
     "sycl_target": "spir64_gen"
   },
   "toolchain": {
-    "cmake_version": "4.2.0",
-    "deps_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "glibc_build": "2.41",
+    "cmake_version": "4.2.3",
+    "deps_lock_sha256": "a62d809dfc9fbbec1da7371f7142e668f6c3d7774b99bd4723e59bc09bad6802",
+    "glibc_build": "2.43",
     "icpx_version": "2026.2.0",
-    "ninja_version": "1.13.0",
-    "ocloc_version": "26.44.1",
+    "ninja_version": "1.13.2",
+    "ocloc_version": "26.44.40734.8",
     "ze_loader_built": "1.34.0"
   }
 }

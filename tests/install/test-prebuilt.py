@@ -55,8 +55,12 @@ pin = json.load(open(os.path.join(REPO, "scripts", "data", "engine-release.json"
 check("shipped pin: well formed (shape, 64-hex sha256 fields), credit exact",
       bef.validate_manifest(pin, allow_placeholder=True) == [] and pin["credit"] == "B-Line, built on Niluthon's Xenithium",
       bef.validate_manifest(pin, allow_placeholder=True))
-check("shipped pin: still PLACEHOLDER, so strict loading refuses it and install.sh compiles",
-      any("PLACEHOLDER" in e for e in bef.validate_manifest(pin)))
+check("shipped pin: a real release (strictly valid: 64-hex everywhere, https GitHub asset of bline-rc7, NEO 26.44.40734.8, oneAPI 2026.2)",
+      bef.validate_manifest(pin) == [] and pin["release_tag"] != "PLACEHOLDER" and pin["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/bline-rc7/")
+      and pin["requirements"]["compute_runtime"] == "26.44.40734.8" and pin["requirements"]["oneapi_runtime"] == "2026.2", bef.validate_manifest(pin))
+ph = copy.deepcopy(pin)
+ph["release_tag"] = "PLACEHOLDER"
+check("a PLACEHOLDER pin is refused by strict loading and accepted for shape only", any("PLACEHOLDER" in e for e in bef.validate_manifest(ph)) and bef.validate_manifest(ph, allow_placeholder=True) == [])
 check("the pin lists no manifest.json and no SHA256SUMS (the files list is exactly what the packer emits)",
       sorted(f["path"] for f in pin["files"]) == sorted(
           ["xenithium-server", "xenithium-bake", "xenithium-inspect", "xenithium-probe", "xenithium-bench",
@@ -205,8 +209,13 @@ check("compat: the NEO version is read from a neo-<version> folder name",
 check("compat: another CPU is refused", compat(BLINE_ARCH="aarch64").returncode == 3)
 check("compat: an old glibc is refused", compat(BLINE_GLIBC="2.35").returncode == 3)
 check("compat: an old kernel is refused", compat(BLINE_KERNEL="6.8.0").returncode == 3)
+phf = os.path.join(work, "placeholder.json")
+json.dump(ph, open(phf, "w"))
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", phf], env=HOSTENV)
+check("compat: a PLACEHOLDER pin is a manifest error (exit 1), so install.sh compiles", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", os.path.join(REPO, "scripts", "data", "engine-release.json")], env=HOSTENV)
-check("compat: the shipped PLACEHOLDER pin is a manifest error (exit 1), so install.sh compiles", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
+check("compat: the shipped pin fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2) and not another NEO", r.returncode == 0 and
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", os.path.join(REPO, "scripts", "data", "engine-release.json")], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3, r.stdout + r.stderr)
 
 # ---- 4 fetch over https -------------------------------------------------------------------------------------------
 cert, key = fakeserver.make_cert(work)

@@ -136,8 +136,9 @@ before anything is downloaded:
   against (26.44), and the oneAPI release is the one it was built with (2026.2): an unknown or different version means
   "compile";
 - the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match;
-- the pin is a real release: the file shipped in this version still says `PLACEHOLDER`, so until a release is published
-  every install compiles, exactly as before.
+- the pin is a real release: rc7 ships the pin for the engine built from the tag `bline-rc7` (release asset
+  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2). A checkout whose pin says
+  `PLACEHOLDER` (no release published) compiles instead.
 
 If any of it fails the installer says why in one line (`engine: no usable prebuilt engine (...): compiling from source`)
 and compiles. Step 2 still wants oneAPI 2026.2: the prebuilt path saves the compile, not the toolchain check.
