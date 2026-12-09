@@ -279,6 +279,38 @@ check("import-local: a file of the right size but other content is hashed and re
       r.returncode == 3 and not os.path.exists(os.path.join(d5, "experts-L00.safetensors")), r.stdout)
 os.chmod(unreadable, 0o644)
 
+# ---- 3b caps, link re-check ------------------------------------------------------------------------------------------
+import importlib.util
+sp = importlib.util.spec_from_file_location("blf", FETCH)
+blf = importlib.util.module_from_spec(sp)
+sp.loader.exec_module(blf)
+ns = type("A", (), {"max_file_bytes": None})()
+check("file cap: known size wins; unknown weight shard 64 GiB; unknown other file 1 GiB; the flag overrides",
+      blf.file_cap("x.bin", 5, ns) == 5 and blf.file_cap("experts-L00.safetensors", None, ns) == 64 << 30
+      and blf.file_cap("config.json", None, ns) == 1 << 30 and blf.file_cap("a.safetensors", None, type("A", (), {"max_file_bytes": 99})()) == 99)
+nosz2 = os.path.join(work, "data-cap")
+shutil.copytree(data, nosz2)
+os.remove(os.path.join(nosz2, "t.sha256.sizes"))
+with fakeserver.Server(files_for("m1"), cert, key) as sc:
+    write_mirrors([("m1", sc.base + "/m1/{rev}/{path}")])
+    shutil.copy(os.path.join(data, "mirrors.json"), os.path.join(nosz2, "mirrors.json"))
+    dd = os.path.join(work, "dl-cap")
+    r = fetch("download", "--data-dir", nosz2, "--target", "t", "--test-allow-insecure", "--backoff", "0", "--retries", "2", "--dest", dd, "--max-file-bytes", "100000")
+    check("download without a sizes list: a file bigger than the cap is refused and not kept (big shards named, others ok)",
+          r.returncode == 1 and "cap" in r.stderr and not os.path.exists(os.path.join(dd, "experts-L00.safetensors")) and no_part(dd), r.stderr)
+    dd = os.path.join(work, "dl-cap2")
+    r = fetch("download", "--data-dir", nosz2, "--target", "t", "--test-allow-insecure", "--backoff", "0", "--dest", dd)
+    check("download without a sizes list and with the default caps: real files still come through", r.returncode == 0 and tree_ok(dd), r.stderr)
+src_f = os.path.join(work, "linksrc")
+open(src_f, "wb").write(b"abc" * 100)
+dst_f = os.path.join(work, "linkdst")
+try:
+    blf.place(src_f, dst_f, hashlib.sha256(b"different").hexdigest(), "link")
+    check("link mode: the file at the final path is hashed after the link; a mismatch fails and removes it", False)
+except blf.FetchError:
+    check("link mode: the file at the final path is hashed after the link; a mismatch fails and removes it", not os.path.exists(dst_f))
+check("link mode: a matching file is linked", blf.place(src_f, dst_f, hashlib.sha256(b"abc" * 100).hexdigest(), "link") == "linked")
+
 # ---- 4 make-sizes -------------------------------------------------------------------------------------------------
 good = os.path.join(work, "goodcopy")
 for n, b in CONTENT.items():

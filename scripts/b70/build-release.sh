@@ -63,6 +63,7 @@ parse_args() {
       *) printf 'error: unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
   done
+  [ -z "$URL_BASE" ] || [[ $URL_BASE == https://* ]] || die "--url-base must start with https:// (got: '$URL_BASE')" 2
   [[ $TAG =~ $TAG_RE ]] || { usage >&2; die "--tag is required and must match $TAG_RE (got: '$TAG')" 2; }
 }
 

@@ -41,6 +41,9 @@ HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 LFS_MAGIC = b"version https://git-lfs.github.com/spec/v1"
 LFS_MAX = 1024          # a git-LFS pointer file is about 130 bytes
 CHUNK = 1 << 20
+CAP_OTHER = 1 << 30          # a file with no known size that is not a weight: at most 1 GiB
+CAP_WEIGHT = 64 << 30        # a weight shard with no known size: at most 64 GiB
+WEIGHT_EXT = (".safetensors", ".gguf", ".bin", ".pt", ".pth")
 INSECURE_OK = False     # --test-allow-insecure: http://127.0.0.1 for the host tests
 
 
@@ -253,12 +256,22 @@ def mirror_list(a, target):
 
 
 # ---------------------------------------------------------------------------------------------------- download
+def file_cap(rel, size, a):
+    """The most bytes a file may have: its size when known, else --max-file-bytes, else 64 GiB for weights, 1 GiB for the rest."""
+    if size:
+        return size
+    if a.max_file_bytes:
+        return a.max_file_bytes
+    return CAP_WEIGHT if rel.lower().endswith(WEIGHT_EXT) else CAP_OTHER
+
+
 def fetch_from_mirror(mirror, rel, final, want_sha, size, a, prog, idx, count, base):
     """One mirror, up to a.retries tries with resume. -> None when final is in place, else the reason it failed."""
     url = mirror["url_template"].format(rev=mirror.get("rev") or "main", path=urllib.parse.quote(rel))
     host = urllib.parse.urlsplit(url).netloc
     token = os.environ.get(mirror.get("auth_env") or "") or ""
     part = final + ".part"
+    cap = file_cap(rel, size, a)
     last = "no try made"
     for attempt in range(1, a.retries + 1):
         off = os.path.getsize(part) if os.path.isfile(part) else 0
@@ -282,6 +295,9 @@ def fetch_from_mirror(mirror, rel, final, want_sha, size, a, prog, idx, count, b
                     mode, have = "wb", 0          # 200: the server ignored the range, start again
                 expect = int(resp.headers.get("Content-Length") or 0)
                 total_file = size or (have + expect if expect else 0)
+                if have + expect > cap:
+                    os.remove(part) if os.path.isfile(part) else None
+                    return "the server announces %d bytes for %s; the cap for it is %d (--max-file-bytes)" % (have + expect, rel, cap)
                 with open(part, mode) as out:
                     while True:
                         blk = resp.read(CHUNK)
@@ -289,6 +305,8 @@ def fetch_from_mirror(mirror, rel, final, want_sha, size, a, prog, idx, count, b
                             break
                         out.write(blk)
                         have += len(blk)
+                        if have > cap:
+                            raise FetchError("more than %d bytes arrived for %s; its cap is %d" % (cap, rel, cap))
                         prog.session += len(blk)
                         prog.update(idx, count, rel, have, total_file, base)
                 if expect and have - (off if mode == "ab" else 0) < expect:
@@ -308,7 +326,9 @@ def fetch_from_mirror(mirror, rel, final, want_sha, size, a, prog, idx, count, b
                 time.sleep(a.backoff * attempt)
                 continue
         except (urllib.error.URLError, http.client.HTTPException, OSError, FetchError) as e:
-            if isinstance(e, FetchError) and "must be https" in str(e):
+            if isinstance(e, FetchError) and ("must be https" in str(e) or "its cap is" in str(e)):
+                if os.path.isfile(part):
+                    os.remove(part)
                 return str(e)
             last = (str(getattr(e, "reason", "") or e) or e.__class__.__name__)
             time.sleep(a.backoff * attempt)
@@ -394,8 +414,13 @@ def place(src, final, want_sha, mode):
             if os.path.lexists(final):
                 os.remove(final)
             os.link(src, final)
+            if sha256_file(final) != want_sha:   # the original changed between the check and the link
+                os.remove(final)
+                raise FetchError("%s changed while it was linked; not used" % src)
             return "linked"
         except OSError:
+            if mode == "link" and not os.path.lexists(src):
+                raise FetchError("%s is gone" % src)
             if mode == "link":
                 raise FetchError("cannot link %s here (another disk?); use --mode copy" % src)
     part = final + ".part"
@@ -515,6 +540,7 @@ def main(argv=None):
     p.add_argument("--allow-opt-in-mirrors", action="store_true")
     p.add_argument("--url-template", action="append", help="replace mirrors.json: URL with {rev} and {path}")
     p.add_argument("--rev")
+    p.add_argument("--max-file-bytes", type=int, help="cap for a file whose size is not in the sizes list (default 64 GiB for weights, 1 GiB for others)")
     p.add_argument("--retries", type=int, default=3)
     p.add_argument("--backoff", type=float, default=2.0)
     p.add_argument("--timeout", type=float, default=30.0)

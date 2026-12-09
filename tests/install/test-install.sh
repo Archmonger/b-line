@@ -1132,12 +1132,14 @@ cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 MT=$W/modelsrc; rm -rf "$MT"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int4 --local-dir "$MT" >/dev/null 2>&1; rm -rf "$MT/.cache" "$MT/.gitattributes"
 MP=$(fixture mdl --model "$MT" --rev "$REVN"); export SSL_CERT_FILE=$FX/mdl/cert.pem
 python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
-export BLINE_FETCH_URL_TEMPLATE=https://127.0.0.1:$MP/{rev}/{path} BLINE_TEST_INSECURE=0
+export BLINE_FETCH_URL_TEMPLATE=https://127.0.0.1:$MP/{rev}/{path}
 BREV=$REVN inst --yes --no-serve --downloader native --port $((BP+196))
 chk "native downloader: the pre-baked model comes through bline-fetch (no hf call for it), progress and ETA shown, verified, in place" bash -c "[ $RC = 0 ] && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && grep -q 'ETA' <<<\"\$1\" && grep -q 'sha256 ok' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
 machine nd0 2; cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 BREV=$REVN inst --dry-run --downloader native --port $((BP+196))
 chk "native downloader: --dry-run says it would use bline-fetch" has "bline-fetch"
+BLINE_TEST_INSECURE=1 BLINE_FETCH_URL_TEMPLATE='https://user:pw@127.0.0.1:1/{rev}/{path}?token=SECRETVALUE123' BREV=$REVN inst --dry-run --downloader native --port $((BP+196))
+chk "dry-run plan line: a token or password in the mirror URL is masked; the installer never passes --test-allow-insecure even with BLINE_TEST_INSECURE=1" bash -c "grep -q 'bline-fetch' <<<\"\$1\" && ! grep -q 'SECRETVALUE123' <<<\"\$1\" && ! grep -q 'pw@' <<<\"\$1\" && ! grep -q 'test-allow-insecure' <<<\"\$1\"" _ "$OUT"
 # --import-dir: files already on disk under other names; the template points nowhere, so a download would fail
 machine nd2 2
 cp "$REPO/scripts/data/mirrors.json" "$D/data/"
@@ -1158,7 +1160,7 @@ machine nd4 2
 cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 BREV=$REVN inst --yes --no-serve --import-dir "$IMP2" --port $((BP+199))
 chk "import-dir without a sizes list: stops with the plain 'pre-filter is mandatory' message, nothing downloaded" bash -c "[ $RC != 0 ] && grep -q 'mandatory' <<<\"\$1\" && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && [ ! -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
-unset BLINE_FETCH_URL_TEMPLATE BLINE_TEST_INSECURE SSL_CERT_FILE
+unset BLINE_FETCH_URL_TEMPLATE SSL_CERT_FILE
 chk "native downloader: --downloader with a bad value is refused (exit 2)" bash -c "'$RR/scripts/install.sh' --downloader curl >/dev/null 2>&1; [ \$? = 2 ]"
 chk "--help lists --downloader, --import-dir and --mirror" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--downloader hf|native' && '$RR/scripts/install.sh' --help | grep -q -- '--import-dir DIR'"
 

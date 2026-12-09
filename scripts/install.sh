@@ -269,7 +269,7 @@ act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
   local what=$1; shift
   if [ $DRY = 1 ]; then
     plan "$what"
-    if [ "$1" = hf_dl ]; then info "HF_XET_HIGH_PERFORMANCE=1 $2 download $3 --revision $4 --local-dir $5 --max-workers ${BLINE_HF_WORKERS:-16}"; else info "$*"; fi
+    if [ "$1" = hf_dl ]; then info "HF_XET_HIGH_PERFORMANCE=1 $2 download $3 --revision $4 --local-dir $5 --max-workers ${BLINE_HF_WORKERS:-16}"; else info "$(printf '%s' "$*" | sed -E 's#(https?://)[^/@ ]*@#\1***@#g; s#([?&](token|key|access_token|sig|signature|auth)=)[^& ]*#\1***#Ig; s#(hf_|sk-|ghp_)[A-Za-z0-9_-]{8,}#\1***#g')"; fi
     return 0
   fi
   plan "$what"; "$@"
@@ -1284,7 +1284,6 @@ elif [ $USE_PREBUILT = 1 ]; then
   info "Downloads the prebuilt engine release (https, size-capped, sha256 of the tarball and of every file checked) instead of compiling it."
   FETCH_ARGS=(fetch --manifest "$ENGINE_MANIFEST" --dest-build "$BD" --cache-dir "$BLINE_HOME/cache")
   [ -z "${BLINE_ENGINE_URL:-}" ] || FETCH_ARGS+=(--url-override "$BLINE_ENGINE_URL")
-  [ "${BLINE_TEST_INSECURE:-0}" != 1 ] || FETCH_ARGS+=(--test-allow-insecure)   # the host tests only (a local fake server)
   if [ $DRY = 1 ]; then plan "download and verify the prebuilt engine into $BD"; info "(python3 -I $REPO/scripts/bline-engine-fetch.py ${FETCH_ARGS[*]})"
   else
     confirm "Download the prebuilt B-Line engine?" || die "download not confirmed."
@@ -1534,7 +1533,6 @@ PY
       # scripts/bline-fetch.py: reuse what --import-dir holds (size pre-filter, then sha256), fetch the rest with resume,
       # mirror fallback and a sha256 check per file. The folder is verified again below like any other download.
       FT=${BAKED_MANIFEST%.sha256}; FA=(--target "$FT" --data-dir "$DATA")
-      [ "${BLINE_TEST_INSECURE:-0}" != 1 ] || FA+=(--test-allow-insecure)
       if [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
         IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
         act "look for model files you already have (${IMPORT_DIRS[*]})" fetch_import "$MODEL_OUT.part" "${FA[@]}" "${IA[@]}"

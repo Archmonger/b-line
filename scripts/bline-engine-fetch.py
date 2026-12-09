@@ -429,11 +429,23 @@ def verify_release(engine_dir, m):
     return problems
 
 
+def clear_dir(path, parent):
+    # Remove a work folder this tool owns, but never through a link: a planted symlink at that name must stop us,
+    # not be skipped (rmtree ignores it) and then written through.
+    if os.path.islink(path):
+        raise FetchError("%s is a symbolic link: refusing to use it (remove it yourself if it is yours)" % path)
+    real_parent = os.path.realpath(parent)
+    if not os.path.realpath(path).startswith(real_parent + os.sep):
+        raise FetchError("%s is not inside %s: refusing" % (path, real_parent))
+    if os.path.lexists(path):
+        shutil.rmtree(path)
+
+
 def atomic_install(staged, dest_build, meta):
     # Move the verified tree into <dest-build> with os.replace, keeping the previous build until the swap works,
     # then write .bline-prebuilt.json inside it so the install says what it is and where it came from.
     dest, old = os.path.abspath(dest_build), os.path.abspath(dest_build) + ".old"
-    shutil.rmtree(old, ignore_errors=True)
+    clear_dir(old, os.path.dirname(dest))
     if os.path.isdir(dest):
         os.rename(dest, old)
     try:
@@ -442,7 +454,7 @@ def atomic_install(staged, dest_build, meta):
         if os.path.isdir(old):
             os.rename(old, dest)
         raise FetchError("could not move the verified tree into %s (%s); the previous build is still there" % (dest, e))
-    shutil.rmtree(old, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)   # old was checked above and is ours
     with open(os.path.join(dest, PREBUILT), "w") as fh:
         json.dump(meta, fh, sort_keys=True, indent=2)
         fh.write("\n")
@@ -512,7 +524,7 @@ def cmd_fetch(a):
     tar = os.path.join(cache_dir, name)
     os.replace(part, tar)
     stage = os.path.abspath(a.dest_build) + ".part"  # same filesystem as dest-build, so os.replace cannot cross devices
-    shutil.rmtree(stage, ignore_errors=True)
+    clear_dir(stage, parent)
     try:
         safe_extract_tar(tar, stage)
         problems = verify_release(os.path.join(stage, TOP), m)
@@ -550,6 +562,9 @@ def main(argv=None):
         return a.func(a)
     except FetchError as e:
         sys.stderr.write("bline-engine-fetch: %s\n" % e)
+        return 1
+    except OSError as e:   # a full disk, a read-only folder, a bad cache path: a message, not a traceback
+        sys.stderr.write("bline-engine-fetch: %s\n" % (e.strerror and "%s: %s" % (e.filename or "file error", e.strerror) or e))
         return 1
 
 

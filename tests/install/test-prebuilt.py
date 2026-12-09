@@ -312,6 +312,37 @@ with fakeserver.Server({URLP: tar_bytes}, cert, key) as srv:
     check("fetch: 404 stops at once (exit 1)", r.returncode == 1 and "404" in r.stderr)
     srv.status.clear()
 
+# ---- 4b review fixes: planted links, OS errors, url-base, no test flag in the installer ---------------------------------
+with fakeserver.Server({URLP: tar_bytes}, cert, key) as srv:
+    outside = os.path.join(work, "outside")
+    for planted in (".part", ".old"):
+        reset()
+        shutil.rmtree(outside, ignore_errors=True)
+        os.makedirs(outside)
+        os.symlink(outside, dest + planted)
+        r = fetch(srv)
+        check("fetch: a symlink planted at <dest>%s is refused, nothing written through it" % planted,
+              r.returncode == 1 and "symbolic link" in r.stderr and os.listdir(outside) == [] and not os.path.exists(dest), r.stderr)
+        os.remove(dest + planted)
+    reset()
+    blocker = os.path.join(work, "iamafile")
+    open(blocker, "w").write("x")
+    r = fetch(srv, cache_=os.path.join(blocker, "cache"))
+    check("fetch: an OS error (cache folder under a file) is a message and exit 1, not a traceback",
+          r.returncode == 1 and "Traceback" not in r.stderr and r.stderr.strip() != "", r.stderr)
+    reset()
+    ro = os.path.join(work, "ro")
+    os.makedirs(ro, exist_ok=True)
+    os.chmod(ro, 0o500)
+    r = fetch(srv, dest_=os.path.join(ro, "build"))
+    os.chmod(ro, 0o700)
+    check("fetch: a read-only destination parent is a message, not a traceback", r.returncode == 1 and "Traceback" not in r.stderr, r.stderr)
+p_ = pack(os.path.join(work, "outH"), url="http://example.invalid/dl")
+check("packer: a non-https --url-base is refused (exit 2)", p_.returncode == 2 and "https" in p_.stderr and not os.path.exists(os.path.join(work, "outH")), p_.stderr)
+inst_src = open(os.path.join(REPO, "scripts", "install.sh")).read()
+check("install.sh never passes --test-allow-insecure and has no env switch for it",
+      "test-allow-insecure" not in inst_src and "BLINE_TEST_INSECURE" not in inst_src)
+
 # ---- 5 safe extraction (unit) -------------------------------------------------------------------------------------
 def make_tar(path, members):
     with tarfile.open(path, "w:gz") as tf:
