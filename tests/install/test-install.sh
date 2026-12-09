@@ -32,7 +32,9 @@ chmod +x "$W/pbin/pgrep"; export PATH="$W/pbin:$PATH"
 PASS=0 FAIL=0
 # the installer runs from a scratch copy of the repo's scripts (it writes models/*.env and reads server.env in its repo)
 RR=$W/repo; rm -rf "$RR"; mkdir -p "$RR/models"; cp -r "$REPO/scripts" "$RR/"; cp -r "$REPO/docs" "$RR/"
-chk() { local n=$1; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS+1)); echo "PASS  $n"; else FAIL=$((FAIL+1)); echo "FAIL  $n"; fi; }
+chk() { local n=$1; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS+1)); echo "PASS  $n"; else FAIL=$((FAIL+1)); echo "FAIL  $n"
+  # what the last installer run printed (and its exit code), so a failure can be read, not guessed at
+  [ -z "${OUT:-}" ] || { echo "      (last inst: RC=${RC:-?}; load $(cut -d' ' -f1 /proc/loadavg); its last 15 lines:)"; printf '%s\n' "$OUT" | tail -n 15 | cut -c1-220 | sed 's/^/      | /'; }; fi; }
 has() { grep -qF -- "$1" <<<"$OUT"; }           # OUT contains
 hasnt() { ! grep -qF -- "$1" <<<"$OUT"; }
 machine() {  # machine NAME N [RAM]  -> sets D
@@ -75,8 +77,19 @@ hold() {  # hold FILE [TAG] : a process that keeps FILE open (as a program keeps
 # on this machine run the same test; a fixed base made two runs share ports and fail in a cascade)
 free_window() { python3 -I - <<'PY'
 import random, socket
+# The window must lie OUTSIDE the kernel's ephemeral port range (/proc/sys/net/ipv4/ip_local_port_range, 32768-60999 by
+# default): any outgoing connection on this machine (the tests' own curl calls, ssh, other programs) takes its source port from
+# there, and one that lands on a port the test is about to bind fails a real-server check at random (seen on rc6 and rc7).
+try:
+    lo, hi = (int(x) for x in open("/proc/sys/net/ipv4/ip_local_port_range").read().split())
+except (OSError, ValueError):
+    lo, hi = 32768, 60999
+spans = [(15000, lo - 200)] if lo - 200 > 15200 else []
+if hi + 1 < 65000 - 200:
+    spans.append((hi + 1, 65000 - 200))
 for _ in range(200):
-    base = random.randrange(20000, 60000)
+    a, b = random.choice(spans) if spans else (20000, 60000)
+    base = random.randrange(a, b)
     socks = []
     try:
         for p in range(base, base + 200):
