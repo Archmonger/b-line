@@ -36,6 +36,8 @@ included here; its page now lists Apache-2.0, checked 8 Dec 2026). Qwen4-35B-A3B
 
 The full proof image, with the greedy rows, min-max ranges and the one-card evidence: [proof/proof.png](proof/proof.png).
 
+The images above are the 4 Dec 2026 results. Our later rc2 two-card numbers per prompt are in [Our rc2 two-card chart](#our-rc2-two-card-chart-8-dec-2026).
+
 ### 8-bit experts (`--bits 8`)
 
 An optional build with the routed experts in int8 (one scale per output row, bf16 activations) instead of 4-bit:
@@ -60,6 +62,25 @@ other cards (so the 4-bit speeds are below the table above).
 | KV room on 2 cards | 3,406,656 tokens | 1,853,568 tokens |
 
 Details: [docs/qwen4-quant.md](docs/qwen4-quant.md#q8-experts-option) and [docs/install.md](docs/install.md).
+
+### Our rc2 two-card chart (8 Dec 2026)
+
+Our own run on the rc2 build, same script and prompts as the 4 Dec chart (`reproduce.sh`): 1 user, 512-token answers,
+thinking off, 3 runs per row, int4 model, RadixArk's DFlash2 drafter on. Speed is completion tokens over the time from
+first to last content chunk, timed by the client from the raw stream. Box: 2 x Arc Pro B70 on our EPYC server in x8 PCIe
+slots (the #1 tester's 503 below was on x16 slots). Median of 3 runs, min-max in brackets.
+
+| Prompt | 2 cards, rc2, tok/s | 1 card, rc2, tok/s |
+|---|---:|---:|
+| Code, temperature 0.6 | 552 (510-590) | 380 |
+| Code, greedy | 531 | 429 |
+| Maths, temperature 0.6 | 552 (547-612) | 424 |
+| Chat, temperature 0.6 / greedy | 342 / 344 | 254 / 268 |
+| Prose story, temperature 0.6 | 255 | 190 |
+| All 18 runs, median | 432 | 322 |
+
+Drafter off, same runs: 191 on 2 cards, 142 on 1 card. The 1-card numbers are unchanged from 4 Dec (median 322).
+These are numbers from one box and one script, not a comparison with other setups.
 
 ### Replications
 
