@@ -13,6 +13,7 @@ B-Line is our modified fork of Niluthon's Xenithium. rc4 is a pre-release on top
   - chat parser: `854dd06`.
   - opt-in, off by default here: decode attention on the fa body for long chains and wide trees (`f5b7491`, `6a6109e`; `XEN_ATTN_DEC_FA=1`), deep lookup for copying requests (`4023042`; `XEN_LOOKUP_DEEP=1`), Qwen4 prefill attention on integer XMX (`5f0152f` ... `422129d`, 11 commits; `XEN_QSA_PF_XMX=1|2|3`). Upstream turns the first two on; we kept them off because they change the order of sums or the step shape and we have not measured a gain on our cards.
   - not taken: the web console and Docker, upstream's own Qwen4 port, 128-row steps, the settings catalog.
+- **Low-RAM hosts (32 GB system RAM):** a short docs section in `docs/install.md` says to set `XEN_PLE_RESIDENT=0` and `XEN_PREFIX_CACHE_GIB=3` there (reported in nxtlvlyt/b-line issues #11 and #12). Docs only; the installer does not pick these yet.
 - Everything from rc3 stays.
 
 ## Why upgrade from rc3: a Qwen3.8 boot failure we saw once

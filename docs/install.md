@@ -109,6 +109,15 @@ Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/blin
 `XEN_DNNL_ROOT` are kept in the layout, so the copies get them also when `bline-ctl.sh` starts them from another shell),
 `JOBS` (parallel build jobs, default all cores), `BLINE_SPILL_GIB` (the KV spill cap per copy in GiB, or `off`).
 
+## Low-RAM hosts (32 GB system RAM)
+
+Reported in nxtlvlyt/b-line issues #11 and #12. The defaults assume a host with plenty of RAM. On a 32 GB machine set two things (for the installer's copies, in `$BLINE_HOME/copies.env`; for a hand-started server, as environment variables of `scripts/start-server.sh`):
+
+- `XEN_PLE_RESIDENT=0`. The default copies the 21.1 GB per-layer (PLE) table into RAM; that table plus the 8 GiB of spare room does not fit in 32 GB. With `0` the rows are read through the page cache instead.
+- `XEN_PREFIX_CACHE_GIB=3`. The default pins 8 GiB of host RAM for the prefix cache's snapshots; on a desktop that pushed the machine into swap. A smaller cache remembers fewer finished conversations, so more prompts are read again.
+
+Nothing else changes. The installer does not choose these values for you yet.
+
 ## 8-bit experts (`--bits 8`)
 
 ```bash
