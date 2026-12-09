@@ -389,15 +389,20 @@ def _unsafe_dir(path, *forbidden):
     return p in ("", "/") or any(p == os.path.abspath(f) for f in forbidden if f)
 
 
-def rollback(snap, bline_home, health_timeout=60):
+def rollback(snap, bline_home, health_timeout=60, restart=None):
     """Restore everything create_snapshot recorded: code (git reset --hard on repos that were clean,
     file restore from the snapshot otherwise), layout/state/copies.env/settings.meta, and the engine
     binaries in the build dir; restarts the old stack when it was running and verifies /health.
-    Never raises past its cleanup; returns {"ok", "healthy" (True/False/None), "errors"}."""
+    Never raises past its cleanup; returns {"ok", "healthy" (True/False/None), "errors"}.
+    restart: whether the running stack may be stopped/started here - None follows the snapshot's
+    was_running; False leaves a running stack untouched (the update failed before it stopped
+    anything); True stops the new stack and brings the old one back."""
     res = {"ok": True, "healthy": None, "errors": []}
     meta = load_snapshot(snap)
     if meta is None:
         return {"ok": False, "healthy": None, "errors": ["snapshot %s has no readable meta.json" % snap]}
+    if restart is None:
+        restart = bool(meta.get("was_running"))
     repo, build_dir = meta.get("repo", ""), meta.get("build_dir", "")
     ctl = os.path.join(repo, "scripts", "bline-ctl.sh") if repo else ""
     env = dict(os.environ, BLINE_HOME=bline_home)
@@ -409,7 +414,7 @@ def rollback(snap, bline_home, health_timeout=60):
         except (OSError, subprocess.TimeoutExpired) as e:
             return 1, str(e)
 
-    if meta.get("was_running"):
+    if meta.get("was_running") and restart:
         rc, out = run_ctl("stop", 180)
         if rc != 0:
             res["ok"] = False
@@ -455,7 +460,7 @@ def rollback(snap, bline_home, health_timeout=60):
     _restore_state(snap, bline_home, res["errors"])
     if res["errors"]:
         res["ok"] = False
-    if meta.get("was_running"):
+    if meta.get("was_running") and restart:
         rc, out = run_ctl("start", 120)
         if rc != 0:
             res["healthy"] = False
@@ -464,15 +469,17 @@ def rollback(snap, bline_home, health_timeout=60):
             lay = read_layout(os.path.join(bline_home, "layout"))
             host = lay.get("copy_host") or lay.get("host") or "127.0.0.1"
             host = "127.0.0.1" if host in ("0.0.0.0", "localhost", "") else host
+            targets = [(host, c[2]) for c in lay["copies"]]
+            if lay.get("router_port"):
+                targets.append((lay.get("host", "127.0.0.1"), lay["router_port"]))
             deadline = time.time() + health_timeout
-            up = bool(lay["copies"])
-            while time.time() < deadline and up:
-                up = all(_health_ok(host, c[2]) for c in lay["copies"])
-                if not up:
-                    time.sleep(1)
+            up = False
+            while time.time() < deadline:
+                up = all(_health_ok(h, p) for h, p in targets)
+                if up:
+                    break
+                time.sleep(1)
             res["healthy"] = up
-            if lay.get("router_port") and up:
-                res["healthy"] = _health_ok(lay.get("host", "127.0.0.1"), lay["router_port"])
     return res
 
 
@@ -555,11 +562,15 @@ def swap_build_dir(repo, build_dir, staged, bline_home, was_running):
     except OSError:
         if had:
             os.rename(old, build_dir)
-        raise UpdateError("swapping the build dir failed", EXIT_FAILED)
+        e = UpdateError("swapping the build dir failed", EXIT_FAILED)
+        e.stopped = bool(was_running)          # the old stack is down: rollback must bring it back
+        raise e
     if was_running:
         p = subprocess.run([ctl, "start"], env=env, capture_output=True, text=True, timeout=300)
         if p.returncode != 0:
-            raise UpdateError("starting the new stack failed: %s" % (p.stdout + p.stderr).strip(), EXIT_FAILED)
+            e = UpdateError("starting the new stack failed: %s" % (p.stdout + p.stderr).strip(), EXIT_FAILED)
+            e.stopped = True
+            raise e
     return old
 
 
@@ -659,11 +670,11 @@ def cmd_update(opts):
                           EXIT_PREFLIGHT)
     build_dir = os.path.realpath(lay.get("build") or os.environ.get("BLINE_BUILD") or os.path.join(repo, "build"))
     scripts_dir = lay.get("scripts") or os.path.join(repo, "scripts")
-    tarball = opts.get("tarball") or ""
+    tarball = opts.get("from_tarball") or ""
     keep = int(opts.get("keep_backups", 3) or 3)
     if tarball and opts.get("build_from_source"):
         raise UpdateError("--from-tarball and --build-from-source exclude each other", EXIT_PREFLIGHT)
-    if tarball and re.match(r"^https?://", tarball) and not opts.get("tarball_sha"):
+    if tarball and re.match(r"^https?://", tarball) and not opts.get("tarball_sha256"):
         raise UpdateError("--tarball-sha256=HEX is required for a URL tarball; re-run with the pinned checksum",
                           EXIT_PREFLIGHT)
 
@@ -672,7 +683,7 @@ def cmd_update(opts):
         running = was_running(bhome)
         if opts.get("check"):                     # 2a. --check: report, change nothing
             if tarball:
-                emit("plan", "would apply the tarball %s (sha256 %s)" % (tarball, opts.get("tarball_sha") or "not given"))
+                emit("plan", "would apply the tarball %s (sha256 %s)" % (tarball, opts.get("tarball_sha256") or "not given"))
                 return EXIT_OK
             remote, branch = git_update_target(repo)
             rc, _o, err = git_full(repo, "fetch", remote, branch)
@@ -746,7 +757,7 @@ def cmd_update(opts):
         try:
             # 5. apply the new code
             if tarball:
-                olds = apply_tarball_update(src, repo, opts.get("tarball_sha"))
+                olds = apply_tarball_update(src, repo, opts.get("tarball_sha256"))
             else:
                 apply_git_update(repo, remote, branch, do_fetch=False)
             applied = True
@@ -768,10 +779,16 @@ def cmd_update(opts):
             # 7. swap: stop -> rename -> start
             swap_build_dir(repo, build_dir, staged, bhome, running)
             # 8. the live smoke test
-            run_smoke_test(lay, bhome)
+            try:
+                run_smoke_test(lay, bhome)
+            except UpdateError as e:
+                e.stopped = True               # the new stack runs; rollback must bring the old one back
+                raise
         except UpdateError as e:
-            # 9. anything from here on rolls back; the exit code follows the spec's table
-            res = rollback(snap, bhome)
+            # 9. anything from here on rolls back; the exit code follows the spec's table.
+            # restart only when the swap actually stopped the stack (e.stopped): a failure before
+            # the swap leaves the running servers untouched, as the spec requires.
+            res = rollback(snap, bhome, restart=getattr(e, "stopped", False))
             for o in olds:
                 shutil.rmtree(o, ignore_errors=True)
             if e.code == EXIT_PREFLIGHT:
@@ -795,7 +812,11 @@ def cmd_update(opts):
         for o in olds:
             shutil.rmtree(o, ignore_errors=True)
         _finish_success(bhome, snap, keep)
-        emit("ok", "updated to %s; the smoke test passed" % current_version(repo)[:12])
+        if tarball:
+            emit("ok", "updated from the tarball %s (sha256 %s); the smoke test passed"
+                 % (os.path.basename(tarball), (opts.get("tarball_sha256") or "unverified")[:12]))
+        else:
+            emit("ok", "updated to %s; the smoke test passed" % current_version(repo)[:12])
         return EXIT_OK
     finally:
         try:

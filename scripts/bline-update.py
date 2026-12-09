@@ -71,10 +71,13 @@ def _parse_flags(argv, bools, vals):
         if a in bools:
             opts[a[2:].replace("-", "_")] = True
         elif a in vals:
-            i += 1
-            if i >= len(argv):
-                return opts, "%s needs a value" % a
-            opts[a[2:].replace("-", "_")] = val if val is not None else argv[i]
+            if val is not None:                     # --flag=value form: no further argument to take
+                opts[a[2:].replace("-", "_")] = val
+            else:
+                i += 1
+                if i >= len(argv):
+                    return opts, "%s needs a value" % a
+                opts[a[2:].replace("-", "_")] = argv[i]
         else:
             return opts, "unknown option %s (see --help)" % a
         i += 1
@@ -112,6 +115,9 @@ def cmd_update(lib, argv):
     except lib.UpdateError as e:
         lib.emit("STOP", str(e))
         return e.code
+    except Exception as e:                          # never leak a traceback mid-update
+        lib.emit("STOP", "the update hit an unexpected error: %s" % e)
+        return lib.EXIT_FAILED
 
 
 def cmd_check_settings(argv):
