@@ -13,7 +13,15 @@
 #   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
 #                                         works even before install.sh has written a layout
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
+#   scripts/bline-ctl.sh update [options] the transactional day-2 upgrade (bline-update.py: --check, --dry-run, --yes,
+#                                         --from-tarball, --tarball-sha256=HEX, --build-from-source, --no-restart, ...)
+#   scripts/bline-ctl.sh check-settings   warn about saved settings that conflict with this version (docs/install.md)
+#   scripts/bline-ctl.sh reset-settings   back up and reset copies.env and the preset-backed model settings
 #   scripts/bline-ctl.sh supervise        the supervisor loop itself (start runs this in the background)
+#
+# start and status also run a non-fatal saved-settings check (check-settings --quiet-ok: silent when there is
+# nothing to warn about; it never changes the exit status and never blocks). The update/settings commands work
+# without a layout: the repository is then the folder this script lives in.
 #
 # It reads $BLINE_HOME/layout (default ~/.local/share/bline/layout), written by install.sh. Pid files, logs and KV spill
 # folders are under $BLINE_HOME too. Everything it starts is yours: no root, no system service.
@@ -28,9 +36,12 @@ RUN=$BLINE_HOME/run
 LOGS=$BLINE_HOME/logs
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl: run it as the user that installed B-Line, not as root" >&2; exit 2; fi
 cmd=${1:-status}
-# stop works from the pid files alone (also after the layout is gone); models works from this script's own
-# location (also before install.sh has written a layout); everything else needs the layout
-[ -f "$LAYOUT" ] || [ "$cmd" = stop ] || [ "$cmd" = models ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
+# stop works from the pid files alone (also after the layout is gone); models and the update/settings commands work
+# without a layout too (the repo is then this script's folder); everything else needs the layout
+case $cmd in
+  stop|models|update|check-settings|reset-settings) ;;
+  *) [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
+esac
 
 # layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
 # xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards, ui_port, no_ui)
@@ -54,7 +65,7 @@ while IFS= read -r line; do
   esac
 done < <(cat "$LAYOUT" 2>/dev/null)
 [ -n "$SCRIPTS" ] || SCRIPTS=$REPO/scripts
-# no layout (models before install.sh): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
+# no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
@@ -221,6 +232,12 @@ stop_pid() {  # PIDFILE NAME : only a process that carries our tag is signalled;
 
 # the servers never start without the key: an empty --api-key-file would mean no key check at all
 need_key() { [ -n "$KEYFILE" ] && [ -s "$KEYFILE" ] || { echo "bline-ctl: the API key file ${KEYFILE:-(none in $LAYOUT)} is missing or empty; run scripts/install.sh again" >&2; exit 1; }; }
+# the saved-settings check after start and in status: non-fatal, never changes the exit status, never
+# blocks; silent when there is nothing to warn about (check-settings --quiet-ok)
+settings_check() {
+  [ -f "$REPO/scripts/bline-update.py" ] || return 0
+  python3 -I "$REPO/scripts/bline-update.py" check-settings --bline-home "$BLINE_HOME" --repo "$REPO" --quiet-ok 2>/dev/null || true
+}
 case $cmd in
   supervise) need_key; supervise ;;
   start)
@@ -230,6 +247,7 @@ case $cmd in
     ( export BLINE_TAG="$BLINE_HOME:supervisor"; nohup setsid "$0" supervise >> "$LOGS/supervisor.log" 2>&1 < /dev/null 9>&- &
       echo $! > "$RUN/supervisor.pid" )
     echo "bline-ctl: started. Copies take about 30-90 s each to load; check with: scripts/bline-ctl.sh status"
+    settings_check
     ;;
   stop)
     rc=0
@@ -260,6 +278,7 @@ case $cmd in
       printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
       [ "$st" = healthy ] || rc=1
     fi
+    settings_check
     exit $rc
     ;;
   logs)
@@ -288,5 +307,9 @@ LimitMEMLOCK=infinity
 WantedBy=default.target
 EOF
     ;;
-  *) echo "usage: bline-ctl.sh start|stop|restart|status|logs [NAME]|unit" >&2; exit 2 ;;
+  update|check-settings|reset-settings)
+    [ -f "$REPO/scripts/bline-update.py" ] || { echo "bline-ctl: $REPO/scripts/bline-update.py is missing (an older checkout?); run scripts/install.sh again" >&2; exit 1; }
+    exec python3 -I "$REPO/scripts/bline-update.py" "$cmd" --bline-home "$BLINE_HOME" --repo "$REPO" "${@:2}"
+    ;;
+  *) echo "usage: bline-ctl.sh start|stop|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
 esac

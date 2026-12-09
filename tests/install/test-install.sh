@@ -14,7 +14,7 @@ cleanup() { pkill -f -- "--key-file $W/" 2>/dev/null; pkill -f -- "$W/repo/scrip
 trap cleanup EXIT INT TERM
 PASS=0 FAIL=0
 # the installer runs from a scratch copy of the repo's scripts (it writes models/*.env and reads server.env in its repo)
-RR=$W/repo; rm -rf "$RR"; mkdir -p "$RR/models"; cp -r "$REPO/scripts" "$RR/"
+RR=$W/repo; rm -rf "$RR"; mkdir -p "$RR/models"; cp -r "$REPO/scripts" "$RR/"; cp -r "$REPO/docs" "$RR/"
 chk() { local n=$1; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS+1)); echo "PASS  $n"; else FAIL=$((FAIL+1)); echo "FAIL  $n"; fi; }
 has() { grep -qF -- "$1" <<<"$OUT"; }           # OUT contains
 hasnt() { ! grep -qF -- "$1" <<<"$OUT"; }
@@ -61,6 +61,29 @@ for f in scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh
 if command -v shellcheck >/dev/null 2>&1; then chk "shellcheck -S error install.sh bline-ctl.sh" shellcheck -S error "$REPO/scripts/install.sh" "$REPO/scripts/bline-ctl.sh"; fi
 chk "py_compile router" python3 -I -c "import ast,sys; ast.parse(open('$REPO/scripts/bline-router.py').read())"
 chk "py_compile check-pcie-topo" python3 -I -c "import ast; ast.parse(open('$REPO/scripts/b70/check-pcie-topo.py').read())"
+for f in scripts/bline-update.py scripts/bline_update_lib.py scripts/bline_settings.py; do chk "python parses $f" python3 -I -c "import ast; ast.parse(open('$REPO/$f').read())"; done
+
+echo "== update/settings wiring (bline-ctl.sh dispatch, guards, refusals) =="
+W0=$W/wire; rm -rf "$W0"; mkdir -p "$W0"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" check-settings 2>&1); RC=$?
+chk "check-settings works without a layout (the repo is the script's folder) and says there is no settings.meta" \
+  bash -c "[ $RC = 0 ] && grep -q 'no settings.meta' <<<\"\$1\"" _ "$OUT"
+OUT=$(BLINE_HOME="$W0" BLINE_FAKE_DISK_GB=500 "$RR/scripts/bline-ctl.sh" update --yes 2>&1); RC=$?
+chk "update on a folder that is not a git checkout refuses with exit 2, nothing changed" \
+  bash -c "[ $RC = 2 ] && grep -q 'no upstream branch' <<<\"\$1\"" _ "$OUT"
+printf 'repo=%s\nscripts=%s\nmodel=x\ndrafter=\nkeyfile=%s\nhost=127.0.0.1\ncopy_host=127.0.0.1\nport=1\nspill_gib=off\nshare_host=0\nbuild=%s\n' "$RR" "$RR/scripts" "$W0/api-key" "$W0/build" > "$W0/layout"
+: > "$W0/api-key"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" badcmd 2>&1); RC=$?
+chk "bline-ctl.sh usage names update, check-settings and reset-settings" \
+  bash -c "[ $RC = 2 ] && grep -q 'update|check-settings|reset-settings' <<<\"\$1\"" _ "$OUT"
+mv "$RR/scripts/bline-update.py" "$W0/bu-moved"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" status 2>&1); RC=$?
+mv "$W0/bu-moved" "$RR/scripts/bline-update.py"
+chk "status still works when bline-update.py is missing (the settings hook is guarded; no python error)" \
+  bash -c "[ $RC != 2 ] && ! grep -q Traceback <<<\"\$1\"" _ "$OUT"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" status 2>&1); RC=$?
+chk "status still works with bline-update.py back (the hook runs, silent when clean)" \
+  bash -c "[ $RC != 2 ] && ! grep -q Traceback <<<\"\$1\" && ! grep -q 'not a setting this version knows' <<<\"\$1\"" _ "$OUT"
 
 echo "== dry-run plans (nothing may be written)"
 for n in 1 2 3 5 8; do
@@ -158,6 +181,10 @@ chk "first run fails in the build step and says how to resume" bash -c "[ $RC !=
 chk "driver was fetched once before the failure" test "$(calls get-neo)" = 1
 inst --yes --port $((BP+10)); echo "$OUT" > "$W/e2e-run2.txt"
 chk "second run completes" test $RC = 0
+chk "install writes settings.meta (a fresh install starts clean)" test -f "$D/home/.bline/settings.meta"
+SOUT=$(BLINE_HOME="$D/home/.bline" "$RR/scripts/bline-ctl.sh" status 2>&1) || true
+chk "bline-ctl.sh status after a fresh install: clean, no stale-settings warnings" \
+  bash -c "! grep -qE 'not a setting this version knows|no recorded hash|changed since' <<<\"\$1\"" _ "$SOUT"
 chk "resume: driver not fetched again" test "$(calls get-neo)" = 1
 chk "resume: 'driver already unpacked' shown" has "driver already unpacked"
 chk "build ran twice in all (failed once, then ok)" test "$(calls build)" = 2

@@ -638,7 +638,7 @@ uninstall() {
     fi
   fi
   local x
-  for x in state added.list paths.conf layout layout.new api-key run logs spill clocks.saved aspm.saved hdr copies.env experts; do
+  for x in state added.list paths.conf layout layout.new api-key run logs spill clocks.saved aspm.saved hdr copies.env experts settings.meta backups; do
     [ -e "$BLINE_HOME/$x" ] && act "remove $BLINE_HOME/$x" rm -rf -- "${BLINE_HOME:?}/$x"
   done
   [ $DRY = 1 ] || rmdir "$BLINE_HOME" 2>/dev/null || true
@@ -1816,6 +1816,9 @@ else
   ok "router is up (port $ROUTER_PORT)"
 fi
 if [ $DRY = 1 ]; then plan "ask one question: POST $BASE/v1/chat/completions with the key from $KEYFILE (read from a file, not printed)"
+# A smoke-test failure here stops the install with a plain message (the servers stay as serve left
+# them; --uninstall removes everything). A smoke-test failure during a day-2 UPDATE is cleaned up
+# automatically: bline-update.py rolls code, engine binaries, layout and the stack back (exit 1/3/4).
 else
   ( umask 077; mkdir -p "$BLINE_HOME/hdr" ); chmod 700 "$BLINE_HOME/hdr"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$KEYFILE")" > "$BLINE_HOME/hdr/auth" )
@@ -1831,6 +1834,17 @@ else
   [ "$code" = 401 ] && ok "no key -> refused (401), as it should" || warn "a request without the key got HTTP $code (expected 401)"
 fi
 mark_done router
+
+# settings.meta so a fresh install starts clean: the first check-settings/reset-settings comparison has
+# something to compare against, and no stale-settings warning follows an install. Skipped in dry-run.
+if [ $DRY = 0 ]; then
+  if [ -f "$REPO/scripts/bline-update.py" ]; then
+    python3 -I "$REPO/scripts/bline-update.py" init-meta --bline-home "$BLINE_HOME" --repo "$REPO" >/dev/null 2>&1 ||
+      warn "could not write $BLINE_HOME/settings.meta (check-settings will say so on its first run)"
+  else
+    info "bline-update.py is missing: no settings.meta written (check-settings/reset-settings stay quiet)"
+  fi
+fi
 
 say ""
 say "${B}$([ $DRY = 1 ] && echo "Dry run finished: nothing was changed. This is what the real run would end with." || echo Done.)${Z}"
