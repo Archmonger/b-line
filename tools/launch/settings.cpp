@@ -978,6 +978,11 @@ const char *brief_of(std::string_view key) {
        "How many requests may wait for a free slot. One more gets HTTP 429 (busy).\n"
        "\n"
        "`0`  no limit"},
+      {"XEN_MAX_BODY_BYTES",
+       "The largest request body the server reads (a Content-Length above it, or the chunks a chunked upload accumulates). A larger one gets HTTP 413 before it is read.\n"
+       "\n"
+       "`67108864`  64 MiB (the default)\n"
+       "`-1`  no limit: a reverse proxy in front (nginx, Caddy, scripts/bline-router.py) may cap instead; the server then buffers whatever arrives."},
       {"XEN_QUEUE_POLICY",
        "Which waiting request gets the next free slot.\n"
        "\n"
@@ -2264,6 +2269,12 @@ std::vector<Spec> schema() {
     s.names = {{"0", "unlimited"}};
   }
   {
+    auto &s = add("XEN_MAX_BODY_BYTES", "Max request body", q, Kind::Int);
+    s.lo = -1;
+    s.names = {{"-1", "no limit"}};
+    s.unit = "bytes";
+  }
+  {
     auto &s = add("XEN_QUEUE_POLICY", "Queue policy", q, Kind::Choice);
     s.choices = {"fifo", "sjf"};
     s.names = {{"fifo", "fifo (arrival order)"}, {"sjf", "sjf (smallest max_tokens)"}};
@@ -3118,7 +3129,7 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
   if (!applies(s, arch)) return "ignored for " + std::string(arch);
   if (v("XEN_STUB") == "1") {  // the stub engine sits behind the real server: only network, capacity numbers and queue
     static const char *const used[] = {"XEN_MODEL", "XEN_MODELS_DIR", "XEN_HOST", "XEN_PORT", "XEN_SERVED_NAME", "XEN_SLOTS", "XEN_CONTEXT", "XEN_MAX_QUEUE",
-                                       "XEN_QUEUE_POLICY", "XEN_QUEUE_AGING", "XEN_QUEUE_TIMEOUT", "XEN_IDLE_TIMEOUT", "XEN_SSE_KEEPALIVE_MS", "XEN_STUB"};
+                                       "XEN_MAX_BODY_BYTES", "XEN_QUEUE_POLICY", "XEN_QUEUE_AGING", "XEN_QUEUE_TIMEOUT", "XEN_IDLE_TIMEOUT", "XEN_SSE_KEEPALIVE_MS", "XEN_STUB"};
     bool uses = false;
     for (const char *k : used)
       if (s.key == k) uses = true;

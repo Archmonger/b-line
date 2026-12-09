@@ -829,7 +829,7 @@ struct Server::Impl final : core::EventSink {
       break;
     }
     // Input queued behind a running request is bounded too.
-    if (c->in.size() > cfg.limits.max_body_bytes + cfg.limits.max_header_bytes) {
+    if (cfg.limits.body_limited() && c->in.size() > cfg.limits.max_body_bytes + cfg.limits.max_header_bytes) {
       close_conn(c);
       return;
     }
