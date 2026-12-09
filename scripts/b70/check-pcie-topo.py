@@ -378,6 +378,8 @@ def main():
             else:
                 unknown_pairs += 1
 
+    # 2+ cards, one of them behind the chipset: we have not tested tensor parallel across such a card, so no mode is recommended
+    chipset_cards = [c for c in cards if links[c]["chipset"]] if len(cards) > 1 else []
     if len(cards) <= 1:
         status = "single"
         rec_p2p = "peer"
@@ -408,7 +410,8 @@ def main():
         "unknown": unknown,
         "pairs": pairs,
         "status": status,
-        "recommended_p2p_mode": rec_p2p,
+        "recommended_p2p_mode": "" if chipset_cards and rec_p2p == "peer" else rec_p2p,
+        "chipset_cards": chipset_cards,
         "same_rc_quad": same_rc_quad,
         "link_warnings": link_warnings,
         "counts": {
@@ -434,7 +437,13 @@ def main():
             print(f"  {r['bdf']}  root-complex {r['root_complex']}{rp}{sw}  (via {r['source']})")
         for w in link_warnings:
             print("warning: PCIe link: " + w)
-        print(f"summary: status={status}  root_complexes={len(by_rc)}  recommended XEN_P2P_MODE={rec_p2p}")
+        if chipset_cards and rec_p2p == "peer":
+            print(f"summary: status={status}  root_complexes={len(by_rc)}  XEN_P2P_MODE: no recommendation (chipset-attached card: {', '.join(chipset_cards)})")
+            print(f"warning: card(s) {', '.join(chipset_cards)} hang off the chipset. We have not tested tensor parallel across such a card, so we do not recommend peer or host for it,")
+            print("         and we have not measured peer against host on this layout. Safest: one server per card (what a tester runs on this layout). If you try tensor parallel")
+            print("         across it and it fails or is slow, set XEN_P2P_MODE=host (inter-card data goes through host RAM; docs/transport.md). Nothing is changed for you.")
+        else:
+            print(f"summary: status={status}  root_complexes={len(by_rc)}  recommended XEN_P2P_MODE={rec_p2p}")
         if status == "cross-root-complex":
             print("warning: cards span multiple PCIe root complexes; direct P2P can trigger EPYC Data Fabric sync floods / PCIe CTO resets.")
             print("         Use XEN_P2P_MODE=host (safe) or move all 4 cards onto one PCIe root complex for full direct-P2P speed.")
