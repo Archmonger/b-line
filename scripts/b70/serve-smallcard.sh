@@ -52,6 +52,17 @@ export XEN_GRAPH_ROOM_MIB=${XEN_GRAPH_ROOM_MIB:-256}
 # Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
 ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
 
+# The hot-expert ranking decides WHICH experts stay on the card. A first start has none and places them by default (an unranked
+# 16 GB card read 85 / 104 tok/s for chat / code against 152 / 215 once ranked); the server records a ranking while serving, and only the NEXT
+# start uses it. So a copy of the ranking recorded on our test runs (route counts only, models/hot-rank/qwen4-35b-a3b.xrc) is put in place
+# when this model has none yet. XEN_HOT_RANK=<file> or XEN_HOT_RANK= (empty) skips this; an existing ranking is never touched.
+if [ "${XEN_HOT_RANK:-auto}" = auto ]; then
+  RANK_DIR=$PWD/.cache/experts/$(basename "${MODEL%/}"); RANK_SEED=$PWD/models/hot-rank/qwen4-35b-a3b.xrc
+  if [ ! -f "$RANK_DIR/hot-rank.xrc" ] && [ -f "$RANK_SEED" ]; then
+    mkdir -p "$RANK_DIR" && cp "$RANK_SEED" "$RANK_DIR/hot-rank.xrc" && echo "serve-smallcard: no hot-expert ranking for this model yet: seeded $RANK_DIR/hot-rank.xrc from models/hot-rank/ (the server keeps updating it while serving)" >&2
+  fi
+fi
+
 # The drafter needs the features it was trained on (--drafter-feat-tap 1, as serve-1card.sh): without them it accepts ~nothing.
 # The preset's XEN_DRAFTER=1 / XEN_DRAFTER_MODEL load it; NODRAFT=1 is the opt-out.
 if [ "${NODRAFT:-0}" = 1 ]; then export XEN_DRAFTER=0 XEN_DRAFTER_MODEL=; exec scripts/start-server.sh "$@"; fi

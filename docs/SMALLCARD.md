@@ -24,6 +24,8 @@ A capped B70 is a budget test, not a native small card: it has the B70's 608 GB/
 native speeds will be lower. The peak VRAM stayed under each cap. Treat the figures as what the budget and the drafter allow, and
 report a native card's numbers in an issue.
 
+**First start.** Which experts stay on the card comes from a recorded ranking, and the server only uses a ranking at the next start. An unranked first start (the default placement) read 85 / 104 tok/s for chat / code on the 16 GB class in our smoke test, against 152 / 215 once ranked. `serve-smallcard.sh` therefore puts a copy of the ranking recorded on our test runs (`models/hot-rank/qwen4-35b-a3b.xrc`, route counts only) in place when the model has none; the server keeps updating it from your traffic. `XEN_HOT_RANK=` (empty) turns that off.
+
 ## What B-Line already does for a card that is too small for all experts
 
 | part | switch | what it does here |

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <map>
@@ -146,6 +147,16 @@ int main() {
     };
     CHECK(doc.find(with_commas(hot12)) != std::string::npos, "SMALLCARD.md quotes the script's 12 GB hot-expert count %s", with_commas(hot12).c_str());
     CHECK(doc.find(with_commas(hot16)) != std::string::npos, "SMALLCARD.md quotes the script's 16 GB hot-expert count %s", with_commas(hot16).c_str());
+  }
+
+  // the shipped hot-expert ranking seed (XRC1: magic, int32 layers 40, int32 experts 256, doubles) that serve-smallcard.sh puts in place on a first start
+  {
+    const std::string lsc = slurp(root + "/scripts/b70/serve-smallcard.sh");
+    const std::string seed = slurp(root + "/models/hot-rank/qwen4-35b-a3b.xrc");
+    int32_t layers = 0, experts = 0;
+    if (seed.size() >= 12) std::memcpy(&layers, seed.data() + 4, 4), std::memcpy(&experts, seed.data() + 8, 4);
+    CHECK(seed.size() == 12 + 40u * 256u * 8u && seed.compare(0, 4, "XRC1") == 0 && layers == 40 && experts == 256, "the hot-rank seed is an XRC1 file for 40 layers x 256 experts (%zu bytes)", seed.size());
+    CHECK(lsc.find("models/hot-rank/qwen4-35b-a3b.xrc") != std::string::npos && lsc.find("never touched") != std::string::npos, "serve-smallcard.sh seeds a missing ranking and never touches an existing one");
   }
 
   // the defaults are untouched: the shipped Qwen4 preset still has every expert on two cards and no cap anywhere
