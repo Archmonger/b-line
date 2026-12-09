@@ -3740,7 +3740,7 @@ void test_sse_keepalive(const std::string &tokdir) {
     core::StubEngine stub(sc);
     SlowPrefillEngine slow(stub, delay_ms);
     Running r;
-    start_server(r, slow, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, ka_ms);
+    start_server(r, slow, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, {}, ka_ms);
     Run out;
     const std::pair<const char *, const std::string *> reqs[3] = {
         {"/v1/chat/completions", &chat_body}, {"/v1/completions", &comp_body}, {"/v1/responses", &resp_body}};
