@@ -655,6 +655,7 @@ class BatchEngine final : public Engine {
     // reasoning, it already closed the block itself, or the engine cut it), and the closing tokens still to emit.
     int32_t think_left = -1;
     std::vector<int32_t> think_force;
+    bool think_forced_tail = false;  // the last token emitted was the engine's close, not the model's pick (its drafts would continue the pick)
   };
   // A row to sample on the host: in (logits row), out (token, its logprob).
   struct Pick {

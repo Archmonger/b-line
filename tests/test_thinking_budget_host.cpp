@@ -329,7 +329,7 @@ void test_budget_off() {
   expect(b.out == a.out && b.cuts == 0, "budget 0: the same request without reasoning_open gives byte-identical output");
 
   // The feature on, but a request that does not start inside its reasoning block, is left alone.
-  const Ran d = run_one(Cfg{.budget = 8, .reasoning_open = false});
+  const Ran d = run_one(Cfg{.kind = ScriptModel::kAnswers, .budget = 8, .reasoning_open = false});
   expect(d.out == repeated(kAnsA, 20) && d.cuts == 0,
          "budget 8: a request whose prompt does not end inside its reasoning block is untouched (" + hex(d.out) + ")");
 }
@@ -383,7 +383,7 @@ void test_untouched_self_close() {
   expect(r.ran && r.out == want, "self-close(3) with budget 8: the model's own stream, untouched (" + hex(r.out) + ")");
   expect(r.cuts == 0, "self-close(3) with budget 8: no cut (the model closed its own block)");
   expect(std::find(r.out.begin(), r.out.end(), kCloseText) == r.out.end(), "self-close(3): the engine injected nothing");
-  expect(r.fed_close == 0 && r.fed_not_pick == 0, "self-close(3): every fed token was the model's own pick");
+  expect(r.fed_not_pick == 0, "self-close(3): every fed token was the model's own pick");  // (fed_close counts the model's own </think> too)
 
   // The budget is what cuts it when the model would have reasoned past the budget.
   const Ran d = run_one(Cfg{.kind = ScriptModel::kSelfClose, .self_close_at = 9, .budget = 8, .max_tokens = 20});

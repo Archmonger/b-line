@@ -333,6 +333,7 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (r.constraint) r.constraint->accept(tok);
   if (ev.n >= Event::kMaxTokens) throw std::logic_error("batch engine: a step kept more tokens than Event::kMaxTokens");
   ev.tokens[ev.n++] = tok;
+  r.think_forced_tail = forced;
   if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
@@ -361,8 +362,12 @@ bool BatchEngine::think_due(const Req &r) const {
   if (r.think_left <= 0) return true;  // the budget's reasoning tokens are out
   // The other half of the failure this feature fixes: a request that reasons until `max_tokens` runs dry answers with
   // nothing. When what is left cannot hold the close and a real answer, close now.
-  return r.params.max_tokens - r.generated <=
-         static_cast<int>(cfg_.thinking_close.size()) + BatchConfig::kThinkingHeadroom;
+  // the close is thinking_close plus the block's own end token when the string lacks it (think_cut appends it)
+  int close = static_cast<int>(cfg_.thinking_close.size());
+  if (cfg_.thinking_end >= 0 &&
+      std::find(cfg_.thinking_close.begin(), cfg_.thinking_close.end(), cfg_.thinking_end) == cfg_.thinking_close.end())
+    ++close;
+  return r.params.max_tokens - r.generated <= close + BatchConfig::kThinkingHeadroom;
 }
 
 void BatchEngine::think_cut(Req &r) {
@@ -867,7 +872,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     auto &a = acc[static_cast<size_t>(k)];
     const bool goes = fin[static_cast<size_t>(k)] == Finish::none;
     // a request with a thinking close queued drafts nothing: its next rows carry the engine's tokens
-    a.depth = goes && !lk_step && !think_pending(*active_[dec[static_cast<size_t>(k)]])
+    // (also none when the step's last token was the close's own: the drafts were made from the model's pick, which the close replaced)
+    a.depth = goes && !lk_step && !think_pending(*active_[dec[static_cast<size_t>(k)]]) && !active_[dec[static_cast<size_t>(k)]]->think_forced_tail
                   ? (uneq ? req_depth[gi] : depth)
                   : 0;
     gi += goes;
