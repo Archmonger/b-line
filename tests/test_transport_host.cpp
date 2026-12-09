@@ -841,7 +841,24 @@ void test_owner_boxes_xor_routing() {
 
 }  // namespace
 
+// the peer-residency error names the cause from the layout (issue #12: a chipset card, no P2PDMA path) and XEN_P2P_MODE=host
+void test_peer_residency_failure() {
+  const std::string plain = "fabric: zeContextMakeMemoryResident failed for a mailbox";
+  const std::string chip = u::peer_residency_failure("a mailbox", u::PciLink::SameRootComplex, "0000:03:00.0", "0000:0a:00.0");
+  expect(chip.rfind(plain, 0) == 0 && chip.find("no peer-to-peer path between cards 0000:03:00.0 and 0000:0a:00.0") != std::string::npos &&
+             chip.find("same-root-complex") != std::string::npos && chip.find("XEN_P2P_MODE=host") != std::string::npos &&
+             chip.find("p2pdma") != std::string::npos,
+         "peer residency failure: separate root ports name the cause and XEN_P2P_MODE=host");
+  expect(u::peer_residency_failure("a pair mailbox", u::PciLink::CrossRootComplex, "", "").find("these two cards") != std::string::npos,
+         "peer residency failure: no addresses -> 'these two cards'");
+  expect(u::peer_residency_failure("a mailbox", u::PciLink::Unknown, "a", "b").find("could not be read") != std::string::npos,
+         "peer residency failure: unreadable layout says so");
+  expect(u::peer_residency_failure("a mailbox", u::PciLink::SharedSwitch, "a", "b") == plain, "peer residency failure: shared switch -> the plain text (no wrong cause)");
+  expect(u::peer_residency_failure("a mailbox", u::PciLink::SameDevice, "a", "b") == plain, "peer residency failure: same device -> the plain text");
+}
+
 int main() {
+  test_peer_residency_failure();
   test_mode_parse();
   test_spin_backoff_parse();
   test_path_parser();

@@ -116,6 +116,12 @@ PciPath probe_sysfs_pci_path(std::string_view bdf, std::string_view sysfs_root =
 // Classify the PCIe link between two endpoints.
 PciLink classify_pci_link(const PciPath &a, const PciPath &b);
 
+// The error text when making a peer mailbox resident on another card fails (Fabric::alloc_mailbox), with the cause the
+// PCIe layout supports: cards that do not share a PCIe switch (the kernel then allows peer DMA only behind a whitelisted
+// host bridge; its log names the reason) or a layout we could not read. A shared switch or one device: the plain text.
+// `what` is "a mailbox" / "a pair mailbox"; a, b are the two cards' PCI addresses (may be empty).
+std::string peer_residency_failure(std::string_view what, PciLink link, std::string_view a, std::string_view b);
+
 // Pairwise PCIe topology over the ranks of a Fabric.
 struct PciTopology {
   std::vector<PciPath> paths;  // [rank]

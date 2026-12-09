@@ -89,7 +89,7 @@ void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
     if (o == r) continue;
     if (zeContextMakeMemoryResident(ctx_.handle(), devs_[o], p, bytes) != ZE_RESULT_SUCCESS) {
       release(p);
-      throw std::runtime_error("fabric: zeContextMakeMemoryResident failed for a mailbox");
+      throw std::runtime_error(util::peer_residency_failure("a mailbox", topo_.link(r, o), topo_.paths.at(r).endpoint, topo_.paths.at(o).endpoint));
     }
   }
   if (devs_.size() > 1) {  // the export (header): after the residency, as measured
@@ -111,7 +111,7 @@ void *Fabric::alloc_pair_mailbox(size_t r, size_t partner, size_t bytes) {
   if (partner != r && partner < devs_.size()) {
     if (zeContextMakeMemoryResident(ctx_.handle(), devs_[partner], p, bytes) != ZE_RESULT_SUCCESS) {
       release(p);
-      throw std::runtime_error("fabric: zeContextMakeMemoryResident failed for a pair mailbox");
+      throw std::runtime_error(util::peer_residency_failure("a pair mailbox", topo_.link(r, partner), topo_.paths.at(r).endpoint, topo_.paths.at(partner).endpoint));
     }
     ze_ipc_mem_handle_t h{};
     if (zeMemGetIpcHandle(ctx_.handle(), p, &h) != ZE_RESULT_SUCCESS) {

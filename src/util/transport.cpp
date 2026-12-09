@@ -178,6 +178,28 @@ const char *pci_link_name(PciLink link) {
   return "unknown";
 }
 
+std::string peer_residency_failure(std::string_view what, PciLink link, std::string_view a, std::string_view b) {
+  std::string msg = "fabric: zeContextMakeMemoryResident failed for ";
+  msg += what;
+  const std::string pair = (a.empty() || b.empty()) ? std::string("these two cards") : "cards " + std::string(a) + " and " + std::string(b);
+  switch (link) {
+    case PciLink::SameRootPort:
+    case PciLink::SameRootComplex:
+    case PciLink::CrossRootComplex:
+      msg += ": no peer-to-peer path between " + pair + " (PCIe link " + pci_link_name(link) +
+             ": they do not share a PCIe switch). The kernel allows peer DMA between such cards only when its host bridge is whitelisted; "
+             "`dmesg | grep -i p2pdma` names the reason on this host. Set XEN_P2P_MODE=host (inter-card data goes through host RAM), "
+             "or serve one card per server.";
+      break;
+    case PciLink::Unknown:
+      msg += ": peer-to-peer between " + pair + " was refused, and their PCIe layout could not be read. `dmesg | grep -i p2pdma` may name the reason. "
+             "XEN_P2P_MODE=host runs without any peer access.";
+      break;
+    default: break;
+  }
+  return msg;
+}
+
 PciPath parse_sysfs_pci_path(std::string_view canonical_path) {
   PciPath out;
   std::vector<std::string> parts;
