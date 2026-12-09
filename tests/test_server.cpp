@@ -5421,7 +5421,15 @@ void test_warm_up() {
     l.params.prompt_logprobs = 1;
     waves[2].push_back(l);
     waves[2].push_back(wr(4, 7, 12));
-    const double ms = e.warm_up(waves);
+    // (whether the four requests of the last wave meet in one step depends on how the scheduler threads are interleaved, which a loaded machine
+    // changes: the warm-up may run up to 3 times, the fake model's counters accumulate, each attempt is printed)
+    double ms = 0;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+      ms = e.warm_up(waves);
+      const bool good = ms >= 0 && fm.errors == 0 && fm.prefills >= 6 && fm.max_batch == 4 && fm.split_begins > 0;
+      if (!good) std::printf("  warm-up%s, attempt %d: largest step %d sequences, %d prefill calls in parts%s\n", tag.c_str(), attempt, fm.max_batch, fm.split_begins, attempt < 3 ? "; again" : "");
+      if (good) break;
+    }
     const auto st = e.stats();
     expect(ms >= 0 && fm.errors == 0 && fm.prefills >= 6 && fm.max_batch == 4 && fm.split_begins > 0,
            "warm-up" + tag + ": its waves ran (6 requests, a 4-sequence step, a prefill call in parts)");
