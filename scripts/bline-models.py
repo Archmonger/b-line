@@ -203,8 +203,10 @@ def group_of(entry):
 
 
 def sizes(entry):
-    return "%s%s GB download, %s GB on disk" % ("~" if entry.get("download_gib_approx") else "",
-                                                entry.get("download_gib", "?"), entry.get("disk_need_gib", "?"))
+    dl, disk = entry.get("download_gib"), entry.get("disk_need_gib")
+    dl = "?" if dl is None else dl
+    disk = "?" if disk is None else disk
+    return "%s%s GB download, %s GB on disk" % ("~" if entry.get("download_gib_approx") and dl != "?" else "", dl, disk)
 
 
 def card_line(entry):
@@ -394,6 +396,8 @@ def cmd_install(args, lib, catalog, entries):
         # scripts/download-model.sh has no --dry-run of its own: the plan is printed and nothing is fetched
         say("info", "licence: %s" % (entry.get("license_note") or "see the repository's own licence"))
         say("plan", "would run: %s" % shown)
+        say("plan", "into the folder: %s" % os.path.join(
+            os.environ.get("MODELS_DIR") or os.path.expanduser("~/models"), entry.get("local_dir_name") or ""))
         say("plan", "then start it with: XEN_MODEL_ENV=%s %s" % (entry.get("preset"), START_SERVER))
         say("ok", "dry run: nothing was downloaded")
         return 0

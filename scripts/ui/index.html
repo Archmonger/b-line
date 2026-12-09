@@ -276,6 +276,28 @@ table.models { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table.models th, table.models td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); }
 table.models th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; }
 
+/* ---- model picker (item 5 §5.4) ---- */
+.hw-banner { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.pills button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.model-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: var(--gap); }
+.model-card { display: flex; flex-direction: column; gap: 7px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--panel-2); padding: 12px 13px; }
+.model-card h3 { margin: 0; font-size: 14.5px; }
+.model-sub { font-size: 12px; color: var(--faint); font-family: var(--mono); overflow-wrap: anywhere; }
+.fit-reason { font-size: 12.5px; color: var(--dim); }
+.model-specs { font-size: 12.5px; color: var(--dim); display: flex; flex-direction: column; gap: 3px; }
+.model-speeds { font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
+.model-speeds .src { color: var(--faint); font-size: 11.5px; overflow-wrap: anywhere; }
+details.model-lic { font-size: 12.5px; }
+details.model-lic > summary { cursor: pointer; color: var(--dim); }
+details.model-lic > p { margin: 6px 0 0; color: var(--dim); overflow-wrap: anywhere; }
+.chip { display: inline-block; font-size: 11px; font-family: var(--mono); text-transform: uppercase; letter-spacing: .5px; border-radius: 999px; padding: 2px 8px; background: var(--chip); border: 1px solid var(--line); color: var(--dim); }
+.chip.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.chip.live { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.model-foot { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; margin-top: auto; }
+.model-foot code { overflow-wrap: anywhere; }
+.models-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
 /* ---- client setup ---- */
 .setup-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 14px; }
 .setup-meta .k { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); }
@@ -434,6 +456,22 @@ pre.snippet-body {
     <!-- Models panel -->
     <section id="panel-models" role="tabpanel" aria-labelledby="tab-models" tabindex="0" hidden>
       <div class="card">
+        <h2>Model picker</h2>
+        <p class="muted">
+          Fit is judged against this box right now, from <span class="mono">GET /ui/api/models</span> - read-only.
+          The page never installs or downloads anything; <em>Copy install command</em> only puts the command on
+          your clipboard, for you to run in your own terminal.
+        </p>
+        <div class="hw-banner" id="hw-banner" aria-label="Detected hardware"></div>
+        <div class="pills" id="model-pills" role="group" aria-label="Model filters"></div>
+        <p class="msg-line" id="models-msg" role="status" aria-live="polite"></p>
+        <div class="model-grid" id="model-grid"></div>
+        <div class="models-tools section-space">
+          <button type="button" id="models-refresh" class="ghost">Refresh</button>
+          <span class="faint" id="models-stamp"></span>
+        </div>
+      </div>
+      <div class="card section-space">
         <h2>Models served</h2>
         <div id="model-list-wrap"><p class="muted">Not loaded yet.</p></div>
       </div>
@@ -463,6 +501,7 @@ pre.snippet-body {
   var END_MODELS = "/v1/models";
   var END_CHAT = "/v1/chat/completions";
   var END_STATUS = "/ui/api/status";
+  var END_PICKER = "/ui/api/models";
   var END_HEALTH = "/health";
   var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
   var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
@@ -645,6 +684,7 @@ pre.snippet-body {
         setHealth(true, "endpoint up");
         startPolling();
         checkStatusOnce();
+        refreshModels();
       });
     }).catch(function () {
       setHealth(false, "endpoint unreachable");
@@ -679,6 +719,11 @@ pre.snippet-body {
     state.history = [];
     state.status = null;
     state.statusOk = false;
+    pk.data = null;
+    pk.filter = "all";
+    renderPicker();
+    setMsg($("models-msg"), "", null);
+    setText($("models-stamp"), "");
     clearNode($("chat-log"));
     populateModels([]);
     clearNode($("summary-cards"));
@@ -1307,6 +1352,235 @@ pre.snippet-body {
     return d;
   }
 
+  /* ========================= Part 5: model picker (item 5 §5.4) =======================
+     GET /ui/api/models (Bearer, read-only) -> hardware banner, filter pills, one card per
+     catalog entry with its fit badge, sizes, cards, measured speeds + doc note, licence
+     note and installed/active chips. "Copy install command" only puts
+     "scripts/bline-ctl.sh models install <id>" on the clipboard via navigator.clipboard;
+     the page itself never installs, downloads or executes anything over HTTP. Everything
+     here renders with createElement + textContent only: zero innerHTML, zero external
+     URLs, no new POST endpoint, no new browser storage. */
+  var FIT_META = {
+    "fits":         { label: "Fits",          cls: "up" },
+    "fits-slower":  { label: "Fits (slower)", cls: "warn" },
+    "needs-disk":   { label: "Needs disk",    cls: "warn" },
+    "does-not-fit": { label: "Does not fit",  cls: "down" }
+  };
+  var PICKER_FILTERS = [
+    { id: "all",       label: "All" },
+    { id: "fits",      label: "Fits my box" },
+    { id: "bline",     label: "B-Line Qwen4" },
+    { id: "xenithium", label: "Other Xenithium" }
+  ];
+  var pk = { data: null, filter: "all", loading: false };
+
+  function gibText(v) {
+    return (typeof v === "number" && isFinite(v)) ? intStr(v) + " GiB" : "?";
+  }
+  function cardSummary(hw) {
+    var cards = (hw && hw.cards) || [];
+    var counts = {}, order = [], i, c, name, vram;
+    for (i = 0; i < cards.length; i += 1) {
+      c = cards[i] || {};
+      name = String(c.model || c.name || "card");
+      vram = (c.card_vram_gib !== undefined) ? c.card_vram_gib : c.vram_gib;
+      if (typeof vram === "number" && isFinite(vram) && name.indexOf("GB") < 0) {
+        name += " (" + intStr(vram) + " GB)";
+      }
+      if (counts[name] === undefined) { counts[name] = 0; order.push(name); }
+      counts[name] += 1;
+    }
+    if (!order.length) { return "no Intel Arc Pro card"; }
+    var out = [];
+    for (i = 0; i < order.length; i += 1) { out.push(counts[order[i]] + " x " + order[i]); }
+    return out.join(", ");
+  }
+  function renderHardwareBanner(hw) {
+    var wrap = $("hw-banner");
+    if (!wrap) { return; }
+    clearNode(wrap);
+    hw = (hw && typeof hw === "object") ? hw : {};
+    var cards = Array.isArray(hw.cards) ? hw.cards : [];
+    var vramTotal = 0, i;
+    for (i = 0; i < cards.length; i += 1) {
+      vramTotal += Number((cards[i] || {}).card_vram_gib) || 0;
+    }
+    var stats = [
+      ["Cards", String(cards.length), cardSummary(hw)],
+      ["VRAM", cards.length ? intStr(vramTotal) + " GB" : "n/a", "sum of the detected cards"],
+      ["RAM available", gibText(hw.ram_available_gib),
+       (hw.ram_total_gib !== undefined && hw.ram_total_gib !== null) ? gibText(hw.ram_total_gib) + " total" : ""],
+      ["Free disk", gibText(hw.disk_free_gib), "where the models land"]
+    ];
+    for (i = 0; i < stats.length; i += 1) {
+      var stat = el("div", "stat");
+      stat.appendChild(el("div", "k", stats[i][0]));
+      stat.appendChild(el("div", "v", stats[i][1]));
+      if (stats[i][2]) { stat.appendChild(el("div", "u", stats[i][2])); }
+      wrap.appendChild(stat);
+    }
+  }
+  function groupOf(entry) {
+    var mode = entry && entry.install_mode;
+    if (mode === "upstream_download") { return "xenithium"; }
+    if (mode === "bline_install_sh") { return "bline"; }
+    return (entry && entry.tier) === "bline" ? "bline" : "xenithium";
+  }
+  function passFilter(entry) {
+    var fit = (entry && entry.fit) || {};
+    if (pk.filter === "fits") { return fit.status === "fits" || fit.status === "fits-slower"; }
+    if (pk.filter === "bline") { return groupOf(entry) === "bline"; }
+    if (pk.filter === "xenithium") { return groupOf(entry) === "xenithium"; }
+    return true;
+  }
+  function sizeLine(entry) {
+    var dl = (entry.download_gib === undefined || entry.download_gib === null)
+      ? "?" : (entry.download_gib_approx ? "~" : "") + intStr(entry.download_gib);
+    var disk = (entry.disk_need_gib === undefined || entry.disk_need_gib === null)
+      ? "?" : intStr(entry.disk_need_gib);
+    return dl + " GB download, " + disk + " GB on disk";
+  }
+  function cardLine(entry) {
+    var supported = Array.isArray(entry.cards_supported) ? entry.cards_supported : [];
+    var ram = entry.ram_gib_by_tp || {};
+    var keys = [], k;
+    for (k in ram) { if (Object.prototype.hasOwnProperty.call(ram, k)) { keys.push(k); } }
+    keys.sort();
+    var floor = [];
+    for (var i = 0; i < keys.length; i += 1) {
+      floor.push(intStr(ram[keys[i]]) + " GiB on " + keys[i] + (keys[i] === "1" ? " card" : " cards"));
+    }
+    var line = "cards " + (supported.length ? supported.join(", ") : "?") + " supported, " +
+      (entry.cards_recommended !== undefined && entry.cards_recommended !== null ? intStr(entry.cards_recommended) : "?") +
+      " recommended, " +
+      (entry.min_vram_per_card_gib !== undefined && entry.min_vram_per_card_gib !== null ? intStr(entry.min_vram_per_card_gib) : "?") +
+      " GB min per card";
+    return floor.length ? line + "; RAM floor " + floor.join(", ") : line;
+  }
+  function plainReason(fit) {
+    var reasons = (fit && fit.reasons) || [];
+    if (reasons.length) { return String(reasons[0]); }
+    var notes = (fit && fit.notes) || [];
+    return notes.length ? String(notes[0]) : "";
+  }
+  function installCmdFor(entry) {
+    var id = (entry && entry.id) ? String(entry.id) : "";
+    return (entry && typeof entry.install_cmd === "string" && entry.install_cmd)
+      ? entry.install_cmd
+      : "cd <your B-Line folder> && scripts/bline-ctl.sh models install " + id;
+  }
+  function modelCard(entry) {
+    var fit = (entry && entry.fit) || {};
+    var meta = FIT_META[fit.status] || { label: String(fit.status || "unknown"), cls: "" };
+    var card = el("article", "model-card");
+    card.appendChild(el("h3", null, entry.name || entry.id || "?"));
+    card.appendChild(el("div", "model-sub", (entry.id || "?") + (entry.variant ? " · " + entry.variant : "")));
+    var chips = el("div", "msg-tools");
+    chips.appendChild(el("span", "badge" + (meta.cls ? " " + meta.cls : ""), meta.label));
+    if (entry.installed) { chips.appendChild(el("span", "chip on", "installed")); }
+    if (entry.active) { chips.appendChild(el("span", "chip live", "active")); }
+    card.appendChild(chips);
+    var reason = plainReason(fit);
+    if (reason) { card.appendChild(el("p", "fit-reason", reason)); }
+    var specs = el("div", "model-specs");
+    specs.appendChild(el("div", null, sizeLine(entry)));
+    specs.appendChild(el("div", null, cardLine(entry)));
+    card.appendChild(specs);
+    var speeds = (entry.measured_speeds && typeof entry.measured_speeds === "object") ? entry.measured_speeds : null;
+    if (speeds) {
+      var sp = el("div", "model-speeds");
+      var k, any = false;
+      for (k in speeds) {
+        if (!Object.prototype.hasOwnProperty.call(speeds, k) || k === "source" || !speeds[k]) { continue; }
+        any = true;
+        sp.appendChild(el("div", null, "measured " + k.replace(/_/g, " ") + ": " + speeds[k]));
+      }
+      if (speeds.source) { sp.appendChild(el("div", "src", "source: " + speeds.source)); }
+      if (any || speeds.source) { card.appendChild(sp); }
+    }
+    if (entry.license_note) {
+      var lic = el("details", "model-lic");
+      lic.appendChild(el("summary", null, "Licence note"));
+      lic.appendChild(el("p", null, entry.license_note));
+      card.appendChild(lic);
+    }
+    var foot = el("div", "model-foot");
+    foot.appendChild(el("code", null, installCmdFor(entry)));
+    foot.appendChild(copyButton(function () { return installCmdFor(entry); }, "Copy install command"));
+    card.appendChild(foot);
+    return card;
+  }
+  function renderPicker() {
+    var grid = $("model-grid");
+    var pills = $("model-pills");
+    var i, btn;
+    if (pills) {
+      clearNode(pills);
+      for (i = 0; i < PICKER_FILTERS.length; i += 1) {
+        btn = el("button", "tiny ghost", PICKER_FILTERS[i].label);
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", pk.filter === PICKER_FILTERS[i].id ? "true" : "false");
+        btn.setAttribute("data-filter", PICKER_FILTERS[i].id);
+        btn.addEventListener("click", function (ev) {
+          pk.filter = ev.currentTarget.getAttribute("data-filter") || "all";
+          renderPicker();
+        });
+        pills.appendChild(btn);
+      }
+    }
+    if (!grid) { return; }
+    clearNode(grid);
+    var data = pk.data;
+    var models = (data && Array.isArray(data.models)) ? data.models : [];
+    renderHardwareBanner(data ? data.hardware : null);
+    if (!models.length) {
+      grid.appendChild(el("p", "muted", pk.data ? "No models in the payload." : "Not loaded yet - press Refresh."));
+      return;
+    }
+    var shown = 0;
+    for (i = 0; i < models.length; i += 1) {
+      if (!passFilter(models[i])) { continue; }
+      shown += 1;
+      grid.appendChild(modelCard(models[i]));
+    }
+    if (!shown) {
+      grid.appendChild(el("p", "muted", "No models match this filter."));
+    }
+  }
+  function refreshModels() {
+    if (!state.authed || pk.loading) { return; }
+    pk.loading = true;
+    var btn = $("models-refresh");
+    if (btn) { btn.disabled = true; }
+    setMsg($("models-msg"), "Loading the model catalog ...", null);
+    fetch(END_PICKER, { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
+      if (resp.status === 401 || resp.status === 403) {
+        setMsg($("models-msg"), "The endpoint rejected the key (HTTP " + resp.status + "). Lock and re-enter it.", "bad");
+        return null;
+      }
+      if (!resp.ok) {
+        setMsg($("models-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_PICKER + ".", "bad");
+        return null;
+      }
+      return resp.json().then(function (data) {
+        pk.data = (data && typeof data === "object") ? data : null;
+        renderPicker();
+        setMsg($("models-msg"), "", null);
+        setText($("models-stamp"), "fetched " + END_PICKER + " at " + new Date().toTimeString().slice(0, 8));
+      });
+    }).catch(function () {
+      setMsg($("models-msg"), "Cannot reach " + END_PICKER + " on this endpoint.", "bad");
+    }).then(function () {
+      pk.loading = false;
+      if (btn) { btn.disabled = false; }
+    });
+  }
+  function wirePicker() {
+    var btn = $("models-refresh");
+    if (btn) { btn.addEventListener("click", refreshModels); }
+    renderPicker();
+  }
+
   /* ---------------------------------- tabs & wiring ---------------------------------- */
   var TAB_IDS = ["chat", "status", "setup", "models"];
 
@@ -1319,6 +1593,7 @@ pre.snippet-body {
       setHidden(panel, TAB_IDS[i] !== name);
     }
     if (name === "setup" && state.authed) { checkStatusOnce(); }
+    if (name === "models" && state.authed) { refreshModels(); }
   }
 
   function wireTabs() {
@@ -1350,6 +1625,7 @@ pre.snippet-body {
   function init() {
     labelThemeButton();
     wireTabs();
+    wirePicker();
     selectTab("chat");
 
     $("connect-btn").addEventListener("click", function () {
@@ -1409,6 +1685,9 @@ pre.snippet-body {
     sendChat: sendChat,
     toggleTheme: toggleTheme,
     selectTab: selectTab,
+    refreshModels: refreshModels,
+    renderPicker: renderPicker,
+    pickerState: pk,
     state: state
   };
 
