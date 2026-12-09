@@ -12,6 +12,22 @@ W=$(realpath -m "${1:?WORKDIR}"); [ -n "$W" ] && [ "$W" != / ] || exit 2; mkdir 
 cleanup() { pkill -f -- "--key-file $W/" 2>/dev/null; pkill -f -- "$W/repo/scripts/bline-" 2>/dev/null; [ ! -f "$W/busy.pid" ] || kill "$(cat "$W/busy.pid")" 2>/dev/null
   [ ! -f "$W/holders.pid" ] || kill $(cat "$W/holders.pid") 2>/dev/null; true; }
 trap cleanup EXIT INT TERM
+# only processes this test started count as "another server": a pgrep that keeps pids this test listed (holders.pid) or whose
+# environment names this WORKDIR (its own copies, tagged BLINE_TAG=$BLINE_HOME:...). A real xenithium-server of the machine or the
+# fake ones of another job running the same test are invisible to the installer and bline-ctl here.
+mkdir -p "$W/pbin"
+cat > "$W/pbin/pgrep" <<PGREP
+#!/usr/bin/env bash
+out=\$(/usr/bin/pgrep "\$@") || exit 1
+keep=""
+while IFS= read -r line; do
+  pid=\${line%% *}; [[ \$pid =~ ^[0-9]+\$ ]] || continue
+  if { [ -f "$W/holders.pid" ] && grep -qx "\$pid" "$W/holders.pid"; } || tr '\\0' '\\n' < /proc/\$pid/environ 2>/dev/null | grep -qF -- "$W/"; then keep="\$keep\$line"\$'\\n'; fi
+done <<<"\$out"
+[ -n "\$keep" ] || exit 1
+printf '%s' "\$keep"
+PGREP
+chmod +x "$W/pbin/pgrep"; export PATH="$W/pbin:$PATH"
 PASS=0 FAIL=0
 # the installer runs from a scratch copy of the repo's scripts (it writes models/*.env and reads server.env in its repo)
 RR=$W/repo; rm -rf "$RR"; mkdir -p "$RR/models"; cp -r "$REPO/scripts" "$RR/"; cp -r "$REPO/docs" "$RR/"
@@ -54,7 +70,27 @@ hold() {  # hold FILE [TAG] : a process that keeps FILE open (as a program keeps
   if [ -n "${2:-}" ]; then ( export BLINE_TAG=$2; exec 3<"$1"; exec sleep 300 ) & else ( exec 3<"$1"; exec sleep 300 ) & fi
   HP=$!; echo "$HP" >> "$W/holders.pid"; for _ in $(seq 1 30); do [ -e "/proc/$HP/fd/3" ] && break; sleep 0.1; done
 }
-BP=${BLINE_TEST_PORT:-28300}
+# the test's base port: BLINE_TEST_PORT, else a random window of 200 ports that are all free on 127.0.0.1 right now (other jobs
+# on this machine run the same test; a fixed base made two runs share ports and fail in a cascade)
+free_window() { python3 -I - <<'PY'
+import random, socket
+for _ in range(200):
+    base = random.randrange(20000, 60000)
+    socks = []
+    try:
+        for p in range(base, base + 200):
+            s = socket.socket(); s.bind(("127.0.0.1", p)); socks.append(s)
+        print(base); break
+    except OSError:
+        pass
+    finally:
+        for s in socks: s.close()
+else:
+    print(28300)
+PY
+}
+BP=${BLINE_TEST_PORT:-$(free_window)}
+echo "test ports: $BP..$((BP+199))"
 
 echo "== syntax"
 for f in scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh scripts/b70/serve-qwen38.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
