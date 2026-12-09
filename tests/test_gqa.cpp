@@ -48,7 +48,7 @@ bool g_vrot = false;
 const char *kv_name(k::QsaKv kv) { return kv == k::QsaKv::i8 ? "int8" : kv == k::QsaKv::i8v4 ? (g_vrot ? "int8-v4h" : "int8-v4") : "bf16"; }
 
 struct BoundCmp {
-  double scaled = 0, w_dev = 0, w_ref = 0;
+  double scaled = 0, w_dev = 0, w_ref = 0, sum_err2 = 0, sum_ref2 = 0;
   size_t off = 0, n = 0;
   void add_row(const float *dev, const double *ref, int len) {
     double ss = 0;
@@ -56,6 +56,8 @@ struct BoundCmp {
     const double rms = std::sqrt(ss / len);
     for (int i = 0; i < len; ++i) {
       ++n;
+      sum_err2 += (dev[i] - ref[i]) * (dev[i] - ref[i]);
+      sum_ref2 += ref[i] * ref[i];
       off += dev[i] != bfr(static_cast<float>(ref[i]));
       const double sc = std::fabs(dev[i] - ref[i]) / std::max({std::fabs(ref[i]), rms, 1e-30});
       if (!(sc <= scaled)) {
@@ -70,6 +72,9 @@ struct BoundCmp {
     add_row(dev, r.data(), len);
   }
   bool ok(double bound, double frac) const { return n > 0 && scaled <= bound && off <= frac * n; }
+  // sqrt(sum (dev - ref)^2 / sum ref^2) over every element added: the error of the whole tensor, which one outlying
+  // element does not move (scaled is a maximum). From Xenithium upstream b90839a.
+  double rms_rel() const { return std::sqrt(sum_err2 / std::max(sum_ref2, 1e-30)); }
   std::string text() const {
     char b[160];
     std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (dev %.6g ref %.6g), %zu / %zu differ (%.3f %%)", scaled, w_dev, w_ref, off, n,
