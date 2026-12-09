@@ -1525,6 +1525,20 @@ void test_experts(const std::string &root) {
   std::string s = run({});
   expect(has(s, "recorded from this run on") && has(s, "server creates"), "experts: a MoE model without a ranking yet: the card and the list say the server records it");
   expect(!has(s, "invalid") && !has(s, "no hot-expert ranking"), "experts: a ranking that does not exist yet is not a problem (the server records it)");
+  // A seeded ranking (serve-smallcard.sh copies models/hot-rank/qwen4-35b-a3b.xrc to the model's file on a first start):
+  // the card and the list say it is saved, not that the server will record it from this run on.
+  mkdir((ex + "/moe-n").c_str(), 0755);
+  write_xrc(ex + "/moe-n/hot-rank.xrc", 2, 4, {10, 0, 0, 0, 0, 0, 0, 10});
+  {
+    App seeded(cfg);
+    Canvas sc;
+    sc.resize(160, 40);
+    seeded.draw(sc);
+    const std::string ss = screen(sc);
+    expect(has(ss, "ranking saved") && !has(ss, "recorded from this run on") && !has(ss, "server creates"),
+           "experts: a MoE model with a seeded ranking: the card and the list say it is saved, not that the server records it");
+  }
+  std::remove((ex + "/moe-n/hot-rank.xrc").c_str());
   expect(has(app.preview(), "--hot-rank") && has(app.preview(), ".cache/experts/moe-n/hot-rank.xrc"),
          "experts: the script resolves auto to the model's ranking file even before it exists (the server creates it)");
   // The launch checks mention the ranking.

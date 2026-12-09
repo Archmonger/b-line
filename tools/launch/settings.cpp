@@ -568,6 +568,15 @@ const char *brief_of(std::string_view key) {
        "Gives (1): + a free card for a second server.\n"
        "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
        "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
+      {"XEN_W8_ONE_CARD",
+       "Serve a qwen38 bake whose experts are 8-bit (`BITS=8`, qwen4-quant.md) on one card: the int8 experts alone take 30.1 GiB of a 31.3 GiB card, so the server refuses it on one card unless this is set.\n"
+       "\n"
+       "`empty`  refused at start on one card (the default): serve the bake on two cards\n"
+       "`1`  one card: most experts stay in host RAM and are read over PCIe every step\n"
+       "\n"
+       "Takes: - speed: most experts are read from host RAM over PCIe every step, so decode is far slower than on two cards.\n"
+       "Output: the same.\n"
+       "Note: `scripts/b70/serve-1card.sh` sets it for an 8-bit model."},
       {"XEN_Q38_CARD",
        "qwen38 with one card: which card it runs on, 0 or 1."},
       {"XEN_PREFILL_WIRE",
@@ -1645,6 +1654,13 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.choices = {"2", "4", "1"};  // TP1 TP4
     s.names = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
+  }
+  {  // the int8-experts escape hatch: qwen38's serve.cpp refuses a BITS=8 bake on one card unless this is set;
+    // scripts/b70/serve-1card.sh sets it. Not a start-server.sh setting, so .diag as XEN_PF_LOG.
+    auto &s = add("XEN_W8_ONE_CARD", "One-card int8 experts", cap, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
   }
   {
     auto &s = add("XEN_Q38_CARD", "TP1 card", cap, Kind::Int);
