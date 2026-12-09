@@ -754,6 +754,7 @@ def cmd_update(opts):
         snap, meta = create_snapshot(bhome, repo, build_dir, layout_path, running)
         emit("info", "snapshot: %s" % snap)
         applied = False
+        swapping = False
         try:
             # 5. apply the new code
             if tarball:
@@ -777,6 +778,7 @@ def cmd_update(opts):
             # 6. stage the new engine before stopping anything
             staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"))
             # 7. swap: stop -> rename -> start
+            swapping = True                    # from here the stack may be stopped
             swap_build_dir(repo, build_dir, staged, bhome, running)
             # 8. the live smoke test
             try:
@@ -784,7 +786,13 @@ def cmd_update(opts):
             except UpdateError as e:
                 e.stopped = True               # the new stack runs; rollback must bring the old one back
                 raise
-        except UpdateError as e:
+        except (UpdateError, OSError, subprocess.TimeoutExpired, Exception) as e:
+            # Any failure after the snapshot rolls back, not only UpdateError: an OSError (rename,
+            # disk) or a TimeoutExpired (stop/start) must not leave new code with stopped servers.
+            if not isinstance(e, UpdateError):
+                err = UpdateError("unexpected %s: %s" % (type(e).__name__, e), EXIT_FAILED)
+                err.stopped = swapping
+                e = err
             # 9. anything from here on rolls back; the exit code follows the spec's table.
             # restart only when the swap actually stopped the stack (e.stopped): a failure before
             # the swap leaves the running servers untouched, as the spec requires.

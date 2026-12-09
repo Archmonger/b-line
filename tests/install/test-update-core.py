@@ -445,6 +445,107 @@ check("prune_backups: covers settings-* too (newest kept)",
       "settings-20260101T000002A" in os.listdir(bdir) and "settings-20260101T000003A" in os.listdir(bdir)
       and "settings-20260101T000001A" not in os.listdir(bdir))
 
+# cmd_update: failures that are not UpdateError must still roll back; exit codes 3 and 4; non-TTY refusal
+import io as _io2, subprocess as _sp
+print("== section 4: cmd_update rollback gap, exit codes 3/4, non-TTY refusal")
+
+
+def mk_update_env(tag, running=False):
+    bare_u, clone_u = mkremote("cu-" + tag, V1)
+    pusher = os.path.join(WORK, "cu-%s-pusher" % tag)
+    sh("git", "clone", "-q", bare_u, pusher)
+    sh("git", "-C", pusher, "config", "user.email", "t@t")
+    sh("git", "-C", pusher, "config", "user.name", "t")
+    with open(os.path.join(pusher, "VERSION"), "w") as f:
+        f.write("v2\n")
+    sh("git", "-C", pusher, "commit", "-aqm", "v2")
+    sh("git", "-C", pusher, "push", "-q", "origin", "HEAD")
+    uh = os.path.join(WORK, "cu-%s-home" % tag)
+    ub = os.path.join(WORK, "cu-%s-build" % tag)
+    os.makedirs(os.path.join(uh, "run"), exist_ok=True)
+    os.makedirs(ub, exist_ok=True)
+    open(os.path.join(ub, "xenithium-server"), "w").write("ENGINE-V1")
+    open(os.path.join(uh, "layout"), "w").write("repo=%s\nbuild=%s\n" % (clone_u, ub))
+    return clone_u, uh, {"bline_home": uh, "yes": True}
+
+
+def run_cu(opts):
+    buf = _io2.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = LIB.cmd_update(opts)
+    return rc, buf.getvalue()
+
+
+_orig = {n: getattr(LIB, n) for n in ("stage_new_engine", "swap_build_dir", "rollback", "was_running")}
+
+
+def restore():
+    for n, f in _orig.items():
+        setattr(LIB, n, f)
+
+
+# 1. OSError after the code is applied: rolled back, exit 1, old commit restored
+cu_repo, cu_home, o = mk_update_env("oserr")
+v1sha = head_of(cu_repo)
+def _raise_os(*a, **k):
+    raise OSError(28, "No space left on device")
+LIB.stage_new_engine = _raise_os
+rc, out = run_cu(o)
+restore()
+check("cmd_update: OSError after apply -> exit 1, rolled back to the old commit",
+      rc == 1 and head_of(cu_repo) == v1sha and "rolled back" in out and "OSError" in out)
+
+# 2. TimeoutExpired during the swap: rollback runs and restarts the stack that was running
+cu_repo, cu_home, o = mk_update_env("timeout")
+seen = {}
+def _raise_to(*a, **k):
+    raise _sp.TimeoutExpired("bline-ctl stop", 300)
+def _fake_rb(snap, bhome, health_timeout=60, restart=None):
+    seen["restart"] = restart
+    return {"ok": True, "healthy": True, "errors": []}
+LIB.stage_new_engine = lambda *a, **k: os.path.join(WORK, "staged-none")
+LIB.swap_build_dir = _raise_to
+LIB.rollback = _fake_rb
+LIB.was_running = lambda bh: True
+rc, out = run_cu(o)
+restore()
+check("cmd_update: TimeoutExpired in the swap -> exit 1 and rollback called with restart=True",
+      rc == 1 and seen.get("restart") is True and "TimeoutExpired" in out)
+
+# 3. exit code 3: rolled back but the old stack is not healthy
+cu_repo, cu_home, o = mk_update_env("exit3")
+LIB.stage_new_engine = _raise_os
+LIB.rollback = lambda *a, **k: {"ok": True, "healthy": False, "errors": []}
+LIB.was_running = lambda bh: True
+rc, out = run_cu(o)
+restore()
+check("cmd_update: old stack unhealthy after rollback -> exit 3", rc == LIB.EXIT_UNHEALTHY == 3)
+
+# 4. exit code 4: the rollback itself errored
+cu_repo, cu_home, o = mk_update_env("exit4")
+LIB.stage_new_engine = _raise_os
+LIB.rollback = lambda *a, **k: {"ok": False, "healthy": None, "errors": ["boom"]}
+rc, out = run_cu(o)
+restore()
+check("cmd_update: rollback errors -> exit 4 with manual-recovery text",
+      rc == LIB.EXIT_ROLLBACK_ERROR == 4 and "manual recovery" in out)
+
+# 5. non-TTY without --yes: refused with exit 2, nothing changed
+cu_repo, cu_home, o = mk_update_env("notty")
+o.pop("yes")
+old_stdin = sys.stdin
+sys.stdin = _io2.StringIO("y\n")
+try:
+    LIB.cmd_update(o)
+    refused = None
+except LIB.UpdateError as e:
+    refused = e
+finally:
+    sys.stdin = old_stdin
+check("cmd_update: non-TTY without --yes refused with exit 2, tree unchanged",
+      refused is not None and refused.code == LIB.EXIT_PREFLIGHT and "--yes" in str(refused)
+      and head_of(cu_repo) == v1sha)
+
 # the thin CLI: --help works, update without a layout refuses with exit 2
 cli = os.path.join(REPO, "scripts", "bline-update.py")
 p = subprocess.run([sys.executable, "-I", cli, "--help"], capture_output=True, text=True,
