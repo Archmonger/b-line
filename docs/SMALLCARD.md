@@ -66,8 +66,10 @@ What moves it (12 GB class, from the script): 32K context 4,544 hot experts; 128
 at 64K context; 15.0 GiB (their Pro B50 value) gives 6,133 at 128K. A 10 GB Arc B570 (9.8 GiB) at 32K context gets 3,220 hot
 experts (31 %): it fits the budget but is the stretch case and is untested.
 
-Left out on purpose: vision (0.9 GiB), the DFlash drafter (0.37 GiB) and the MTP layer (0.42 GiB): each is worth 250-600 hot
-experts, and a drafter's gain depends on the expert union it touches. Drafters are a follow-up once plain decode is measured.
+Left out on purpose: vision (0.9 GiB) and the MTP layer (0.42 GiB), each worth 250-600 hot experts. **The DFlash 2 drafter is on**
+(`XEN_DRAFTER=1`, 0.37 GiB weights + about 0.15 GiB graphs = about 330 hot experts; `scripts/smallcard-budget.py --drafter`): the
+first capped run (c321, 16 GiB cap) had it off and accepted 1.01-1.11 tokens per step at 112 tok/s, against 3.59 and 329 tok/s on the
+whole card. The tables above are the no-drafter budget; subtract the drafter's row for the presets (16 GB class: 6,319 hot, 62 %).
 
 ### Host RAM
 
@@ -192,8 +194,10 @@ Build and run: `scripts/build-host.sh` then `ctest -L host` (CMake registers `sm
    31 % and the time by 22 % at 8.5K. Worth a follow-up once step 4 shows the real cost.
 3. **No disk tier.** Xe Serve reads experts that do not fit host RAM straight from NVMe (`--moe-host-gb`, O_DIRECT) so 16 GB RAM
    PCs work. B-Line needs the host RAM (about 45 GiB with the engram table resident, a 32 GB host with `XEN_PLE_RESIDENT=0`).
-4. **No drafter** on the small presets (their VRAM is worth more as hot experts until measured). Xe Serve's best B580 numbers use
-   their MTP head; ours has an MTP layer (`XEN_MTP`, 0.42 GiB) to try after plain decode is known.
+4. **Drafter** now on (DFlash 2, `XEN_DRAFTER_MODEL`, `--drafter-feat-tap 1` in the launcher), not yet measured on a capped card: the
+   estimate is 160 tok/s (120-200) on the 16 GiB cap, 125 on the 11.8 cap, from the measured 112 tok/s plain run and the step time of
+   the full card; a drafted step verifies 8 rows, so it needs the union of their cold experts. `NODRAFT=1` turns it off. The MTP layer
+   (`XEN_MTP`, 0.42 GiB) is still untried.
 5. **10 GB (B570)** fits the budget at 32K context but has no preset of its own; the installer takes it with the 12 GB preset and a
    warning.
 6. **PCIe link.** Both target cards are x8; a B70 test overstates the link. Record `current_link_width` in every result.

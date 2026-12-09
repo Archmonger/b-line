@@ -57,6 +57,7 @@ moe_rows near-tie tolerance in tests/test_moe.cpp (test only); DFlash2 licence w
 
 Fixes prompted by tester reports (issues #4, #5, and community feedback; all engine defaults unchanged unless noted):
 
+- Small-card presets now run the DFlash 2 drafter (they had it off, so 1.01 tokens per step); launcher passes `--drafter-feat-tap 1`, `NODRAFT=1` opts out.
 - Small cards, experimental, off by default (branch `bline-smallcard`; the idea is Xe Serve's, Apache-2.0): `XEN_VRAM_CAP_GIB`
   (every budget sees at most that much VRAM per card: sysman size and free memory, `Device::budget_vram`, `--plan`; refused
   at start when not 4-1024), presets `qwen4-35b-a3b-small12` / `-small16` (opt-in by name), `scripts/b70/serve-smallcard.sh`,

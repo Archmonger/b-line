@@ -1,6 +1,6 @@
 // B-Line · small-card gate (docs/SMALLCARD.md): the two presets for 12 and 16 GB Arc cards, the budget script behind the
 // document's table, and the document itself. Host only, no GPU, no model. Checks: each preset is opt-in (XEN_PRESET_EXPLICIT),
-// one card, no vision, no drafter, a reserve of at least 0.5 GiB (OUT_OF_RESOURCES below ~100 MiB free), small prompt chunks, a
+// one card, no vision, the DFlash 2 drafter ON (it was off: 1.01 accepted per step), a reserve of at least 0.5 GiB (OUT_OF_RESOURCES below ~100 MiB free), small prompt chunks, a
 // KV pool that is the context of one user; the budget at the cap leaves the card's VRAM for hot experts with the headroom kept;
 // the numbers quoted in the document are the script's; Xe Serve is credited; the default presets are untouched.
 // Written for B-Line (a fork of Niluthon's Xenithium); Apache-2.0.
@@ -89,7 +89,10 @@ int main() {
     auto get = [&](const char *k) { return e.count(k) ? e.at(k) : std::string("<unset>"); };
     CHECK(get("XEN_PRESET_EXPLICIT") == "1", "%s: opt-in only (never picked by a model's auto lookup)", r.id);
     CHECK(get("XEN_Q38_TP") == "1" && get("XEN_SLOTS") == "1", "%s: one card, one user", r.id);
-    CHECK(get("XEN_VISION") == "0" && get("XEN_DRAFTER") == "0" && get("XEN_MTP").empty() && get("XEN_DRAFTER_MODEL").empty(), "%s: no vision, no drafter, no MTP (their VRAM is the hot experts')", r.id);
+    CHECK(get("XEN_VISION") == "0" && get("XEN_MTP").empty(), "%s: no vision, no MTP layer (their VRAM is the hot experts')", r.id);
+    CHECK(get("XEN_DRAFTER") == "1" && get("XEN_DRAFTER_MODEL").find("Dflash2") != std::string::npos && get("XEN_DRAFTER_CUT") == "0", "%s: the DFlash 2 drafter is on (a drafter-off small card accepted 1.01-1.11 tokens per step)", r.id);
+    const std::string launcher = slurp(root + "/scripts/b70/serve-smallcard.sh");
+    CHECK(launcher.find("--drafter-feat-tap 1") != std::string::npos && launcher.find("NODRAFT") != std::string::npos, "serve-smallcard.sh passes --drafter-feat-tap 1 and has the NODRAFT opt-out");
     const double reserve = std::atof(get("XEN_RESERVE").c_str());
     CHECK(reserve >= 0.5, "%s: reserve %.2f GiB >= 0.5 (OUT_OF_RESOURCES below ~100 MiB free)", r.id, reserve);
     CHECK(std::atoi(get("XEN_PREFILL_CHUNK").c_str()) > 0 && std::atoi(get("XEN_PREFILL_CHUNK").c_str()) <= 2048, "%s: small prompt chunks", r.id);
@@ -100,7 +103,7 @@ int main() {
 
     // the budget at the class's cap (the script restates arch.cpp / serve.cpp's arithmetic)
     bool ran = false;
-    const auto b = run_budget("--card " + std::to_string(r.cap) + " --context " + std::to_string(r.ctx) + " --reserve " + get("XEN_RESERVE") + " --chunk " + get("XEN_PREFILL_CHUNK") + " --json", ran);
+    const auto b = run_budget("--card " + std::to_string(r.cap) + " --context " + std::to_string(r.ctx) + " --reserve " + get("XEN_RESERVE") + " --chunk " + get("XEN_PREFILL_CHUNK") + " --drafter --json", ran);
     if (!ran) {
       std::printf("note: python3 or the budget script not runnable here: the budget checks of %s are skipped\n", r.id);
       continue;
@@ -108,7 +111,7 @@ int main() {
     CHECK(b.at("room_for_hot") > 0 && b.at("hot") > 0, "%s: room is left for hot experts (%.2f GiB)", r.id, b.at("room_for_hot"));
     CHECK(b.at("hot_share") >= r.min_hot_share, "%s: hot share %.2f >= %.2f", r.id, b.at("hot_share"), r.min_hot_share);
     // headroom: the weights, runtime, KV, spare blobs and hot experts leave at least the reserve (>= 0.5 GiB) of the cap
-    const double booked = b.at("dense") + b.at("runtime") + b.at("kv") + b.at("exchange") + b.at("stage") + b.at("hot") * 1622016.0 / 1073741824.0;
+    const double booked = b.at("dense") + b.at("runtime") + b.at("kv") + b.at("exchange") + b.at("stage") + b.at("drafter") + b.at("hot") * 1622016.0 / 1073741824.0;
     CHECK(r.cap - booked >= 0.5 - 1e-9 && r.cap - booked >= reserve - 1e-9, "%s: %.2f GiB of %.1f GiB left after everything (>= reserve %.2f, >= 0.5)", r.id, r.cap - booked, r.cap, reserve);
     CHECK(b.at("cold_gib") > 0 && b.at("cold_gib") < 12, "%s: cold experts in host RAM %.1f GiB", r.id, b.at("cold_gib"));
     // the cap switch leaves exactly this class on a B70's sysman size
@@ -116,6 +119,13 @@ int main() {
     const uint64_t sysman = static_cast<uint64_t>(31.89 * 1073741824.0);
     CHECK(u::vram_cap_valid(u::vram_cap_text()) && std::abs(static_cast<double>(sysman - u::vram_cap_cut(sysman)) / 1073741824.0 - r.cap) < 1e-3, "%s: a %.1f GiB cap leaves exactly that of a B70", r.id, r.cap);
     unsetenv("XEN_VRAM_CAP_GIB");
+  }
+
+  // the budget with the drafter: it costs hot experts (about 330), never the reserve
+  {
+    bool ok = false;
+    const auto d = run_budget("--card 15.8 --context 131072 --drafter --json", ok), n = run_budget("--card 15.8 --context 131072 --json", ok);
+    if (ok) CHECK(d.at("drafter") > 0.3 && n.at("hot") - d.at("hot") > 200 && n.at("hot") - d.at("hot") < 600, "the drafter costs %.0f hot experts", n.at("hot") - d.at("hot"));
   }
 
   // the document: credit, the switch, the numbers of the script's table

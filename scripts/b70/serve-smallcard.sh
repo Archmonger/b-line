@@ -15,7 +15,7 @@
 #   CARD       the Level Zero device index                                                                          [0]
 #   MODEL      the baked 4-bit model folder                                                                [~/models/qwen4-35b-a3b-w4]
 #   PORT / HOST and any XEN_* override as in serve-1card.sh (XEN_CONTEXT, XEN_RESERVE, XEN_PLE_RESIDENT=0 for a 32 GB host ...)
-# Not here: the DFlash drafter, the MTP layer and vision (their VRAM is the hot experts'), the 4,096-row prompt chunk.
+# Here: the DFlash 2 drafter (XEN_DRAFTER_MODEL; NODRAFT=1 turns it off). Not here: the MTP layer, vision, the 4,096-row prompt chunk.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SMALL=${SMALL:-12}
@@ -52,4 +52,9 @@ export XEN_GRAPH_ROOM_MIB=${XEN_GRAPH_ROOM_MIB:-256}
 # Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
 ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
 
-exec scripts/start-server.sh "$@"
+# The drafter needs the features it was trained on (--drafter-feat-tap 1, as serve-1card.sh): without them it accepts ~nothing.
+# The preset's XEN_DRAFTER=1 / XEN_DRAFTER_MODEL load it; NODRAFT=1 is the opt-out.
+if [ "${NODRAFT:-0}" = 1 ]; then export XEN_DRAFTER=0 XEN_DRAFTER_MODEL=; exec scripts/start-server.sh "$@"; fi
+DM=${XEN_DRAFTER_MODEL:-$HOME/models-qwen4/Qwen4-35B-A3B-Dflash2}
+[ -f "${DM/#\~/$HOME}/config.json" ] || { echo "serve-smallcard: no DFlash 2 drafter at $DM (set XEN_DRAFTER_MODEL, or NODRAFT=1)" >&2; exit 1; }
+exec scripts/start-server.sh --drafter-feat-tap 1 "$@"

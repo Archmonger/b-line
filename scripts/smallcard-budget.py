@@ -13,6 +13,7 @@ config numbers. An ESTIMATE until a capped B70 run measures it (docs/SMALLCARD.m
 import argparse, json, sys
 
 GIB = 2**30
+DRAFT = True  # the presets run the DFlash 2 drafter (scripts/smallcard-budget.py table() with DRAFT = False)
 # Qwen4-35B-A3B (config.json): hidden 2048, 40 layers (every 4th full attention), 16 q / 2 kv heads of 256, 256 experts,
 # top 8, expert width 512, 4 hyper-connection streams, vocab 248,320
 H, L, FULL, V = 2048, 40, 10, 248320
@@ -51,15 +52,18 @@ def runtime_gib(slots, chunk, step_rows64=False):  # qwen38/serve.cpp kRuntimeGi
     return 1.153 + 0.0525 * slots + 0.000533 * max(0, chunk - 512) + (0.42 if step_rows64 else 0.0)
 
 
-def budget(card_gib, context, slots=1, reserve=0.75, chunk=1024, spare=32, cold_stage=128):
+DRAFTER_GIB = 0.37 + 0.15  # DFlash 2 weights (serve.cpp kDFlashGiB) + its graphs and block scratch (an estimate)
+
+
+def budget(card_gib, context, slots=1, reserve=0.75, chunk=1024, spare=32, cold_stage=128, drafter=False):
     d = dense_gib()
     rt = runtime_gib(slots, chunk)
     kv = KV_BYTES_PER_TOKEN * context * slots / GIB
     exch = spare * EXPERT_BYTES / GIB  # the live exchange's spare blobs
     stage = cold_stage * EXPERT_BYTES / GIB  # the prompt reads' cold-expert stage
-    room = card_gib - d - rt - reserve - kv - exch - stage
+    room = card_gib - d - rt - reserve - kv - exch - stage - (DRAFTER_GIB if drafter else 0.0)
     hot = max(0, min(ALL_EXPERTS, int(room * GIB / EXPERT_BYTES)))
-    return dict(card=card_gib, dense=d, runtime=rt, reserve=reserve, kv=kv, kv_tokens=context * slots, exchange=exch, stage=stage,
+    return dict(card=card_gib, drafter=DRAFTER_GIB if drafter else 0.0, dense=d, runtime=rt, reserve=reserve, kv=kv, kv_tokens=context * slots, exchange=exch, stage=stage,
                 room_for_hot=room, hot=hot, hot_share=hot / ALL_EXPERTS, cold_gib=(ALL_EXPERTS - hot) * EXPERT_BYTES / GIB)
 
 
@@ -73,11 +77,29 @@ def speed(b, card_bw_gbs, pcie_gbs, hit):
     return dict(base_ms=base_ms, miss_mb=miss_bytes / 1e6, miss_ms=miss_ms, tok_s=1000 / (base_ms + miss_ms))
 
 
+# Drafted decode, calibrated on the one measured capped run (c321: 1 B70 capped to 16 GiB, 7,170 hot of 10,240 = 70 %, the CPU path
+# on): plain 112 tok/s = 7.1 ms of compute + ~1.8 ms of cold-expert time per token; the full card drafted 329 tok/s at 3.59
+# accepted per step = 10.9 ms per step. A drafted step verifies a block of 8 rows, so the cold experts it needs are the UNION of the
+# rows' experts (the drafts are close in topic, so less than 8x: 8 * rows^0.7 per layer, our assumption), not 8.
+MEAS_COLD_MS, MEAS_HOT = 1.8, 7170 / 10240
+STEP_MS, ACCEPT, UNION = 10.9, 3.3, 8 * 8 ** 0.7  # accepted per step: 3.59 measured on the full card, less for the cold path
+
+
+def speed_drafted(b, card_bw_gbs, pcie_gbs, accept=ACCEPT, union=UNION):
+    """tok/s with the DFlash 2 drafter from the measured calibration above (scaled by bandwidth and link, 604 GB/s / 12 GB/s)."""
+    miss = (1 - b["hot_share"]) / (1 - MEAS_HOT)
+    plain_cold = MEAS_COLD_MS * miss * 12.0 / pcie_gbs
+    step = STEP_MS * 604 / card_bw_gbs + plain_cold * union / 8
+    plain = 1000 / (1000 / 141 * 604 / card_bw_gbs + plain_cold)
+    return dict(step_ms=step, plain=plain, tok_s=accept * 1000 / step, lo=(accept - 0.5) * 1000 / (STEP_MS * 604 / card_bw_gbs + plain_cold * 1.0 * 1.0 * 45 / 8),
+                hi=(accept + 0.29) * 1000 / (STEP_MS * 604 / card_bw_gbs + plain_cold * 26 / 8))
+
+
 def table():
     out = []
     for name, cap, ctx, bw, pcie in (("12 GB (B580)", 11.8, 65536, 453, 10.0), ("16 GB (Pro B50)", 15.8, 131072, 222, 12.0)):
-        b = budget(cap, ctx)
-        out.append((name, b, [(h, speed(b, bw, pcie, h)) for h in (0.80, 0.90, 0.95, 0.97)]))
+        b = budget(cap, ctx, drafter=DRAFT)
+        out.append((name, b, [(h, speed(b, bw, pcie, h)) for h in (0.80, 0.90, 0.95, 0.97)], speed_drafted(b, bw, pcie)))
     return out
 
 
@@ -88,19 +110,21 @@ def main():
     ap.add_argument("--slots", type=int, default=1)
     ap.add_argument("--reserve", type=float, default=0.75)
     ap.add_argument("--chunk", type=int, default=1024)
+    ap.add_argument("--drafter", action="store_true", help="budget the DFlash 2 drafter (the presets have it on)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     if a.card:
-        b = budget(a.card, a.context, a.slots, a.reserve, a.chunk)
+        b = budget(a.card, a.context, a.slots, a.reserve, a.chunk, drafter=a.drafter)
         print(json.dumps(b, indent=1) if a.json else "\n".join(f"{k:14s}{v:10.3f}" if isinstance(v, float) else f"{k:14s}{v:10d}" for k, v in b.items()))
         return 0
-    for name, b, rows in table():
+    for name, b, rows, dr in table():
         print(f"\n{name}: card {b['card']} GiB, context {b['kv_tokens']:,}")
         for k in ("dense", "runtime", "reserve", "kv", "exchange", "stage", "room_for_hot"):
             print(f"  {k:14s}{b[k]:7.2f} GiB")
         print(f"  hot experts   {b['hot']:7,d} of {ALL_EXPERTS:,} ({b['hot_share']*100:.0f} %), cold in host RAM {b['cold_gib']:.1f} GiB")
         for h, s in rows:
             print(f"  hit {h:.2f}: {s['miss_mb']:6.1f} MB/token over PCIe -> {s['tok_s']:5.1f} tok/s")
+        print(f"  drafted ({b['drafter']:.2f} GiB drafter, hot share above): plain {dr['plain']:.0f} -> {dr['tok_s']:.0f} tok/s ({dr['lo']:.0f}-{dr['hi']:.0f}), {dr['step_ms']:.1f} ms a step")
     return 0
 
 
