@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "note": "Mirrors are tried in order. Every file is checked against the sha256 list that ships with the installer, so a mirror is never trusted for content, only for bandwidth. opt_in mirrors (third parties) are used only with --mirror NAME or --allow-opt-in-mirrors. The revs here are the ones scripts/install.sh pins.",
+  "targets": {
+    "qwen4-35b-a3b-bline-int4": {
+      "manifest": "qwen4-35b-a3b-bline-int4.sha256",
+      "sums_file": "SHA256SUMS",
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int4/resolve/{rev}/{path}",
+          "rev": "d22d73d8e36bb86eaa60c696c576925df694e557",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/Qwen4-35B-A3B-B-Line-int4/resolve/{rev}/{path}",
+          "rev": "d22d73d8e36bb86eaa60c696c576925df694e557",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    },
+    "qwen4-35b-a3b-bline-int8": {
+      "manifest": "qwen4-35b-a3b-bline-int8.sha256",
+      "sums_file": "SHA256SUMS",
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8/resolve/{rev}/{path}",
+          "rev": "2cbb88a9619d1c8455d9f6b290d703a784acd087",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/Qwen4-35B-A3B-B-Line-int8/resolve/{rev}/{path}",
+          "rev": "2cbb88a9619d1c8455d9f6b290d703a784acd087",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    }
+  }
+}
