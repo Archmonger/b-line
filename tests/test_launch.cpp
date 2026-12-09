@@ -988,7 +988,7 @@ void test_app(const std::string &root) {
   cfg.live = false;
   App app(cfg);
   Canvas c;
-  c.resize(120, 36);
+  c.resize(120, 38);
   auto run = [&](std::initializer_list<Key> ks) {
     for (const Key &k : ks) {
       app.handle(k);
