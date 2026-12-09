@@ -211,7 +211,7 @@ def link_findings(bdf, rec, sysfs_root):
     """
     dev_dir = os.path.join(sysfs_root, "bus", "pci", "devices")
     dev = read_text(os.path.join(dev_dir, bdf, "device")).lower().removeprefix("0x")
-    out = {"slot_width": None, "slot_max_width": None, "bridges": 0, "chipset": False, "warnings": []}
+    out = {"slot_width": None, "slot_max_width": None, "bridges": 0, "chipset": False, "findings": [], "slot_speed": ""}
     if not rec or rec.get("source") != "sysfs" or not rec.get("bridges"):
         return out
     rp = rec["bridges"][0]
@@ -226,16 +226,39 @@ def link_findings(bdf, rec, sysfs_root):
         read_text(os.path.join(dev_dir, rp, "vendor")).lower() == "0x8086"
     deep = len(rec["bridges"]) >= 4
     out["chipset"] = pch or deep
+    speed = read_text(os.path.join(dev_dir, rp, "current_link_speed")) or read_text(os.path.join(dev_dir, rp, "max_link_speed"))
+    out["slot_speed"] = speed
     if out["chipset"]:
         why = "an Intel chipset (PCH) root port" if pch else f"{len(rec['bridges'])} bridges between its root port and the card (an extra switch, usually the chipset)"
-        out["warnings"].append(f"{bdf}: the card hangs off the chipset or an extra switch ({why}). Its traffic shares the chipset's link to the CPU "
-                               "(usually x4) with every other device on it: loads and tensor-parallel traffic between cards are slow. Use a slot wired to the CPU.")
+        out["findings"].append(("chipset", why, bdf))
     if dev in X16_DEVS and width is not None and width < 16:
-        out["warnings"].append(f"{bdf}: the slot is x{width}, a x16 card (Arc Pro {TARGET_DEVS[dev][-3:]}) gets half or less of its bandwidth "
-                               f"({'a bifurcated x8/x8 slot, a riser, or a chipset slot' if width >= 8 else 'a narrow slot'}). One card is fine; tensor-parallel across cards and model loads "
-                               "run slower. Put the cards in x16 slots on separate CPU root ports if the board allows.")
+        out["findings"].append(("narrow", width, bdf, speed, dev))
     elif dev not in X16_DEVS and width is not None and width < 8:
-        out["warnings"].append(f"{bdf}: the slot is x{width}; loads and multi-card traffic are slow.")
+        out["findings"].append(("narrow-small", width, bdf, speed, dev))
+    return out
+
+
+def render_findings(links):
+    """One warning per kind of finding, naming every card it applies to (12 cards in x8 slots are one line, not 12)."""
+    groups = {}
+    for lk in links:
+        for f in lk["findings"]:
+            key = (f[0], f[1]) + ((f[3], f[4]) if f[0].startswith("narrow") else ())
+            groups.setdefault(key, []).append(f[2])
+    out = []
+    for key, cards in groups.items():
+        who = ", ".join(cards) if len(cards) <= 4 else f"{', '.join(cards[:4])} and {len(cards) - 4} more"
+        n = f"{len(cards)} card{'s' if len(cards) != 1 else ''} ({who})"
+        if key[0] == "chipset":
+            out.append(f"{n}: hang off the chipset or an extra switch ({key[1]}). The chipset's link to the CPU (usually x4) is shared with everything else on it: "
+                       "loads and tensor-parallel traffic between cards are slow. Use a slot wired to the CPU.")
+        elif key[0] == "narrow":
+            w, sp = key[1], (key[2] or "").replace(" PCIe", "")
+            out.append(f"{n}: slot is x{w}{' at ' + sp if sp else ''}, a x16 card gets at most half of its bandwidth "
+                       f"({'a bifurcated x8/x8 slot, a riser, or a chipset slot' if w >= 8 else 'a narrow slot'}). One card is fine; tensor-parallel across cards "
+                       "and model loads run slower. If the board wiring is fixed this is expected: nothing to change.")
+        else:
+            out.append(f"{n}: slot is x{key[1]}; loads and multi-card traffic are slow.")
     return out
 
 
@@ -327,7 +350,7 @@ def main():
             })
 
     links = {c: link_findings(c, info.get(c), args.sysfs) for c in cards}
-    link_warnings = [w for c in cards for w in links[c]["warnings"]]
+    link_warnings = render_findings([links[c] for c in cards])
     for row in card_rows:
         lk = links[row["bdf"]]
         row["slot_width"], row["slot_max_width"], row["chipset"] = lk["slot_width"], lk["slot_max_width"], lk["chipset"]

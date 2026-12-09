@@ -920,35 +920,37 @@ inst --dry-run --model qwen38 --port $BP
 chk "qwen38 on a 32 GB host: no low-RAM line (qwen4 settings only)" bash -c "! grep -q 'low-RAM settings' <<<\"\$1\"" _ "$OUT"
 echo "== PCIe link check: slot width and chipset warnings (check-pcie-topo.py, start-server.sh)"
 mktopo() {  # mktopo NAME DEVICE ROOTPORT RP_CUR RP_MAX [EXTRA_BRIDGE_COUNT] -> sets TS (a fake sysfs root): the card at 0000:30:00.0 behind ROOTPORT, a switch pair of its own and EXTRA bridges
-  TS=$W/topo-$1; rm -rf "$TS"; local dev=$2 rp=$3 chain="" b i bd
+  TS=$W/topo-$1; [ -n "${KEEP:-}" ] || rm -rf "$TS"; local cb=${CARDBDF:-0000:30:00.0} dev=$2 rp=$3 chain="" b i bd
   mkdir -p "$TS/bus/pci/devices"
   chain="$TS/devices/pci0000:00/$rp"; mkdir -p "$chain"
-  echo 0x8086 > "$chain/vendor"; echo "$4" > "$chain/current_link_width"; echo "$5" > "$chain/max_link_width"
+  echo 0x8086 > "$chain/vendor"; echo "$4" > "$chain/current_link_width"; echo "$5" > "$chain/max_link_width"; echo "16.0 GT/s PCIe" > "$chain/current_link_speed"
   ln -s "../../../devices/pci0000:00/$rp" "$TS/bus/pci/devices/$rp"
   rel="$rp"
   for i in $(seq 1 $((${6:-0} + 2))); do
-    bd="0000:$(printf '%02x' $((10+i))):00.0"; chain="$chain/$bd"; rel="$rel/$bd"; mkdir -p "$chain"; echo 0x8086 > "$chain/vendor"
+    bd="0000:$(printf '%02x' $((10+${BROFF:-0}+i))):00.0"; chain="$chain/$bd"; rel="$rel/$bd"; mkdir -p "$chain"; echo 0x8086 > "$chain/vendor"
     ln -s "../../../devices/pci0000:00/$rel" "$TS/bus/pci/devices/$bd"
   done
-  chain="$chain/0000:30:00.0"; rel="$rel/0000:30:00.0"; mkdir -p "$chain"
+  chain="$chain/$cb"; rel="$rel/$cb"; mkdir -p "$chain"
   echo 0x8086 > "$chain/vendor"; echo "$dev" > "$chain/device"; echo 0x030000 > "$chain/class"
-  ln -s "../../../devices/pci0000:00/$rel" "$TS/bus/pci/devices/0000:30:00.0"
+  ln -s "../../../devices/pci0000:00/$rel" "$TS/bus/pci/devices/$cb"
 }
 topo() { OUT=$(python3 -I "$REPO/scripts/b70/check-pcie-topo.py" --sysfs "$TS" --no-lspci "$@" 2>&1); RC=$?; }
 mktopo x16 0xe223 0000:00:01.1 16 16;  topo --warn-only
 chk "link check: B70 in a x16 slot: no warning, exit 0" bash -c "[ $RC = 0 ] && [ -z \"\$1\" ]" _ "$OUT"
 mktopo x8 0xe223 0000:00:01.1 8 8;  topo --warn-only
-chk "link check: B70 in a x8 (bifurcated) slot: warns, names the slot width and tensor parallel, exit 0" bash -c "[ $RC = 0 ] && grep -q 'the slot is x8' <<<\"\$1\" && grep -q 'tensor-parallel' <<<\"\$1\" && grep -q '0000:30:00.0' <<<\"\$1\"" _ "$OUT"
+chk "link check: B70 in a x8 (bifurcated) slot: warns, names the slot width and tensor parallel, exit 0" bash -c "[ $RC = 0 ] && grep -q 'slot is x8 at 16.0 GT/s' <<<\"\$1\" && grep -q 'tensor-parallel' <<<\"\$1\" && grep -q '0000:30:00.0' <<<\"\$1\"" _ "$OUT"
 topo
 chk "link check: the full report shows the slot width, the warning, and keeps the exit code of the topology (0 for one card)" bash -c "[ $RC = 0 ] && grep -q 'slot x8' <<<\"\$1\" && grep -q 'warning: PCIe link' <<<\"\$1\"" _ "$OUT"
 topo --json
 chk "link check: --json carries link_warnings and per-card slot widths" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert len(d[\"link_warnings\"])==1 and d[\"cards\"][0][\"slot_max_width\"]==8' \"\$1\"" _ "$OUT"
+KEEP=1 CARDBDF=0000:31:00.0 BROFF=20 mktopo x8 0xe223 0000:00:01.3 8 8; topo --warn-only
+chk "link check: 2 cards in x8 slots: ONE warning naming both and the speed (not one per card)" bash -c "[ \$(grep -c 'warning: PCIe link' <<<\"\$1\") = 1 ] && grep -q '2 cards (0000:30:00.0, 0000:31:00.0)' <<<\"\$1\" && grep -q 'expected: nothing to change' <<<\"\$1\"" _ "$OUT"
 mktopo idle 0xe223 0000:00:01.1 4 16;  topo --warn-only
 chk "link check: a root port idling at x4 but set up for x16: no warning" bash -c "[ -z \"\$1\" ]" _ "$OUT"
 mktopo pch 0xe223 0000:00:1c.0 16 16;  topo --warn-only
-chk "link check: a card on an Intel chipset root port (00:1c.0): chipset warning" bash -c "grep -q 'hangs off the chipset' <<<\"\$1\" && grep -q 'Intel chipset (PCH)' <<<\"\$1\"" _ "$OUT"
+chk "link check: a card on an Intel chipset root port (00:1c.0): chipset warning" bash -c "grep -q 'hang off the chipset' <<<\"\$1\" && grep -q 'Intel chipset (PCH)' <<<\"\$1\"" _ "$OUT"
 mktopo deep 0xe223 0000:00:01.2 16 16 1;  topo --warn-only
-chk "link check: 4 bridges between root port and card (an extra switch): chipset warning" bash -c "grep -q 'hangs off the chipset' <<<\"\$1\" && grep -q '4 bridges' <<<\"\$1\"" _ "$OUT"
+chk "link check: 4 bridges between root port and card (an extra switch): chipset warning" bash -c "grep -q 'hang off the chipset' <<<\"\$1\" && grep -q '4 bridges' <<<\"\$1\"" _ "$OUT"
 mktopo b60 0xe211 0000:00:01.1 8 8;  topo --warn-only
 chk "link check: a B60 (a x8 card) in a x8 slot: no warning" bash -c "[ -z \"\$1\" ]" _ "$OUT"
 mktopo x8 0xe223 0000:00:01.1 8 8
