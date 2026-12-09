@@ -4194,7 +4194,10 @@ void test_chat_special_markup() {
                             "\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
   const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
   auto serve = [&](const char *format, const std::string &script, const std::function<void(Running &, RecEngine &)> &run) {
-    const auto chat = text::open_chat_format(format);
+    // B-Line: Qwen4's format is picked from a checkpoint folder's config.json (arch qwen38), not by a format name
+    std::string here = __FILE__;
+    here = here.substr(0, here.find_last_of('/')) + "/data/qwen4";
+    const auto chat = std::string(format) == "qwen4" ? text::open_chat_format("qwen38", here, "builtin", nullptr) : text::open_chat_format(format);
     core::StubConfig sc;
     sc.model.name = "test-model";
     sc.model.max_model_len = 4096;

@@ -12,6 +12,7 @@ xenithium_test(row-reader-host LIBS xenithium_model)  # q38-q4 (B4): RowReader::
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 xenithium_test(chat LIBS xenithium_text)
+xenithium_test(toolcall-set LIBS xenithium_text)  # the six agent tasks of a tester (read, search, tests, weather, ticket, no tool) as raw Qwen3.8 outputs through the chat parser
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
