@@ -167,8 +167,8 @@ machine bad "1"; KERNEL=6.8.0-31-generic inst --dry-run
 chk "old kernel stops" bash -c "[ $RC != 0 ] && grep -q 'kernel 6.8.0-31-generic is too old' <<<\"\$1\"" _ "$OUT"
 machine bad0 0; inst --dry-run
 chk "no card stops, names the PCI id to look for" bash -c "[ $RC != 0 ] && grep -q 'no Arc Pro B70' <<<\"\$1\"" _ "$OUT"
-machine badram 2 24; inst --dry-run
-chk "too little RAM stops (needs 29 GiB)" bash -c "[ $RC != 0 ] && grep -q 'at least 29 GiB' <<<\"\$1\"" _ "$OUT"
+machine badram 2 24; inst --dry-run --low-ram off
+chk "too little RAM (--low-ram off) in a dry run: reported (needs 29 GiB) as a warning, the dry run goes on (exit 0)" bash -c "[ $RC = 0 ] && grep -q 'warn  RAM: 24 GiB available' <<<\"\$1\" && grep -q 'at least 29 GiB' <<<\"\$1\"" _ "$OUT"
 machine baddisk 2; DISK=50 inst --dry-run
 chk "too little disk stops with the numbers" bash -c "[ $RC != 0 ] && grep -q 'GiB are needed' <<<\"\$1\"" _ "$OUT"
 CUR_W=4 machine badw 2; inst --dry-run
@@ -872,13 +872,13 @@ inst --model qwen38 --dry-run --port $BP
 chk "qwen38 2 cards (64 GiB RAM): TP2, 16 slots, warns cold experts in RAM, upstream 145/214 reference" bash -c "[ $RC = 0 ] && grep -q 'Qwen3.8-Flash-Next on 2 cards per copy (TP2)' <<<\"\$1\" && grep -q 'XEN_SLOTS=16' <<<\"\$1\" && grep -q '145 tok/s (1 user) / ~214 tok/s (16 users)' <<<\"\$1\"" _ "$OUT"
 PCI_RCS=00,00 machine q38_2low 2 40
 inst --model qwen38 --dry-run --port $BP
-chk "qwen38 2 cards with 40 GiB RAM: stops (needs at least 48 GiB)" bash -c "[ $RC != 0 ] && grep -q 'needs at least 48 GiB free host RAM' <<<\"\$1\"" _ "$OUT"
+chk "qwen38 2 cards with 40 GiB RAM: in a dry run: reported, goes on (needs at least 48 GiB)" bash -c "[ $RC = 0 ] && grep -q 'needs at least 48 GiB free host RAM' <<<\"\$1\"" _ "$OUT"
 machine q38_1 1 80
 inst --model qwen38 --dry-run --port $BP
 chk "qwen38 1 card (80 GiB RAM): TP1, 4 slots, warns experts in RAM, no inter-card P2P" bash -c "[ $RC = 0 ] && grep -q 'Qwen3.8-Flash-Next on 1 card per copy (TP1)' <<<\"\$1\" && grep -q 'XEN_SLOTS=4' <<<\"\$1\" && grep -q '1-card mode (TP1), no inter-card P2P' <<<\"\$1\"" _ "$OUT"
 machine q38_1low 1 56
 inst --model qwen38 --dry-run --port $BP
-chk "qwen38 1 card with 56 GiB RAM: stops (needs at least 64 GiB)" bash -c "[ $RC != 0 ] && grep -q 'needs at least 64 GiB free host RAM' <<<\"\$1\"" _ "$OUT"
+chk "qwen38 1 card with 56 GiB RAM: in a dry run: reported, goes on (needs at least 64 GiB)" bash -c "[ $RC = 0 ] && grep -q 'needs at least 64 GiB free host RAM' <<<\"\$1\"" _ "$OUT"
 
 # 7) Flag guards, --no-drafter, and --model-dir content matching (incl. rejecting Qwen4 2048-hidden drafter)
 PCI_RCS=00,00,00,00 machine q38_flags 4 256
@@ -1003,6 +1003,18 @@ chk "--low-ram with a bad value: refused" bash -c "[ $RC = 2 ] && grep -q -- '--
 inst --yes --port $((BP+170))
 chk "32 GB host real run: copies.env holds both low-RAM settings" bash -c "[ $RC = 0 ] && grep -qx 'XEN_PLE_RESIDENT=0' '$D/home/.bline/copies.env' && grep -qx 'XEN_PREFIX_CACHE_GIB=3' '$D/home/.bline/copies.env' && grep -q 'preset written to' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine lrmem 1 32
+printf 'MemTotal: 31472492 kB\nMemAvailable: 12582912 kB\n' > "$D/meminfo"   # dzbodula's 32 GB desktop: 30 GiB total, 12 GiB available
+MEMLOCK=8192 inst --dry-run --port $BP
+chk "32 GB host, 12 GiB free, low-RAM auto: the RAM check passes (table not counted), reads 30 GiB" bash -c "[ $RC = 0 ] && grep -q 'RAM: 30 GiB (12 available): room for 1 server copies with the low-RAM settings' <<<\"\$1\" && ! grep -q 'STOP\|at least 29' <<<\"\$1\"" _ "$OUT"
+chk "low-RAM on: no memlock warning for the table" hasnt "memlock hard limit"
+inst --yes --low-ram off --port $((BP+171))
+chk "same host, --low-ram off, real run: stops as before (needs 29 GiB)" bash -c "[ $RC != 0 ] && grep -q 'at least 29 GiB free' <<<\"\$1\" && grep -q -- '--low-ram off' <<<\"\$1\"" _ "$OUT"
+MEMLOCK=8192 inst --dry-run --low-ram off --port $BP
+chk "same host, --low-ram off, dry run: the warning, then the rest of the dry run (exit 0), memlock warned" bash -c "[ $RC = 0 ] && grep -q 'warn  RAM: 12 GiB available' <<<\"\$1\" && grep -q 'memlock hard limit' <<<\"\$1\"" _ "$OUT"
+machine lr64 1 64
+inst --dry-run --port $BP
+chk "64 GB host: unchanged (counts the table, no low-RAM settings)" bash -c "[ $RC = 0 ] && grep -q 'room for 2 server copies (each holds a 21 GB table in RAM, plus 8 GiB spare)' <<<\"\$1\" && grep -q 'low-RAM settings: not needed' <<<\"\$1\"" _ "$OUT"
 machine lr256 1 256
 inst --dry-run --port $BP
 chk "256 GB host: not needed, no plan line" bash -c "grep -q 'low-RAM settings: not needed' <<<\"\$1\" && ! grep -q 'low-RAM settings in' <<<\"\$1\"" _ "$OUT"

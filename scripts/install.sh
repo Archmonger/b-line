@@ -62,11 +62,12 @@ SERVED_NAME=qwen4-35b-a3b                        # the name the copies answer to
 W8_ONE_CARD_EXPERTS_GIB=30  # an 8-bit copy on ONE card: its int8 experts (30.1 GiB) do not fit the card; those not on it are read from host RAM
 ENGRAM_GIB=21          # Qwen4: the server copies this table into RAM at load, once per copy
 RAM_MARGIN_GIB=8       # ... and wants this much more available
+LOW_RAM_COPY_GIB=3     # with the low-RAM settings a copy holds only its prefix cache (XEN_PREFIX_CACHE_GIB=3) in RAM, not the table
 SLOTS=16
 FROM_SOURCE=0
 BUILD_FROM_SOURCE=0         # --build-from-source: compile the engine here (what the installer always does)
 LOW_RAM_REQ=auto            # --low-ram auto|on|off
-LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads about 31 GiB)
+LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads 30 GiB: MemTotal 31,472,492 kB)
 LOW_RAM_PRESET="XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3"   # issues #11 (32 GB, 2x B65) and #12
 unset BITS; BITS=4
 
@@ -800,39 +801,9 @@ hard() { if [ $DRY = 1 ]; then warn "$1"; else die "$1"; fi; }   # a stop, only 
 RAM_TOT=$(meminfo_gib MemTotal); RAM_AV=$(meminfo_gib MemAvailable)
 [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { RAM_TOT=$BLINE_FAKE_RAM_GB; RAM_AV=$BLINE_FAKE_RAM_GB; }
 if sup_running; then RAM_AV=$RAM_TOT; fi   # our copies hold RAM now; they are restarted below
-if [ "$MODEL_KIND" = qwen38 ]; then
-  case $COPIES_OF in
-    4) Q38_RAM_NEED=$Q38_RAM_TP4_GIB ;;
-    2) Q38_RAM_NEED=$Q38_RAM_TP2_GIB ;;
-    1) Q38_RAM_NEED=$Q38_RAM_TP1_GIB ;;
-  esac
-  MAX_COPIES=$(( RAM_AV / Q38_RAM_NEED ))
-  if [ "$MAX_COPIES" -lt 1 ]; then
-    die "RAM: $RAM_AV GiB available. A ${COPIES_OF}-card Qwen3.8-Flash-Next copy needs at least $Q38_RAM_NEED GiB free host RAM ($([ "$COPIES_OF" = 4 ] && echo "24 GiB prefix cache + host staging/overhead" || echo "cold routed experts in pinned host RAM + prefix cache + overhead")). Close programs or add memory."
-  fi
-  ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES ${COPIES_OF}-card Qwen3.8 cop$([ "$MAX_COPIES" = 1 ] && echo y || echo ies) (at least $Q38_RAM_NEED GiB each)"
-else
-  MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_GIB ))
-  if [ "$N_SMALL" -gt 0 ]; then
-    # a small-card copy also keeps the experts that do not fit its card in RAM (docs/SMALLCARD.md: 8.9 GiB at 12 GB, 5.4 at 16, ~12 at 10 GB)
-    SMALL_COLD_GIB=6; [ "$SMALL_CLASS" != 12 ] || SMALL_COLD_GIB=9; [ "$N_B570" = 0 ] || SMALL_COLD_GIB=12
-    MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / (ENGRAM_GIB + SMALL_COLD_GIB) ))
-    # never refuse the first copy here: the warning below says what a smaller host must set
-    [ "$MAX_COPIES" -ge 1 ] || MAX_COPIES=1
-  fi
-  if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ]; }; then
-    # the first copy is a 1-card copy: the table plus the experts that do not fit its card
-    W8_NEED=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB + RAM_MARGIN_GIB))
-    [ "$RAM_AV" -ge "$W8_NEED" ] || die "RAM: $RAM_AV GiB available. An 8-bit copy on one card keeps about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM (they do not fit the card) plus a ${ENGRAM_GIB} GB table, and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $W8_NEED GiB free. Close programs, add memory, or use 2 cards per copy (needs only $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB)."
-    ok "RAM: $RAM_TOT GiB ($RAM_AV available): enough for a 1-card 8-bit copy (about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM + a ${ENGRAM_GIB} GB table, plus ${RAM_MARGIN_GIB} GiB spare; each further 1-card copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB more)"
-  elif [ "$MAX_COPIES" -lt 1 ]; then
-    die "RAM: $RAM_AV GiB available. One server copy copies a ${ENGRAM_GIB} GB table into RAM and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory."
-  else
-    ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
-  fi
-fi
 # low-RAM settings (issues #11, #12): on a small host the 21 GB per-layer table does not fit in RAM next to the rest, and the
-# 8 GiB prefix cache pushes it into swap. Chosen here for qwen4, printed, and written to copies.env below.
+# 8 GiB prefix cache pushes it into swap. Chosen here for qwen4 BEFORE the RAM check (that check leaves the table out when it is on),
+# printed, and written to copies.env below.
 LOW_RAM_EFF=0
 if [ "$MODEL_KIND" = qwen4 ]; then
   case $LOW_RAM_REQ in
@@ -844,13 +815,54 @@ if [ "$MODEL_KIND" = qwen4 ]; then
       else info "low-RAM settings: not needed ($RAM_TOT GiB RAM is $LOW_RAM_BELOW_GIB GiB or more; --low-ram on forces them)"; fi ;;
   esac
 fi
+if [ "$MODEL_KIND" = qwen38 ]; then
+  case $COPIES_OF in
+    4) Q38_RAM_NEED=$Q38_RAM_TP4_GIB ;;
+    2) Q38_RAM_NEED=$Q38_RAM_TP2_GIB ;;
+    1) Q38_RAM_NEED=$Q38_RAM_TP1_GIB ;;
+  esac
+  MAX_COPIES=$(( RAM_AV / Q38_RAM_NEED ))
+  if [ "$MAX_COPIES" -lt 1 ]; then
+    hard "RAM: $RAM_AV GiB available. A ${COPIES_OF}-card Qwen3.8-Flash-Next copy needs at least $Q38_RAM_NEED GiB free host RAM ($([ "$COPIES_OF" = 4 ] && echo "24 GiB prefix cache + host staging/overhead" || echo "cold routed experts in pinned host RAM + prefix cache + overhead")). Close programs or add memory."
+    MAX_COPIES=1   # (a dry run goes on; a real run has stopped)
+  fi
+  ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES ${COPIES_OF}-card Qwen3.8 cop$([ "$MAX_COPIES" = 1 ] && echo y || echo ies) (at least $Q38_RAM_NEED GiB each)"
+else
+  # low-RAM settings on: XEN_PLE_RESIDENT=0, so the 21 GB table is read through the page cache, not copied into RAM; a copy then
+  # holds only its prefix cache (LOW_RAM_COPY_GIB) next to the spare margin
+  ENGRAM_RAM_GIB=$ENGRAM_GIB; [ "$LOW_RAM_EFF" = 0 ] || ENGRAM_RAM_GIB=$LOW_RAM_COPY_GIB
+  MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_RAM_GIB ))
+  if [ "$N_SMALL" -gt 0 ]; then
+    # a small-card copy also keeps the experts that do not fit its card in RAM (docs/SMALLCARD.md: 8.9 GiB at 12 GB, 5.4 at 16, ~12 at 10 GB)
+    SMALL_COLD_GIB=6; [ "$SMALL_CLASS" != 12 ] || SMALL_COLD_GIB=9; [ "$N_B570" = 0 ] || SMALL_COLD_GIB=12
+    MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / (ENGRAM_GIB + SMALL_COLD_GIB) ))
+    # never refuse the first copy here: the warning below says what a smaller host must set
+    [ "$MAX_COPIES" -ge 1 ] || MAX_COPIES=1
+  fi
+  if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ]; }; then
+    # the first copy is a 1-card copy: the table plus the experts that do not fit its card
+    W8_NEED=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB + RAM_MARGIN_GIB))
+    [ "$RAM_AV" -ge "$W8_NEED" ] || hard "RAM: $RAM_AV GiB available. An 8-bit copy on one card keeps about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM (they do not fit the card) plus a ${ENGRAM_GIB} GB table, and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $W8_NEED GiB free. Close programs, add memory, or use 2 cards per copy (needs only $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB)."
+    ok "RAM: $RAM_TOT GiB ($RAM_AV available): enough for a 1-card 8-bit copy (about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM + a ${ENGRAM_GIB} GB table, plus ${RAM_MARGIN_GIB} GiB spare; each further 1-card copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB more)"
+  elif [ "$MAX_COPIES" -lt 1 ]; then
+    if [ "$LOW_RAM_EFF" = 1 ]; then
+      hard "RAM: $RAM_AV GiB available. With the low-RAM settings a server copy keeps its ${LOW_RAM_COPY_GIB} GiB prefix cache in RAM (the ${ENGRAM_GIB} GB table is read from disk) and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((LOW_RAM_COPY_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory."
+    else
+      hard "RAM: $RAM_AV GiB available. One server copy copies a ${ENGRAM_GIB} GB table into RAM and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory.$([ "$LOW_RAM_REQ" = off ] && echo " (--low-ram off: the low-RAM settings, which read the table from disk, are not used.)")"
+    fi
+    [ "$DRY" = 0 ] || MAX_COPIES=1   # a dry run goes on to show the rest
+  else
+    if [ "$LOW_RAM_EFF" = 1 ]; then ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies with the low-RAM settings (each holds a ${LOW_RAM_COPY_GIB} GiB prefix cache in RAM, the ${ENGRAM_GIB} GB table is read from disk, plus ${RAM_MARGIN_GIB} GiB spare)"
+    else ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"; fi
+  fi
+fi
 if [ "$N_SMALL" -gt 0 ] && [ "$RAM_AV" -lt 45 ]; then
   warn "RAM: $RAM_AV GiB available; a small-card copy wants about 45 GiB (the ${ENGRAM_GIB} GB table + the experts that stay in host RAM + working room). Below that set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is read from disk: slower prompts) and expect it to be tight on a 32 GB host."
 fi
 
 if [ "$MODEL_KIND" = qwen4 ]; then
   MEMLOCK_H=${BLINE_FAKE_MEMLOCK_KB:-$(ulimit -Hl 2>/dev/null || echo unlimited)}
-  if [[ $MEMLOCK_H =~ ^[0-9]+$ ]] && [ "$MEMLOCK_H" -lt $(( (ENGRAM_GIB + 3) * 1048576 )) ]; then
+  if [ "$LOW_RAM_EFF" = 0 ] && [[ $MEMLOCK_H =~ ^[0-9]+$ ]] && [ "$MEMLOCK_H" -lt $(( (ENGRAM_GIB + 3) * 1048576 )) ]; then
     warn "memlock hard limit is $((MEMLOCK_H / 1024)) MiB (need >= $((ENGRAM_GIB + 3)) GiB to mlock the ${ENGRAM_GIB} GB PLE table in RAM): the server still runs unlocked, but heavy disk I/O can swap out the table. To allow mlock: add '* soft memlock unlimited' and '* hard memlock unlimited' to /etc/security/limits.d/99-bline-memlock.conf (or LimitMEMLOCK=infinity in systemd), then log out and in."
   fi
 fi
