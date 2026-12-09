@@ -427,6 +427,13 @@ sycl::event gqa_attn_staged(sycl::queue &q, const GqaShape &s, int m, const GqaC
 // one wave (those rows' bits then depend on the call's size)
 void gqa_attn_fa_set_tail(int mode);
 int gqa_attn_fa_tail();
+
+// A decode step's one segment (a long chain, a wide DDTree) on the fa body instead of the segment kernels and the merge
+// (process-wide; B-Line: XEN_ATTN_DEC_FA=1 turns it on, default OFF; upstream's default is on); off keeps every decode step on
+// the segment kernels. The body sums in another order than the segment kernels and their merge, so a step it takes differs
+// from them in the last bits.
+void gqa_decode_fa_set(bool on);
+[[nodiscard]] bool gqa_decode_fa();
 // page_sets (null = every page): each row block walks its pages of gqa_select_rows instead of the
 // whole context (the SEL instances: grp 6 at head_dim 256, 16 / 32 / 40 rows per group; exact numerics on either KV,
 // int8 q.k + P hi only on the int8 KV, P hi only on the bf16 KV). A block whose count is 0 walks every page. The tail
