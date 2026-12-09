@@ -570,6 +570,38 @@ A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvl
 - **Correction on `template_tool_response` (2 cards, rc2 checkpoint `52ea655b`):** we first read the failure as a greedy near-tie. The tester's logprobs say it was a clear preference. The reply forks at its second token, after "I": `'ll` (starts "I'll look up...", which calls `get_order_status` again) at -0.413 against ` looked` (starts the read-back of the tool result) at -1.788, a lead of 1.375 nats. On `d22d73d8`, two cards read the result back (` looked` -0.219) and `'ll` is not in the top 2. So on two cards the checkpoint decides this case. One-card logprobs on `52ea655b` were not read.
 - **Cross-root peer:** the dual-B60 runs used the peer path across root complexes (`mode peer`, `XEN_P2P_MODE` unset): no reset, hang or error over three 2-card launches and their quality runs (rc2 and rc4), on one Xeon Platinum 8173M board. That is one data point, not a claim that cross-root peer is safe in general; for Qwen3.8 the installer keeps the host-staged default across root complexes (`docs/qwen38.md`).
 
+#### 2 x Arc Pro B70 on an HP Z6 G4: rc2, rc3 and rc4, int8 and int4 (issue #9)
+
+A tester's own numbers from nxtlvlyt/b-line [issue #9](https://github.com/nxtlvlyt/b-line/issues/9) (mtothelee-creator; follow-up run of 9 Dec 2026, shared with their OK and credited to the issue). We did not repeat them.
+
+- **Host:** HP Z6 G4, Xeon Gold 6230R, 192 GB DDR4, 2 x Arc Pro B70 32 GB, TP2, Qwen4-35B-A3B with the DFlash2 drafter, 16 slots, thinking off. The same `xenithium-bench` harness throughout. rc2 and rc3 ran overnight (9 Dec, 3:00-3:20 AM ET), rc4 the next morning (5:30-5:36 AM ET), each with a pass of the tester's own production build (`ff76329`, int8) in the same window. rc4 is `b2eb177` plus minor local patches whose defaults leave the upstream kernel path unchanged.
+- **PCIe:** under load (73 samples) the upstream port of each card stayed at 8 GT/s x16, which is Gen3, the CPU's limit. The card-internal endpoints read 2.5 GT/s x1, which is normal for them.
+
+`xenithium-bench concurrency`, total tok/s with all streams together:
+
+| build | 1 stream | 4 streams | 16 streams |
+|---|---:|---:|---:|
+| production (int8) | 339.6 | 550.2 | 883.3 |
+| rc2 (int8) | 335.5 | 560.8 | 868.2 |
+| rc3 (int8) | 334.4 | 563.4 | 875.6 |
+| rc4 (int8) | 334.7 | 561.7 | 915.6 |
+| rc3 + int4 checkpoint | 388.5 | 705.5 | 1,100.4 |
+
+Production and rc4 were measured back to back; rc2 and rc3 are from the overnight window, where production read 333 / 557 / 869.
+
+- rc2, rc3 and rc4 on int8 are within about 2 % of production at 1 and 4 streams. At 16 streams rc4 is about 4 % ahead (915.6 against 883.3); rc2 and rc3 are level with or slightly below production.
+- **int4 on rc3 is the clear gain:** +14 % at 1 stream and +25-28 % at 4 and 16 streams. Its KV pool is 3.21M tokens against 1.52M on int8 (about twice), and it gets 17-20 % more tokens per joule at 4 and 16 streams.
+- rc4 against production by category (sum of per-stream decode tok/s, 1 / 4 / 16 streams): code 400.0 / 823.5 / 1,358.4 against 391.6 / 818.9 / 1,310.4 (+2 % / +1 % / +4 %); prose 236.1 / 579.1 / 1,163.9 against 238.8 / 571.9 / 1,122.1 (-1 % / +1 % / +4 %).
+- The "400 tok/s at 1 user" of the first report in the README's Replications table is the per-stream decode tok/s of the concurrency table, which leaves out the prompt. On that column the int8 builds are at 392-414.
+
+Quality and stability:
+
+- `xenithium-bench quality` (34 questions, greedy): 100 % in all 10 runs, on rc2, rc3 int8, rc3 int4 and rc4.
+- Needle at 32k, 128k and 250k tokens: found on rc2, rc3 int8 and rc3 int4.
+- 0 failed requests in every bench run. The drafter accepts about 2.3 tokens per speculative step on the mixed concurrency bench, on every build.
+- rc4 was warm and ready in 11.8 s and refuses a non-loopback bind without a key (as rc2 introduced). `tool_choice: "none"` ([#10](https://github.com/nxtlvlyt/b-line/issues/10)) was still an empty reply on rc2 and rc3 and is fixed on rc4.
+- The one-off 33/34 with the prefix cache on (first report) did not come back in 10 of 10 reruns (5 with the cache off, 5 on and warm), nor in our own card test.
+
 ## Known limits
 
 - **One or two cards only.** Four cards are refused at load (the attention kernel is built for 8 query heads per KV

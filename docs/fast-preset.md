@@ -42,6 +42,17 @@ a difference that is within chance). **On math it lost 13 of 284 (182 to 169).**
 leave it off (or send `"preset": "off"`) for math, proofs and anything hard. The difference on all 373 questions was
 not proven either way by the test's own rule, so treat the math loss as real.
 
+## Which models it was measured on
+
+**Qwen4-35B-A3B only.** The test above is the only one that found the preset safe for everyday questions. On
+**Qwen3.8-Flash-Next** the preset costs accuracy: test c389 (release rc6, W4A16 on 4 cards, drafter on, greedy, the same
+373 questions) got 248 right with the preset against 263 without, a difference the test's own rule calls worse (97.5 %
+interval -7.5 to -0.8 points, p = 0.011). Math lost 12 of 284 (188 to 176) and the everyday checks 3 of 89 (75 to 72,
+of which multi-step arithmetic 2 of 19). Replies were 28 % faster in total (4.5 s against 6.2 s; the answer started 35 %
+sooner), so it is a trade, not a free win. A repeat of the normal arm gave the same 263, so the loss is not noise. Do not
+set `XEN_PRESET_DEFAULT=fast` on a Qwen3.8 server; send `"preset": "fast"` per request only for questions where a
+slightly less careful answer is fine.
+
 ## Credit
 
 The voice text is the body of the `/caveman` skill from https://github.com/JuliusBrussee/caveman, Copyright 2026 Julius

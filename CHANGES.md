@@ -18,6 +18,17 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## rc7 (Dec 2026, Eastern, unreleased): prebuilt engine path, native downloader with import-local, community rows
+
+Nothing below changes what the server answers. Defaults: step 3 still compiles until a release is published (the shipped pin says `PLACEHOLDER`), and the model download is still the Hugging Face tool.
+
+New:
+
+- Prebuilt engine (`docs/install.md` "Prebuilt engine", `docs/releasing.md`): a reproducible packer (`scripts/b70/build-release.sh`: fixed modes and umask, `SOURCE_DATE_EPOCH`, files list equal to the manifest, a dry run that builds nothing; `dist/` is git-ignored), a pinned manifest (`scripts/data/engine-release.json`) with 64-hex sha256 validation, and `scripts/bline-engine-fetch.py` (https only, size-capped, sanitised tarball name, safe extraction, sha256 of the tarball and of every file, atomic swap). `install.sh` step 3 uses the prebuilt engine when the pin matches this machine (NEO compute runtime and oneAPI versions, CPU, kernel, glibc, GPU), else compiles; `--build-from-source` forces the compile. `bline-update.py` already knew this path and now finds a working fetcher.
+- `scripts/bline-fetch.py` and `scripts/data/mirrors.json`: downloads with progress and ETA, resume, mirror fallback, sha256 per file and git-LFS pointer refusal; `import-local` reuses model files already on disk with a mandatory size pre-filter before any hashing (a sizes list ships for the 4-bit model). `install.sh --downloader native`, `--import-dir DIR`, `--mirror NAME`, also passed on by `bline-ctl.sh models install`.
+- Docs: the community results of issue #9 (HP Z6 G4, 2 x B70: rc2, rc3, rc4 on int8 and rc3 on int4, quality 100 % in 10 runs, needles at 32k / 128k / 250k, PCIe Gen3 x16) in the cookbook; `docs/fast-preset.md` now says the preset was measured safe for everyday questions on Qwen4 only and costs accuracy on Qwen3.8 (248 right against 263; math -12, everyday -3).
+- Tests: `tests/install/test-prebuilt.py`, `tests/install/test-fetch.py` and two new sections of `test-install.sh`, all on fake servers on 127.0.0.1.
+
 ## rc6 (Dec 2026, Eastern): opt-in fast preset, install fixes, 32 GB and chipset-slot fixes, troubleshooting page
 
 With the preset off (the default) rc6 gives the same answers as rc5 on the cards (smoke: greedy items and the thinking-budget cases identical). Nothing below is on unless said.

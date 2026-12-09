@@ -66,7 +66,7 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 |---|---|---|---|
 | 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`, B60 `e211`; 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, memlock hard limit (warns if under 24 GiB so the 21 GB PLE table can be `mlock`ed), disk (a download that stopped half way counts what it has), Docker or host mode, free cards (no other program has their render node open), other GPU programs on the machine (a `xenithium-server` B-Line did not start, or any program with another card open: a stop unless `--share-host`), free ports. Every miss gets a plain explanation. | nothing changed |
 | 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout, or the folder `XEN_ONEAPI` names: an umbrella folder, or a conda / pip environment with `bin/icpx` and `lib/`); oneDNN's library and its headers are checked too (a conda environment often has `libdnnl.so` without the headers: point `XEN_DNNL_ROOT` at a oneDNN 3.13 install). If oneAPI is missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
-| 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
+| 3 | build | Compiles with oneAPI and runs the CPU tests (`scripts/b70/build.sh --test`, log in `~/.local/share/bline/logs/build.log`), **or**, when a prebuilt engine is pinned and built for exactly this NEO compute runtime and oneAPI release, downloads and verifies that instead (see "Prebuilt engine"). `--build-from-source` always compiles. | 10-20 minutes compiling; a download otherwise |
 | 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `autoround-gpu-public-q4-g128` or `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `ca440bc` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
 | 5 | bake | Skipped with the pre-baked model. Otherwise `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk (`--bits 8`: `BITS=8`, about 2 minutes, about 107 GB). It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
 | 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh` (with one copy it also starts the web dashboard there, unless `--no-ui`), waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
@@ -104,7 +104,10 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 | `--no-serve` | stop after step 5 (checks, runtime, build, model, bake): nothing is started. Busy cards and ports are only warned about, so the long steps can run while the cards still serve something else. Run again without it to serve. |
 | `--from-source` | do not download the pre-baked model: download Qwen's BF16 originals (about 106 GB) and bake them here with `scripts/b70/bake.sh`, as before. The 8-bit pre-baked files were built from Qwen's originals with that script (round-to-nearest, no calibration data), so `--bits 8 --from-source` rebuilds them: compare the result with `qwen4-35b-a3b-bline-int8.sha256`. The 4-bit pre-baked experts are GPU-calibrated (AutoRound, public data only) and are better than what this script bakes (round-to-nearest); `--from-source` gives the plain round-to-nearest model, whose files differ from `qwen4-35b-a3b-bline-int4.sha256`. |
 | `--low-ram MODE` | `auto` (default), `on` or `off`. On a qwen4 host with less than 40 GiB of RAM, `auto` writes `XEN_PLE_RESIDENT=0` and `XEN_PREFIX_CACHE_GIB=3` into `copies.env` and prints that it did, with the reason; `on` and `off` force the choice. See "Low-RAM hosts". |
-| `--build-from-source` | build the engine here from the source tree (the default today; see "Building from source"). Accepted so a script can say it explicitly; it never turns on a download of a prebuilt engine, because there is none. Not the same as `--from-source`, which is about the model files. |
+| `--build-from-source` | compile the engine here even when a prebuilt one is pinned and fits (see "Prebuilt engine" and "Building from source"). Over an engine that came from a prebuilt release it compiles again and drops the prebuilt marker. Not the same as `--from-source`, which is about the model files. |
+| `--downloader hf\|native` | the pre-baked model download: `hf` (default, the Hugging Face tool) or `native` (`scripts/bline-fetch.py`: progress and ETA, resume, mirror fallback, sha256 of every file as it arrives; see "Downloads"). |
+| `--import-dir DIR` | repeatable. Look in DIR for model files you already have (any file name, any folder, a Hugging Face cache `blobs/` folder works) and use them; only what is missing is downloaded. Found by size first, then sha256; nothing in DIR is changed. Implies the native downloader. |
+| `--mirror NAME` | native downloader: use only this mirror from `scripts/data/mirrors.json`. A third-party mirror is used only when you name it. |
 | `--force` | run the driver and build steps again (the model files and the bake are found by content) |
 | `--uninstall` | stop the servers and remove only what the installer added (see below) |
 | `--purge-models` | with `--uninstall`: also delete model files the installer downloaded or baked |
@@ -112,7 +115,7 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/bline`; not your home folder itself),
 `NEO_DIR`, `ZE_LOADER_DIR`, `XEN_ONEAPI` / `ONEAPI_ROOT`, `XEN_DNNL_ROOT` as in the cookbook (`XEN_ONEAPI` and
 `XEN_DNNL_ROOT` are kept in the layout, so the copies get them also when `bline-ctl.sh` starts them from another shell),
-`JOBS` (parallel build jobs, default all cores), `BLINE_SPILL_GIB` (the KV spill cap per copy in GiB, or `off`).
+`JOBS` (parallel build jobs, default all cores), `BLINE_ENGINE_MANIFEST` / `BLINE_ENGINE_URL` (the prebuilt engine pin and its address), `BLINE_SPILL_GIB` (the KV spill cap per copy in GiB, or `off`).
 
 ## Low-RAM hosts (32 GB system RAM)
 
@@ -123,13 +126,70 @@ Reported in nxtlvlyt/b-line issues #11 (dzbodula) and #12 (deriknel). The defaul
 
 Nothing else changes. **The installer picks these for you** (`--low-ram auto`, the default, qwen4 only): when the host has less than 40 GiB of RAM (a 32 GB machine reads 30 GiB: its MemTotal is about 31,472,492 kB) it prints `low-RAM settings: ON, chosen for you (...)` and, on a real run, writes the two lines into `$BLINE_HOME/copies.env`, once, when that file does not exist yet. A `copies.env` you already have is never touched: the installer names the missing lines in a warning instead. With these settings the RAM check no longer counts the 21 GB table (it is read from disk): a copy then needs about 11 GiB free (its 3 GiB prefix cache plus 8 GiB spare), not 29, and the memlock warning for the table is not printed. In a `--dry-run` a failing RAM check is reported as a warning and the dry run goes on. `--low-ram off` skips it, `--low-ram on` forces it on a bigger host. For a hand-started server, set the two variables in the environment of `scripts/start-server.sh`. The same file also carries the 24 GB card preset (issue #6) when both apply.
 
+## Prebuilt engine
+
+Compiling takes 10-20 minutes. When a release of the engine is **pinned** in `scripts/data/engine-release.json`, step 3
+can download it instead. It does so only when all of this holds, checked by `scripts/bline-engine-fetch.py check-compat`
+before anything is downloaded:
+
+- the NEO compute runtime on this machine (the `neo-<version>` folder step 2 unpacked) is the one the engine was built
+  against (26.44), and the oneAPI release is the one it was built with (2026.2): an unknown or different version means
+  "compile";
+- the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match;
+- the pin is a real release: the file shipped in this version still says `PLACEHOLDER`, so until a release is published
+  every install compiles, exactly as before.
+
+If any of it fails the installer says why in one line (`engine: no usable prebuilt engine (...): compiling from source`)
+and compiles. Step 2 still wants oneAPI 2026.2: the prebuilt path saves the compile, not the toolchain check.
+
+What the download does: `https://` only (a redirect to anything else is refused); a size cap (the size in the pin, at most
+1 GiB); the tarball name must be a plain `bline-engine-*.tar.gz`; the sha256 of the tarball, then of **every file inside**
+and of the inner `manifest.json` and `SHA256SUMS`, are checked; the tarball is unpacked by our own code as plain files and
+folders under `bline-engine/` only (no link, device, setuid bit, `..` or absolute path; a compression bomb is refused) into
+a side folder, then swapped into `build/` in one step. A failed or interrupted download leaves `build/` as it was; a stopped
+download resumes (`~/.local/share/bline/cache`). Nothing from the tarball is run by the installer itself. An engine that is
+already built (from source or prebuilt) is never replaced by the installer's step 3 (use `--force`, or `--build-from-source`
+over a prebuilt one); `scripts/bline-update.py` is what moves an installed engine to a newer release.
+
+The tarball holds the seven programs, `libxenithium_kernels_xl.so`, `LICENSE` and `NOTICE`, plus its own `manifest.json`
+and `SHA256SUMS`; Intel's oneAPI libraries (`libsycl`, `libdnnl`, `libur`) are never inside it, the host supplies them. A
+file in `build/` named `.bline-prebuilt.json` records which release it is. Making a release is in
+[releasing.md](releasing.md). Environment: `BLINE_ENGINE_MANIFEST` (another pin file), `BLINE_ENGINE_URL` (another https
+address for the tarball; the sha256 still has to match the pin).
+
+## Downloads (`bline-fetch`)
+
+`scripts/bline-fetch.py` is the downloader behind `--downloader native` and `--import-dir`, and works on its own:
+
+- `download --target ID --dest DIR`: every file of the target's sha256 list, one at a time. It shows the file, bytes,
+  percent, speed and an ETA for the file and for the whole job (a line every 5 seconds when not on a terminal). A stopped
+  run resumes (`<file>.part`, HTTP Range; a server that ignores Range restarts that one file). A file only gets its real
+  name after its sha256 matched. A mirror that is down, answers 404, serves wrong bytes or serves a **git-LFS pointer**
+  instead of the weights is skipped for that file and the next mirror is tried; the reason is printed. The token for a
+  gated repository comes from the environment variable named in `mirrors.json` (`HF_TOKEN`), goes only to that host and is
+  never printed or sent along a redirect to another host.
+- `import-local --target ID --dest DIR --scan DIR...`: reuse model files already on this machine. **The size pre-filter is
+  mandatory**: a file is only read and hashed when its size is the size of a file still missing, so a disk full of other
+  files costs one `stat` each, not a read. That needs the size of every file: `scripts/data/<list>.sha256.sizes` ships
+  for the 4-bit model, and `bline-fetch.py make-sizes --target ID --dir GOOD_COPY` writes one from a copy that matches its
+  sha256 list. Without a sizes list the command stops and says so. Git-LFS pointers found on the way are named and
+  skipped. Placing is `--mode auto` (a hard link on the same disk: no extra space, but the two names are one file, so
+  keep the original and never edit either; otherwise a verified copy), `copy` or `link`. The scanned folders are never
+  changed. On octoserver, finding the 63 files of the 4-bit model in two model folders took 35 seconds.
+- Exit codes: 0 done, 1 failed, 2 bad arguments or no sizes list, 3 `import-local` found only part of the files.
+
+The 8-bit model has no sizes list yet, so `--import-dir` with `--bits 8` stops until one ships (the downloader itself
+works). `install.sh` verifies the folder afterwards exactly as it does for the Hugging Face tool, so the downloader is not
+trusted for the result, only for the transfer. `scripts/bline-models.py install ID --downloader native --import-dir DIR`
+(the model picker, `bline-ctl.sh models install`) passes the three flags on to the installer for B-Line models; for the
+upstream checkpoints, which `scripts/download-model.sh` fetches, they are ignored with a note.
+
 ## Building from source (`--build-from-source`)
 
-Step 3 of the installer always compiles the engine on your machine, with the toolchain the numbers were measured on
-(oneAPI 2026.2 DPC++ with `icpx`, oneDNN, Level Zero, and the 26.44 compute runtime's `ocloc` for ahead-of-time device
-code). There is no prebuilt engine to download. `--build-from-source` says that explicitly and changes nothing else; it is
-not `--from-source`, which decides where the **model** comes from (Qwen's BF16 originals baked here, instead of the
-pre-baked download).
+Step 3 compiles the engine on your machine unless a prebuilt one fits (next section), with the toolchain the numbers were
+measured on (oneAPI 2026.2 DPC++ with `icpx`, oneDNN, Level Zero, and the 26.44 compute runtime's `ocloc` for ahead-of-time device
+code). `--build-from-source` forces the compile. It is not `--from-source`, which decides where the **model** comes from
+(Qwen's BF16 originals baked here, instead of the pre-baked download).
 
 - **Through the installer:** `scripts/install.sh --build-from-source --no-serve` does everything except start the servers (checks, runtime, build, model, bake). The build uses all cores
   (`JOBS=N` to lower it on a small machine) and takes roughly 10-20 minutes.
@@ -457,7 +517,7 @@ a terminal, pass `--sudo` or do the step yourself and run again.
 
 **Downloads.** The installer never pipes a download into a shell. It downloads from Intel's GitHub releases (driver
 files, sha256 checked), GitHub (the Level Zero loader source, tag v1.34.0), Hugging Face (the models, pinned revisions,
-sha256 checked) and PyPI through pipx (the `hf` command); `install-deps.sh`, if you let it run, from Intel's apt
+sha256 checked), the pinned prebuilt engine release (https, only when one is published and fits), and PyPI through pipx (the `hf` command); `install-deps.sh`, if you let it run, from Intel's apt
 repository and the PPA.
 
 ## Uninstall
@@ -492,4 +552,5 @@ supervisor over fake serve scripts, failure hooks for every rollback trigger): `
 (the primitives), `tests/install/test-settings.py` (staleness, reset, restore) and
 `tests/install/test-update-e2e.py` (the end-to-end update, rollback, preflight, lock and prune scenarios, including
 the check that the API key never reaches an output, a log or a backup).
+`tests/install/test-prebuilt.py` (the pin and its 64-hex rules, the reproducible packer incl. umask and dry run, the compat gates, the https-only capped fetch with resume and unsafe tarballs) and `tests/install/test-fetch.py` (bline-fetch: progress, resume, mirror fallback, LFS pointers, import-local and its size pre-filter) use fake servers on 127.0.0.1 with a throw-away certificate. The installer sections for both are in `test-install.sh`.
 They run on any Linux host: no GPU, no downloads, no sudo.
