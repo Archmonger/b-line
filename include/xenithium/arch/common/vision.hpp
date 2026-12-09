@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,7 +90,8 @@ class VisionStore {
     uint64_t key = 0;
     ~Lease();
   };
-  // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
+  // Any thread. The image (preprocessed) under its content hash. When every row is held by live requests it waits
+  // for one to finish (kRowsWaitMs in vision.cpp) before giving up; nullptr + err when it still cannot hold it.
   std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err);
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
@@ -141,6 +143,7 @@ class VisionStore {
   std::map<int64_t, uint64_t> by_base_;         // first virtual id -> content hash
   int64_t next_base_ = 0;
   uint64_t tick_ = 0;
+  std::condition_variable rows_cv_;  // add() waits here for a refs drop; every drop notifies
   Stats stats_;
   bool warned_ = false;
 };
