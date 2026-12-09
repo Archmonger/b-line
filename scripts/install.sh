@@ -129,7 +129,7 @@ Flags:
                         that are busy now are only warned about. Run again without it to serve.
   --force               run the driver and build steps again (model files and the bake are found by content)
   --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
-  --small-cards         (qwen4 only) EXPERIMENTAL: also accept 10-16 GB Battlemage cards (Arc B570 / B580, Arc Pro B50): one card per
+  --small-cards         (qwen4 only) EXPERIMENTAL: also accept 12-16 GB Battlemage cards (Arc B580, Arc Pro B50): one card per
                         copy, the smallcard preset (docs/SMALLCARD.md), most experts in host RAM. Without it those cards are listed and left alone.
   --uninstall           stop the servers and remove only what this installer added; model files stay
   --purge-models        with --uninstall: also delete the model files this installer downloaded or baked
@@ -543,7 +543,7 @@ layout_summary() {
       info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
     fi
   elif [ "$N_SMALL" -gt 0 ]; then
-    if [ "$SMALL_CLASS" = 12 ]; then info "speed (measured on a 32 GB B70 capped to 12 GB, with the drafter; not measured on a native 12 GB card): 101-140 tok/s for one user depending on the text, 137 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"
+    if [ "$SMALL_CLASS" = 12 ]; then info "speed (measured on a 32 GB B70 capped to 12 GB, with the drafter; not measured on a native 12 GB card): 101-159 tok/s for one user depending on the text, 137 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"
     else info "speed (measured on a 32 GB B70 capped to 16 GB, with the drafter; not measured on a native 16 GB card): 152-270 tok/s for one user depending on the text, 210 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"; fi
     info "one user per copy; a long chat is limited to $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072) tokens"
   elif [ "$N_B60" = "$USE_CARDS" ]; then

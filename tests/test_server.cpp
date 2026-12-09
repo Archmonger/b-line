@@ -4458,7 +4458,7 @@ void test_chat_special_markup() {
     expect(without.calls == 0 && without.finish == "stop" && without.reasoning.find("<function=get_weather>") != std::string::npos,
            "server: with no tools a call inside the thinking block stays reasoning (" + std::to_string(without.calls) + " calls)");
   });
-  // issue #10 (nxtlvlyt/b-line, reported by jds1-ai): tool_choice "none" renders no tools; "auto" renders them; a call the model
+  // issue #10 (nxtlvlyt/b-line): tool_choice "none" renders no tools; "auto" renders them; a call the model
   // writes anyway that leaves nothing to return is logged as a warning (the response is unchanged)
   {
     const std::string call = "</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";

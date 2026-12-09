@@ -4,7 +4,7 @@ Status: **measured on a 32 GB Arc Pro B70 capped to each class's memory (`XEN_VR
 The switches are off by default; nothing changes for a 24 GB or 32 GB card.
 
 The idea, and the proof that it can work, are Xe Serve's (Apache-2.0, `github.com/SergiioB/xe-serve`, `--moe-cache-slots`,
-`--moe-host-gb`, `--vram-cap`): run Qwen4-35B-A3B on 10-16 GB Arc cards (B570, B580, Pro B50) by keeping the most-used experts
+`--moe-host-gb`, `--vram-cap`): run Qwen4-35B-A3B on 12-16 GB Arc cards (B580, Pro B50) by keeping the most-used experts
 in VRAM and the rest in host RAM, and test it on a 32 GB card by capping the VRAM it may use. They published the first
 numbers (Pro B50 39-44 tok/s plain; B580 98-123 tok/s with their MTP head; B70 caps of 15.0 / 11.2 / 9.2 GiB). We did not copy
 their code. B-Line already had the parts (hot / cold expert split, live expert exchange, the MoE CPU path, KV lending); this
@@ -18,7 +18,7 @@ the same card uncapped:
 | class | decode tok/s, one user (by kind of text) | benchmark mix | uncapped card (same build) | peak VRAM | tokens per step | answer quality (97.1 % test set) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | 16 GB (capped to 15.8 GiB) | 152-270 | 210 | 335 | 15.6 GiB | 3.25 | 97.1 %, same as the uncapped card |
-| 12 GB (capped to 11.8 GiB) | 101-140 | 137 | 335 | 11.6 GiB | 3.28 | 97.1 %, same as the uncapped card |
+| 12 GB (capped to 11.8 GiB) | 101-159 | 137 | 335 | 11.6 GiB | 3.28 | 97.1 %, same as the uncapped card |
 
 A capped B70 is a budget test, not a native small card: it has the B70's 608 GB/s memory and 32 cores, a real B580 or Pro B50 has less of both, so
 native speeds will be lower. The peak VRAM stayed under each cap. Treat the figures as what the budget and the drafter allow, and
@@ -46,7 +46,7 @@ small one, a preset that budgets for it, and a way for the installer to accept s
 | `XEN_VRAM_CAP_GIB` (`include/xenithium/util/cards.hpp`, `src/rt/card.cpp`, `src/rt/l0.cpp`, `src/rt/device.cpp`) | the VRAM cap: every budget sees at most this many GiB per card. Unset / empty / `0` / `off` = no cap. A number from 4 to 1024, plain decimal, else the server refuses to start (exit 2) |
 | `models/presets/qwen4-35b-a3b-small12.env`, `-small16.env` | the two presets, opt-in by name only (`XEN_PRESET_EXPLICIT=1`) |
 | `scripts/b70/serve-smallcard.sh` | starts one card with a preset; `CAP=1` applies the cap for the class |
-| `scripts/install.sh --small-cards` | accepts B580 / B570 / Pro B50 cards (PCI ids `e20b`, `e20c`, `e212`) with a warning, one card per copy, the matching preset; without the flag they are listed and left alone; Alchemist cards (A770 `56a0` ...) are named as not supported |
+| `scripts/install.sh --small-cards` | accepts B580 / Pro B50 cards (PCI ids `e20b`, `e20c`, `e212`) with a warning, one card per copy, the matching preset; without the flag they are listed and left alone; Alchemist cards (A770 `56a0` ...) are named as not supported |
 | `scripts/smallcard-budget.py` | the budget and speed tables below, no GPU, no model needed |
 | `tests/test_smallcard.cpp`, `tests/test_cards.cpp`, `tests/install/test-install.sh` | host tests (below) |
 
