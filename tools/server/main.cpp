@@ -383,6 +383,12 @@ int server_main(int argc, char **argv) {
     xenithium::server::parse_thinking_table(o.thinking_budget_table, scfg.thinking, terr);
     std::fprintf(stderr, "server: thinking budget table on (%zu efforts, default %d)\n", scfg.thinking.by_effort.size(), scfg.thinking.def);
   }
+  {
+    std::string perr;
+    xenithium::server::parse_preset_default(o.preset_default, scfg.preset_default_fast, perr);  // validated at option parsing
+    if (scfg.preset_default_fast) std::fprintf(stderr, "server: fast preset is the default of chat requests (half thinking budget + short voice; \"preset\": \"off\" opts out)\n");
+  }
+  scfg.engine_thinking_budget = o.thinking_budget;
   scfg.effort_raise = o.effort_raise == 1;
   if (scfg.effort_raise) std::fprintf(stderr, "server: effort raise on (Qwen4: \"high\" and an unset effort render as xhigh)\n");
   if (!o.repetition_detection.empty()) {  // c171: the default repetition stop of chat requests (validated at option parsing)

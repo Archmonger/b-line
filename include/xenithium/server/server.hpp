@@ -34,6 +34,7 @@
 #include "xenithium/server/chat_request.hpp"
 #include "xenithium/server/repetition.hpp"
 #include "xenithium/server/thinking_budget.hpp"
+#include "xenithium/server/fast_preset.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
@@ -102,6 +103,11 @@ struct Config {
   std::vector<std::string> model_aliases;
   // per-effort thinking budgets (on = the table decides every chat request's budget; see thinking_budget.hpp).
   ThinkingTable thinking;
+  // XEN_PRESET_DEFAULT=fast / --preset-default fast: chat requests get the "fast" preset (fast_preset.hpp) unless they
+  // send "preset": "off". Default off: only a request that sends "preset": "fast" gets it.
+  bool preset_default_fast = false;
+  // the engine-wide --thinking-budget (what a request with no budget of its own gets: engine value -2); the fast preset halves it
+  int engine_thinking_budget = 0;
   // Qwen4: "high" and an unset reasoning effort render as xhigh (text::ChatOptions::effort_raise).
   // --effort-raise 1 / XEN_EFFORT_RAISE=1.
   bool effort_raise = false;

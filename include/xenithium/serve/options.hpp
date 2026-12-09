@@ -218,6 +218,9 @@ struct Options {
   // Qwen4: 1 = "high" and an unset reasoning effort render as xhigh (the
   // thinking-budget table still keys on the word the client sent). -1 = not given: XEN_EFFORT_RAISE, else 0.
   int effort_raise = -1;
+  // The "fast" preset (server/fast_preset.hpp) as the default of chat requests: "" / off (the default) or fast.
+  // XEN_PRESET_DEFAULT names the same setting when the flag is not given.
+  std::string preset_default;
   // c171: the n-gram repetition stop of chat requests that send no repetition_detection of their own (production vLLM's
   // B70_DEFAULT_REPETITION_DETECTION): "max=1,min=1,count=128" = one token 128 times in a row ends the choice with
   // finish_reason "repetition". Empty = off. XEN_REPETITION_DETECTION names the same setting when the flag is not given.

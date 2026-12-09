@@ -54,6 +54,9 @@
 //   generation_config.json]: the sampling of requests that send no value of their own
 // --effort-raise 0|1 [0] (Qwen4) "high" and an unset reasoning effort render as xhigh
 //   (XEN_EFFORT_RAISE when the flag is not given; the thinking-budget table still keys on the word sent)
+// --preset-default off|fast [off] the "fast" preset (half thinking budget + short voice, never on tool turns or with the
+//   request's own system prompt) as the default of chat requests; a request's "preset": "fast" / "off" wins
+//   (XEN_PRESET_DEFAULT when the flag is not given; docs/fast-preset.md)
 // --repetition-detection SPEC [off] c171: chat requests without their own repetition_detection end with finish_reason
 //   "repetition" once their output ends in a pattern of min..max tokens repeated count times ("max=1,min=1,count=128",
 //   production vLLM's B70_DEFAULT_REPETITION_DETECTION; XEN_REPETITION_DETECTION when the flag is not given)
@@ -265,6 +268,7 @@
 
 #include "xenithium/server/repetition.hpp"
 #include "xenithium/server/thinking_budget.hpp"
+#include "xenithium/server/fast_preset.hpp"
 #include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
@@ -431,6 +435,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--presence-penalty", "X", str(o.presence_penalty)},
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
       {"--effort-raise", "0|1", i32(o.effort_raise)},
+      {"--preset-default", "off|fast", str(o.preset_default)},
       {"--repetition-detection", "SPEC", str(o.repetition_detection)},
       {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
@@ -599,6 +604,11 @@ int validate(const serve::Options &o) {
   if (o.thinking_budget < 0)
     return bad("--thinking-budget takes a reasoning-token count >= 0 (0 = off: no request's reasoning block is touched)");
   if (o.effort_raise != 0 && o.effort_raise != 1) return bad("--effort-raise takes 0 or 1 (XEN_EFFORT_RAISE the same)");
+  {
+    bool pf = false;
+    std::string perr;
+    if (!xenithium::server::parse_preset_default(o.preset_default, pf, perr)) return bad(("--preset-default / XEN_PRESET_DEFAULT: " + perr).c_str());
+  }
   if (!o.repetition_detection.empty()) {  // c171
     xenithium::server::RepetitionSpec rs;
     std::string rerr;
@@ -761,6 +771,8 @@ int parse(int argc, char **argv, serve::Options &o) {
     if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && !given("--thinking-budget") && o.thinking_budget == 0)
       o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
   }
+  if (!given("--preset-default") && o.preset_default.empty())
+    if (const char *v = util::env_value("XEN_PRESET_DEFAULT")) o.preset_default = v;
   // the effort raise the same way; --effort-raise wins
   if (o.effort_raise < 0) {
     const char *v = util::env_value("XEN_EFFORT_RAISE");
