@@ -2,18 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #
-# install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 / B60 cards to a served Qwen4-35B-A3B.
+# install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 / B60 cards to a served Qwen4-35B-A3B
+#              or Qwen3.8-Flash-Next (`--model qwen38`).
 #
-#   scripts/install.sh [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST] [--copies-of 1|2] [--model-dir PATH]...
-#                      [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve] [--force] [--from-source]
-#                      [--uninstall [--purge-models]]
+#   scripts/install.sh [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
+#                      [--copies-of 1|2|4] [--p2p auto|peer|host|topo] [--unsafe-cross-rc] [--slots N] [--no-drafter]
+#                      [--model-dir PATH]... [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve]
+#                      [--force] [--from-source] [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
 #   1 checks   2 runtime   3 build   4 model   5 bake   6 serve   7 router + smoke test
-# Step 4 downloads our pre-baked 4-bit model (about 45 GB, every file checked against scripts/data/*.sha256), so step 5
-# (the bake) is skipped; --bits 8 takes the 8-bit one (about 60 GB, 2 cards per copy recommended; 1 card works). --from-source downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
-# See docs/install.md. --help lists every flag.
+# For --model qwen4 (default): Step 4 downloads our pre-baked 4-bit model (about 45 GB, every file checked against
+# scripts/data/*.sha256), so step 5 (the bake) is skipped; --bits 8 takes the 8-bit one (about 60 GB). --from-source
+# downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
+# For --model qwen38: Step 4 downloads Intel/Qwen3.8-Flash-Next-W4A16-AutoRound (public int4 checkpoint; no bake needed)
+# and the third-party DFlash 2 drafter by Inco AI (never re-hosted; --no-drafter skips it), checks PCIe root-complex layout via
+# sysfs / lspci (auto-selecting XEN_P2P_MODE=host when cards span multiple root complexes), and serves the 4-card preset
+# (or 2-card / 1-card with cold experts in host RAM). See docs/qwen38.md and docs/install.md. --help lists every flag.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -27,11 +33,12 @@ DATA=${BLINE_DATA:-$REPO/scripts/data}               # the sha256 manifests
 SYSFS=${BLINE_SYSFS:-/sys}                           # PCI tree
 OS_RELEASE=${BLINE_OS_RELEASE:-/etc/os-release}
 MEMINFO=${BLINE_MEMINFO:-/proc/meminfo}
+TOPO_CHECK=$REPO/scripts/b70/check-pcie-topo.py      # real PCIe root-complex checker (never mocked away)
 # the build folder: always the repo's build/ (the serve scripts run build/xenithium-server); an inherited BUILD from
 # your shell is not used. BLINE_BUILD is for the tests only.
 BD=$(realpath -m "${BLINE_BUILD:-$REPO/build}")
 
-# ---- pinned sources ---------------------------------------------------------------------------------------------
+# ---- pinned sources (Qwen4) -------------------------------------------------------------------------------------
 QWEN_REPO=Qwen/Qwen4-35B-A3B
 QWEN_REV=849378c8db0d4537b7c6731738147378729d8920
 DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2
@@ -44,9 +51,7 @@ BAKED_REV=${BLINE_BAKED_REV:-52ea655bf0210a328e9f3c46fddcbbf1123c04f8}
 BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
 BAKED_MIN_COMMIT=ca440bc                         # first rebased B-Line commit that loads this format (Qwen4 port; pre-rebase 8c9e28b)
 BAKED_DL_GIB=45 BAKED_NEED_GIB=60 BAKE_NEED_GIB=80   # download size; disk wanted for it (a part folder, then a rename); bake disk
-# the pre-baked 8-bit model (--bits 8; built with BITS=8 scripts/b70/bake.sh; 2 cards per copy, 1 card works but slower). Pinned revision of that
-# repo (6 Dec 2026 upload); a value that is not a 40-hex commit falls back to --from-source with BITS=8, as above.
-# (BLINE_BAKED8_REV is for the tests only.)
+# the pre-baked 8-bit model (--bits 8; built with BITS=8 scripts/b70/bake.sh; 2 cards per copy, 1 card works but slower).
 BAKED8_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int8
 BAKED8_REV=${BLINE_BAKED8_REV:-2cbb88a9619d1c8455d9f6b290d703a784acd087}
 BAKED8_MANIFEST=qwen4-35b-a3b-bline-int8.sha256
@@ -54,49 +59,78 @@ BAKED8_MIN_COMMIT=0b52ab5                        # the int8 experts with every W
 BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65 BAKE8_NEED_GIB=107   # 56 GiB download + spare; bake: 86 output + 21 work
 SERVED_NAME=qwen4-35b-a3b                        # the name the copies answer to (the -w8 preset serves qwen4-35b-a3b-w8)
 W8_ONE_CARD_EXPERTS_GIB=30  # an 8-bit copy on ONE card: its int8 experts (30.1 GiB) do not fit the card; those not on it are read from host RAM
-ENGRAM_GIB=21          # the server copies this table into RAM at load, once per copy
+ENGRAM_GIB=21          # Qwen4: the server copies this table into RAM at load, once per copy
 RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
 FROM_SOURCE=0
 unset BITS; BITS=4
 
+# ---- pinned sources (Qwen3.8-Flash-Next) ------------------------------------------------------------------------
+# Phase 1: Intel's public AutoRound W4A16 checkpoint now (no local bake needed); Phase 2: B-Line's own int4 checkpoint
+# later after quality checks (generic calibration only). Both are pinned to the 40-hex commits measured for this release:
+# every download below passes --revision, and sha256sum -c checks every listed file against scripts/data/ afterwards.
+Q38_REPO=${BLINE_Q38_REPO:-Intel/Qwen3.8-Flash-Next-W4A16-AutoRound}
+# Intel's checkpoint at this commit: 181.2 GB (181240433939 bytes) in 29 files, 19 of them LFS (HF API, .siblings[])
+Q38_REV=${BLINE_Q38_REV:-4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897}
+# scripts/data/qwen38-model.sha256: '<sha256>  <file>' for every LFS blob of that revision, '#' lines for the small
+# non-LFS files. Q38_MANIFEST_OLD is the same list under the name earlier checkouts use; the first one found wins.
+Q38_MANIFEST=qwen38-model.sha256
+Q38_MANIFEST_OLD=qwen38-w4a16-intel.sha256
+Q38_DL_GIB=181 Q38_NEED_GIB=175          # 181.2 GB to download; 168.8 GiB on disk, plus a spare
+# Third-party DFlash 2 drafter by Inco AI (Apache-2.0; NEVER re-hosted by B-Line; downloaded directly from HF)
+Q38_DRAFT_REPO=${BLINE_Q38_DRAFT_REPO:-incoai/Qwen3.8-Flash-Next-DFlash2}
+# Inco AI's drafter at this commit: 1.2 GB (1206437758 bytes) in 6 files, 2 of them LFS (HF API)
+Q38_DRAFT_REV=${BLINE_Q38_DRAFT_REV:-a22a1744e85c17364dcc54a6a420af7135d4c7f6}
+Q38_DRAFT_MANIFEST=qwen38-drafter.sha256
+Q38_DRAFT_MANIFEST_OLD=qwen38-flash-next-dflash2.sha256
+Q38_DRAFT_DL_GIB=1
+Q38_SERVED_NAME=qwen38-flash-next-w4a16-intel
+Q38_ENV_ID=qwen38-w4a16-intel
+# Per-copy minimum available host RAM for Qwen3.8-Flash-Next (TP4: all 58 GiB experts in VRAM; TP2/TP1: cold experts in RAM)
+Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64
+Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mode only when >= 96 GiB free per copy
+
 # ---- flags ----------------------------------------------------------------------------------------------------------
+MODEL_KIND=qwen4
 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0
 CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1
+P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
+Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2
 WAIT_S=${BLINE_WAIT:-900}
 
-usage() { sed -n '5,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<'EOF'
+usage() { sed -n '5,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<'EOF'
 
 Flags:
-  --dry-run          print every action, change nothing (reads the machine only)
-  --yes              answer yes to downloads and disk questions (it never covers sudo; see --sudo)
-  --sudo             allow the steps that need root (apt for oneAPI, card clocks) without asking each time
-  --bits 4|8         the experts: 4-bit (default, 1 or more cards) or
-                     8-bit experts (2 cards per copy recommended; 1 card works at about 142 tok/s; downloads
-                     nxtlvltech/Qwen4-35B-A3B-B-Line-int8, about 60 GB; with --from-source BITS=8 bake.sh)
-  --cards N          use the first N cards found (default: all, at most 8)
-  --pci LIST         use exactly these cards, by PCI address, in this order (comma list: c3:00.0,cf:00.0 or
-                     0000:c3:00.0,...). Instead of --cards. A card another program has open is refused.
-  --copies-of 1|2    with 2 or more cards: copies of 2 cards (default, fastest for one user) or of 1 card
-                     (more users in total). Odd counts add one 1-card copy.
-  --model-dir PATH   use model files already on disk: PATH and its sub-folders are searched by content
-                     (the BF16 Qwen4-35B-A3B, the baked 4-bit model, the DFlash2 drafter). Give it more than once
-                     for files in several places. With only the BF16 files on disk, they are baked here (no download). Files found this way are only read, never changed or deleted.
-  --models-dir PATH  where downloads and the baked model go: PATH/src and PATH/qwen4-35b-a3b-w4 (or -w8 with --bits 8)
-                     (default ~/models-src and ~/models/qwen4-35b-a3b-w4 or -w8)
-  --port N           the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
-  --host ADDR        IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
-  --share-host       other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
-                     them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
-  --no-serve         stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
-                     that are busy now are only warned about. Run again without it to serve.
-  --force            run the driver and build steps again (model files and the bake are found by content)
-  --from-source      do not download the pre-baked 4-bit model (about 45 GB): download Qwen's BF16 originals (about
-                     106 GB) and bake them here with scripts/b70/bake.sh (about 4 minutes, about 190 GB of disk in all).
-                     Use it to check our files, or when the pre-baked download is not wanted.
-  --uninstall        stop the servers and remove only what this installer added; model files stay
-  --purge-models     with --uninstall: also delete the model files this installer downloaded or baked
+  --model qwen4|qwen38  which model to install: qwen4 (Qwen4-35B-A3B, default) or qwen38 (Qwen3.8-Flash-Next, 4-card preset)
+  --dry-run             print every action, change nothing (reads the machine only)
+  --yes                 answer yes to downloads and disk questions (it never covers sudo; see --sudo)
+  --sudo                allow the steps that need root (apt for oneAPI, card clocks) without asking each time
+  --bits 4|8            (qwen4 only) 4-bit experts (default) or 8-bit experts (2 cards per copy recommended)
+  --cards N             use the first N cards found (default: all, at most 8)
+  --pci LIST            use exactly these cards, by PCI address, in this order (comma list: c3:00.0,cf:00.0 or
+                        0000:c3:00.0,...). Instead of --cards. A card another program has open is refused.
+  --copies-of 1|2|4     cards per server copy. qwen4: 2 (default) or 1. qwen38: 4 (default with >= 4 cards, all experts
+                        in VRAM), 2 (experts in RAM), or 1 (experts in RAM).
+  --p2p MODE            (qwen38 only) inter-card transport: auto (default: peer if all cards in a copy share one PCIe
+                        root complex, else host), peer, host (safe across root complexes), or topo.
+  --unsafe-cross-rc     (qwen38 only) allow --p2p peer even when cards span multiple PCIe root complexes (reset risk)
+  --slots N             (qwen38 only) concurrent request slots per copy (default: 64 on 4 cards, 16 on 2, 4 on 1)
+  --no-drafter          (qwen38 only) skip the third-party DFlash 2 drafter download and serve the main model alone
+  --model-dir PATH      use model files already on disk: PATH and its sub-folders are searched by content. Give it more
+                        than once for files in several places. Files found this way are only read, never changed or deleted.
+  --models-dir PATH     where downloads go (qwen4: PATH/src and PATH/qwen4-35b-a3b-w4|-w8; qwen38: PATH/qwen38-w4a16-intel
+                        and PATH/qwen38-flash-next-dflash2)
+  --port N              the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
+  --host ADDR           IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
+  --share-host          other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
+                        them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
+  --no-serve            stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
+                        that are busy now are only warned about. Run again without it to serve.
+  --force               run the driver and build steps again (model files and the bake are found by content)
+  --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
+  --uninstall           stop the servers and remove only what this installer added; model files stay
+  --purge-models        with --uninstall: also delete the model files this installer downloaded or baked
 Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GIB (KV spill cap per copy, or off),
      NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI, XEN_DNNL_ROOT (as in the cookbook), JOBS (parallel build jobs).
 EOF
@@ -104,12 +138,17 @@ EOF
 
 while [ $# -gt 0 ]; do
   case $1 in
+    --model) MODEL_KIND=${2:?--model qwen4|qwen38}; shift ;;
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;;
     --bits) BITS=${2:?--bits 4|8}; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
     --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;;
-    --copies-of) COPIES_OF=${2:?--copies-of 1|2}; COPIES_OF_SET=1; shift ;;
+    --copies-of) COPIES_OF=${2:?--copies-of 1|2|4}; COPIES_OF_SET=1; shift ;;
+    --p2p) P2P_REQ=${2:?--p2p auto|peer|host|topo}; shift ;;
+    --unsafe-cross-rc) UNSAFE_CROSS_RC=1 ;;
+    --slots) SLOTS_SET=${2:?--slots N}; shift ;;
+    --no-drafter) NO_DRAFTER=1 ;;
     --model-dir) MODEL_DIRS+=("${2:?--model-dir PATH}"); shift ;;
     --models-dir) MODELS_ROOT=$(realpath -m "${2:?--models-dir PATH}"); shift ;;
     --port) PORT=${2:?--port N}; shift ;;
@@ -120,14 +159,27 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+case $MODEL_KIND in qwen4|qwen38) ;; *) echo "install.sh: --model must be qwen4 or qwen38" >&2; exit 2 ;; esac
 [[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
-[[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
-if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
-else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
-if [ "$BITS" = 8 ]; then
-  BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
-  BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
-  SERVED_NAME=qwen4-35b-a3b-w8
+case $P2P_REQ in auto|peer|host|topo) ;; *) echo "install.sh: --p2p must be auto, peer, host or topo" >&2; exit 2 ;; esac
+if [ "$MODEL_KIND" = qwen38 ]; then
+  [ "$BITS" = 4 ] || { echo "install.sh: --model qwen38 uses 4-bit (Intel AutoRound W4A16) only; --bits 8 is for --model qwen4" >&2; exit 2; }
+  [[ $COPIES_OF =~ ^[124]$ ]] || { echo "install.sh: --copies-of for --model qwen38 must be 1, 2 or 4" >&2; exit 2; }
+  if [ -n "$SLOTS_SET" ]; then
+    [[ $SLOTS_SET =~ ^[0-9]+$ ]] && [ "$SLOTS_SET" -ge 1 ] && [ "$SLOTS_SET" -le 64 ] || { echo "install.sh: --slots must be 1..64" >&2; exit 2; }
+  fi
+  if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT; MODEL_OUT=$MODELS_ROOT/qwen38-w4a16-intel; Q38_DRAFT_OUT=$MODELS_ROOT/qwen38-flash-next-dflash2
+  else SRC_DIR=$HOME/models; MODEL_OUT=$HOME/models/qwen38-w4a16-intel; Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2; fi
+  SERVED_NAME=$Q38_SERVED_NAME
+else
+  [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
+  if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
+  else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
+  if [ "$BITS" = 8 ]; then
+    BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
+    BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
+    SERVED_NAME=qwen4-35b-a3b-w8
+  fi
 fi
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
@@ -146,7 +198,7 @@ if [ -n "$PCI_SEL" ]; then
   unset _pl a
 fi
 for i in "${!MODEL_DIRS[@]}"; do MODEL_DIRS[$i]=$(realpath -m "${MODEL_DIRS[$i]}"); done
-SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT")
+SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT"); Q38_DRAFT_OUT=$(realpath -m "$Q38_DRAFT_OUT")
 # not as root: the downloads, the build and the servers belong to your user; the few root steps ask for sudo themselves
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then
   echo "install.sh: run it as your own user, not as root or with sudo. It asks for sudo itself for the few steps that need it." >&2; exit 2
@@ -173,6 +225,11 @@ die()  { printf '  %sSTOP%s  %s\n' "$R" "$Z" "$*" >&2; exit 1; }
 trap 'rc=$?; if [ $rc -ne 0 ] && [ -n "$STEP" ] && [ $DRY = 0 ] && [ $UNINSTALL = 0 ]; then
   printf "\ninstall.sh stopped in step \"%s\". Fix the line marked STOP, then run the same command again: finished steps are skipped and it resumes here.\n" "$STEP" >&2; fi' EXIT
 
+q38_dl_fail_msg() {  # text for a failed Qwen3.8 download
+  local m="the download of $Q38_REPO from Hugging Face failed (network, disk space, or the repository is not there)."
+  case $Q38_REPO in nxtlvltech/*) m="$m B-Line's own int4 checkpoint (nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4) is not installed by this script: download it yourself with hf and give the folder to --model-dir. Unset BLINE_Q38_REPO to download Intel's public checkpoint." ;; esac
+  echo "$m Run the installer again to resume."
+}
 act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
   local what=$1; shift
   if [ $DRY = 1 ]; then
@@ -214,7 +271,7 @@ env_tag() {  # env_tag PID : prints the process's BLINE_TAG (empty when it has n
 }
 tagged() { local p; p=$(cat "$1" 2>/dev/null) || return 1; [[ $p =~ ^[0-9]+$ ]] || return 1; [ "$(env_tag "$p")" = "$BLINE_HOME:$2" ]; }
 sup_running() { tagged "$BLINE_HOME/run/supervisor.pid" supervisor; }
-BF16_DIR= BAKED_DIR= DRAFTER_DIR=
+BF16_DIR= BAKED_DIR= Q38_DIR= DRAFTER_DIR= Q38_DRAFTER_DIR=
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 
@@ -263,18 +320,58 @@ node_holders() {  # node_holders NODES : "PID COMM" of each process that has one
 hf_tool() { if command -v hf >/dev/null 2>&1; then echo hf; elif command -v huggingface-cli >/dev/null 2>&1; then echo huggingface-cli; fi; }
 
 # ---- what is a model folder? (by content, not by name) ----------------------------------------------------------
-classify() {  # prints: bf16 | baked | drafter | partial-<kind> | other-bits | other-quant | none
-  python3 -I - "$1" "$BITS" <<'PY'
+classify() {  # prints: bf16 | baked | q38-int4 | drafter | partial-<kind> | other-bits | other-quant | other-drafter | none
+  python3 -I - "$1" "$BITS" "$MODEL_KIND" <<'PY'
 import json, os, sys
-d, want_bits = sys.argv[1], int(sys.argv[2])
+d, want_bits, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 def big(p, n=1000):
     try: return os.path.getsize(p) > n
     except OSError: return False
 try: c = json.load(open(os.path.join(d, "config.json")))
 except Exception: print("none"); sys.exit()
 arch = " ".join(c.get("architectures") or [])
+mtype = c.get("model_type") or (c.get("text_config") or {}).get("model_type") or ""
 if "DFlash" in arch:
-    print("drafter" if big(os.path.join(d, "model.safetensors"), 10_000_000) else "partial-drafter"); sys.exit()
+    h = c.get("hidden_size") or (c.get("text_config") or {}).get("hidden_size")
+    if kind == "qwen38" and h is not None and h != 2560:
+        print("other-drafter"); sys.exit()
+    if kind == "qwen4" and h is not None and h != 2048:
+        print("other-drafter"); sys.exit()
+    ok = big(os.path.join(d, "model.safetensors"), 10_000_000)
+    if not ok:
+        idx = os.path.join(d, "model.safetensors.index.json")
+        try:
+            files = sorted(set(json.load(open(idx))["weight_map"].values()))
+            ok = bool(files) and all(big(os.path.join(d, f)) for f in files)
+        except Exception:
+            ok = False
+    print("drafter" if ok else "partial-drafter"); sys.exit()
+
+if kind == "qwen38":
+    if "Qwen4Exp" not in arch and mtype != "qwen4_exp":
+        print("none"); sys.exit()
+    q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
+    if not q or q.get("bits") != 4 or q.get("group_size") != 128 or q.get("sym") is not True:
+        print("other-quant"); sys.exit()
+    if q.get("quant_method") not in ("auto-round", "xenithium"):
+        print("other-quant"); sys.exit()
+    idx = os.path.join(d, "model.safetensors.index.json")
+    if os.path.isfile(idx):
+        try: files = sorted(set(json.load(open(idx))["weight_map"].values()))
+        except Exception: files = None
+        if not files: print("partial-q38"); sys.exit()
+        bad = [f for f in files if not big(os.path.join(d, f))]
+        print("partial-q38" if bad else "q38-int4"); sys.exit()
+    # Future B-Line baked layout (no index file: experts-LNN + trunk-* + ple-*)
+    n = (c.get("text_config") or {}).get("num_hidden_layers") or c.get("num_hidden_layers") or 0
+    try: names = os.listdir(d)
+    except OSError: names = []
+    ok = n > 0 and all(big(os.path.join(d, "experts-L%02d.safetensors" % l)) for l in range(n))
+    ok = ok and any(f.startswith("trunk-") and f.endswith(".safetensors") and big(os.path.join(d, f)) for f in names)
+    ok = ok and any(f.startswith("ple-") and f.endswith(".safetensors") and big(os.path.join(d, f)) for f in names)
+    print("q38-int4" if ok else "partial-q38"); sys.exit()
+
+# qwen4
 if "Qwen4Moe" not in arch: print("none"); sys.exit()
 q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config") or {}
 if q:
@@ -298,20 +395,26 @@ bad = [f for f in files if not big(os.path.join(d, f))]
 print("partial-bf16" if bad else "bf16")
 PY
 }
-scan_dir() {  # scan_dir PATH : fills BF16_DIR / BAKED_DIR / DRAFTER_DIR with the first folders of each kind
+scan_dir() {  # scan_dir PATH : fills BF16_DIR / BAKED_DIR / Q38_DIR / DRAFTER_DIR with the first folders of each kind
   [ -d "$1" ] || return 0
   local cfg d k
   while IFS= read -r cfg; do
     d=$(dirname "$cfg"); k=$(classify "$d")
     case $k in
-      bf16)    [ -n "$BF16_DIR" ]    || BF16_DIR=$d ;;
-      baked)   [ -n "$BAKED_DIR" ]   || BAKED_DIR=$d ;;
-      drafter) [ -n "$DRAFTER_DIR" ] || DRAFTER_DIR=$d ;;
+      bf16)     [ -n "$BF16_DIR" ]  || BF16_DIR=$d ;;
+      baked)    [ -n "$BAKED_DIR" ] || BAKED_DIR=$d ;;
+      q38-int4) [ -n "$Q38_DIR" ]   || Q38_DIR=$d ;;
+      drafter)
+        if [ "$MODEL_KIND" = qwen38 ]; then [ -n "$Q38_DRAFTER_DIR" ] || Q38_DRAFTER_DIR=$d
+        else [ -n "$DRAFTER_DIR" ] || DRAFTER_DIR=$d; fi ;;
       partial-*) info "found $d: looks like a $k, not all files are there; not used" ;;
       other-bits)
         if [ "$BITS" = 8 ]; then info "found $d: this port's 4-bit baked model; not used with --bits 8"
         else info "found $d: this port's 8-bit baked model (pass --bits 8 to use it)"; fi ;;
-      other-quant) info "found $d: a quantized Qwen4 that is not this port's baked format; not used" ;;
+      other-drafter) info "found $d: a DFlash 2 drafter for another model size; not used" ;;
+      other-quant)
+        if [ "$MODEL_KIND" = qwen38 ]; then info "found $d: a Qwen3.8 folder that is not a supported symmetric int4 g128 checkpoint; not used"
+        else info "found $d: a quantized Qwen4 that is not this port's baked format; not used"; fi ;;
     esac
   done < <(find "$1" -maxdepth 3 -name config.json 2>/dev/null | sort)
 }
@@ -342,25 +445,40 @@ detect_cards() {
   done
 }
 
-LAY_NAME=() LAY_CARDS=() LAY_PORT=() ROUTER_PORT= USE_CARDS=0
-compute_layout() {  # from USE_CARDS, COPIES_OF, PORT, and the RAM limit in MAX_COPIES
+LAY_NAME=() LAY_CARDS=() LAY_PORT=() ROUTER_PORT= USE_CARDS=0 LEFTOVER_CARDS=0
+compute_layout() {  # from MODEL_KIND, USE_CARDS, COPIES_OF, PORT, and the RAM limit in MAX_COPIES
   local n=$USE_CARDS i=0 lists=() c
-  if [ "$COPIES_OF" = 1 ]; then while [ $i -lt $n ]; do lists+=("$i"); i=$((i+1)); done
+  LEFTOVER_CARDS=0
+  if [ "$MODEL_KIND" = qwen38 ]; then
+    if [ "$COPIES_OF" = 4 ]; then
+      while [ $((i+3)) -lt $n ]; do lists+=("$i,$((i+1)),$((i+2)),$((i+3))"); i=$((i+4)); done
+      LEFTOVER_CARDS=$((n - i))
+    elif [ "$COPIES_OF" = 2 ]; then
+      while [ $((i+1)) -lt $n ]; do lists+=("$i,$((i+1))"); i=$((i+2)); done
+      LEFTOVER_CARDS=$((n - i))
+    else
+      while [ $i -lt $n ]; do lists+=("$i"); i=$((i+1)); done
+    fi
+    WANT_COPIES=${#lists[@]}
+    if [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
   else
-    while [ $((i+1)) -lt $n ]; do lists+=("$i,$((i+1))"); i=$((i+2)); done
-    [ $i -lt $n ] && lists+=("$i")
+    if [ "$COPIES_OF" = 1 ]; then while [ $i -lt $n ]; do lists+=("$i"); i=$((i+1)); done
+    else
+      while [ $((i+1)) -lt $n ]; do lists+=("$i,$((i+1))"); i=$((i+2)); done
+      [ $i -lt $n ] && lists+=("$i")
+    fi
+    WANT_COPIES=${#lists[@]}
+    if [ "$BITS" = 8 ] && [ -n "${RAM_AV:-}" ]; then
+      # 8-bit: a 1-card copy also keeps the experts that do not fit its card in host RAM (about 30 GiB), a 2-card copy does not
+      local budget=$((RAM_AV - RAM_MARGIN_GIB)) kept=()
+      for c in "${lists[@]}"; do
+        case $c in *,*) i=$ENGRAM_GIB ;; *) i=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB)) ;; esac
+        [ "$budget" -ge "$i" ] || break
+        budget=$((budget - i)); kept+=("$c")
+      done
+      lists=(${kept[@]+"${kept[@]}"})
+    elif [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
   fi
-  WANT_COPIES=${#lists[@]}
-  if [ "$BITS" = 8 ] && [ -n "${RAM_AV:-}" ]; then
-    # 8-bit: a 1-card copy also keeps the experts that do not fit its card in host RAM (about 30 GiB), a 2-card copy does not
-    local budget=$((RAM_AV - RAM_MARGIN_GIB)) kept=()
-    for c in "${lists[@]}"; do
-      case $c in *,*) i=$ENGRAM_GIB ;; *) i=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB)) ;; esac
-      [ "$budget" -ge "$i" ] || break
-      budget=$((budget - i)); kept+=("$c")
-    done
-    lists=(${kept[@]+"${kept[@]}"})
-  elif [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
   LAY_NAME=() LAY_CARDS=() LAY_PORT=() ROUTER_PORT=
   if [ "${#lists[@]}" = 1 ]; then LAY_NAME=(copy1); LAY_CARDS=("${lists[0]}"); LAY_PORT=("$PORT")
   else
@@ -368,13 +486,39 @@ compute_layout() {  # from USE_CARDS, COPIES_OF, PORT, and the RAM limit in MAX_
     for c in "${lists[@]}"; do i=$((i+1)); LAY_NAME+=("copy$i"); LAY_CARDS+=("$c"); LAY_PORT+=("$((PORT+i))"); done
   fi
 }
+
 layout_summary() {
-  local i t2=0 t1=0
+  local i t4=0 t2=0 t1=0
   for i in "${!LAY_NAME[@]}"; do
-    case ${LAY_CARDS[$i]} in *,*) t2=$((t2+1)) ;; *) t1=$((t1+1)) ;; esac
+    case ${LAY_CARDS[$i]} in
+      *,*,*,*) t4=$((t4+1)) ;;
+      *,*)     t2=$((t2+1)) ;;
+      *)       t1=$((t1+1)) ;;
+    esac
     info "${LAY_NAME[$i]}: card(s) $(ze_list "${LAY_CARDS[$i]}")  port ${LAY_PORT[$i]}  log $BLINE_HOME/logs/${LAY_NAME[$i]}.log  KV spill $BLINE_HOME/spill/${LAY_NAME[$i]}"
   done
   [ -z "$ROUTER_PORT" ] || info "router: port $ROUTER_PORT (the one you use) -> least-busy copy, same conversation to the same copy"
+  if [ "$MODEL_KIND" = qwen38 ]; then
+    if [ $t4 -gt 0 ]; then
+      if [ "$P2P_EFF" = peer ]; then
+        if [ -z "$ROUTER_PORT" ]; then
+          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 298 on a quiet box, earlier build, 7 Dec); 16 users together 746 tok/s; 64 users together 935 tok/s"
+          info "(community reports ~85 tok/s on 1x B70 and under 150 on 4 cards with other engines; 1-user speed drops when other programs keep the box busy)"
+        else
+          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 298 on a quiet box, earlier build, 7 Dec); 16 users 746 tok/s; 64 users 935 tok/s."
+          info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t4*746)) tok/s at 16 users/copy, about $((t4*935)) tok/s at 64 users/copy"
+          info "(multi-copy router and host contention are not measured on this layout)"
+        fi
+      else
+        info "speed (host-staged / topology transport, XEN_P2P_MODE=$P2P_EFF): safe across PCIe root complexes; slower than direct-P2P same-RC (~250 / 746 / 935 tok/s); exact host-staged hard-bench numbers pending verification on this build"
+      fi
+    elif [ $t2 -gt 0 ]; then
+      info "speed (2 cards, cold experts in host RAM): upstream standard-bench reference ~145 tok/s (1 user) / ~214 tok/s (16 users); hard-bench on this build not measured (4 cards keep all 58 GiB of experts in VRAM)"
+    else
+      info "speed (1 card, most experts in host RAM): not measured on this build (slower than 2-card because ~40 GiB of experts stream over PCIe/CPU); 4 cards keep all 58 GiB of experts in VRAM"
+    fi
+    return 0
+  fi
   if [ "$BITS" = 8 ]; then
     if [ $t1 = 0 ]; then
       if [ -z "$ROUTER_PORT" ]; then
@@ -443,7 +587,7 @@ uninstall() {
           else info "keep model files $p (add --purge-models to delete)"; fi ;;
         dir|file)
           if [ -e "$p" ] || [ -L "$p" ]; then act "remove $p" rm -rf -- "$p" </dev/null; fi ;;
-        envbak)  # your own models/qwen4-35b-a3b.env from before the install (the serve scripts rewrite that file)
+        envbak)  # your own models/<id>.env from before the install (the serve scripts rewrite that file)
           if [ -f "$p.before-bline" ]; then act "put back your $p" mv -f -- "$p.before-bline" "$p"; fi ;;
         pipx) if command -v pipx >/dev/null 2>&1; then act "remove the hf tool" pipx uninstall huggingface_hub </dev/null || true; fi ;;
         clocks) ;;
@@ -472,11 +616,20 @@ uninstall() {
 }
 [ $UNINSTALL = 1 ] && uninstall
 
-say "${B}B-Line install$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; drafter by RadixArk"
+if [ "$MODEL_KIND" = qwen38 ]; then
+  say "${B}B-Line install (Qwen3.8-Flash-Next)$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; DFlash 2 drafter by Inco AI (Apache-2.0, never re-hosted)"
+else
+  say "${B}B-Line install$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; drafter by RadixArk"
+fi
 
 # ---- 1 checks ---------------------------------------------------------------------------------------------------
 MODE=host MAX_COPIES=
 step 1 "checks"
+# If running from a real q38-only checkout without qwen4_moe, guide users who forgot --model qwen38
+if [ "$MODEL_KIND" = qwen4 ] && [ -f "$REPO/src/arch/qwen38/arch.cpp" ] && ! grep -q 'qwen4_moe' "$REPO/src/arch/qwen38/arch.cpp"; then
+  m="this B-Line checkout serves Qwen3.8-Flash-Next (qwen4_exp) and does not include Qwen4-35B-A3B (qwen4_moe). Pass --model qwen38, or switch to B-Line main for Qwen4."
+  if [ $DRY = 1 ]; then warn "$m"; else die "$m"; fi
+fi
 # OS
 . "$OS_RELEASE" 2>/dev/null || true
 if [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ]; then ok "OS: Ubuntu 26.04"
@@ -521,7 +674,7 @@ done
 for i in "${!CARD_WIDTH[@]}"; do
   w=${CARD_WIDTH[$i]%%/*}; mw=${CARD_WIDTH[$i]#*/}; mw=${mw%% *}
   if [[ $w =~ ^[0-9]+$ ]] && [ "$w" -lt 8 ]; then
-    warn "card ${CARD_ADDR[$i]} runs at x$w. Loading the model is slower, and on 2-card copies the card-to-card traffic is too. Another slot may be better."
+    warn "card ${CARD_ADDR[$i]} runs at x$w. Loading the model is slower, and multi-card traffic (or RAM experts) is too. Another slot may be better."
   elif [[ $w =~ ^[0-9]+$ && $mw =~ ^[0-9]+$ ]] && [ "$w" -lt "$mw" ]; then
     info "card ${CARD_ADDR[$i]}: link x$w of x$mw right now (cards lower the link when idle; fine)."
   fi
@@ -551,27 +704,73 @@ fi
 if [ "$N_B60" -gt 0 ] && [ $((N_B70 + N_B65)) -gt 0 ]; then
   warn "mixed 24 GB (B60) and 32 GB (B70/B65) cards selected: a 2-card copy is bounded by its smaller card. Use --pci to pick matching cards."
 fi
-if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ] || [ $((USE_CARDS % 2)) = 1 ]; }; then
+
+# Default --copies-of and --slots for --model qwen38
+if [ "$MODEL_KIND" = qwen38 ]; then
+  if [ "$COPIES_OF_SET" = 0 ]; then
+    if [ "$USE_CARDS" -ge 4 ]; then COPIES_OF=4
+    elif [ "$USE_CARDS" -ge 2 ]; then COPIES_OF=2
+    else COPIES_OF=1; fi
+  else
+    [ "$COPIES_OF" -le "$USE_CARDS" ] || die "--copies-of $COPIES_OF asked for, only $USE_CARDS card(s) selected."
+  fi
+  if [ -n "$SLOTS_SET" ]; then
+    if [ "$COPIES_OF" != 4 ] && [ "$SLOTS_SET" -gt 16 ]; then
+      die "--slots $SLOTS_SET exceeds the 16-slot limit on $COPIES_OF-card Qwen3.8 (up to 64 slots require 4 cards)."
+    fi
+    SLOTS=$SLOTS_SET
+  else
+    case $COPIES_OF in 4) SLOTS=64 ;; 2) SLOTS=16 ;; 1) SLOTS=4 ;; esac
+  fi
+  if [ "$COPIES_OF" = 2 ]; then
+    warn "Qwen3.8-Flash-Next on 2 cards per copy (TP2): 58 GiB of experts do not all fit 2 x 32 GB VRAM, so cold experts stay in host RAM (XEN_MOE_CPU=auto). 4 cards keep every expert in VRAM."
+  elif [ "$COPIES_OF" = 1 ]; then
+    warn "Qwen3.8-Flash-Next on 1 card per copy (TP1): most of the 58 GiB experts stay in host RAM and stream over PCIe / CPU (XEN_MOE_CPU=auto). 4 cards keep every expert in VRAM."
+  fi
+fi
+
+if [ "$MODEL_KIND" = qwen4 ] && [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ] || [ $((USE_CARDS % 2)) = 1 ]; }; then
   warn "8-bit on one card per copy: about 142 tok/s for one user and 183 tok/s together for 4 users (measured on one Arc Pro B70; 16 users not measured). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
 fi
+
+# soft(): a problem that only matters when the servers start: a warning in a dry run and with --no-serve, else a stop
+soft() { if [ $DRY = 1 ] || [ $NOSERVE = 1 ]; then warn "$1$([ $NOSERVE = 1 ] && echo " (--no-serve: it has to be sorted out before you serve)")"; else die "$1"; fi; }
+hard() { if [ $DRY = 1 ]; then warn "$1"; else die "$1"; fi; }   # a stop, only warned about in a dry run
+
 # RAM
 RAM_TOT=$(meminfo_gib MemTotal); RAM_AV=$(meminfo_gib MemAvailable)
 [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { RAM_TOT=$BLINE_FAKE_RAM_GB; RAM_AV=$BLINE_FAKE_RAM_GB; }
 if sup_running; then RAM_AV=$RAM_TOT; fi   # our copies hold RAM now; they are restarted below
-MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_GIB ))
-if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ]; }; then
-  # the first copy is a 1-card copy: the table plus the experts that do not fit its card
-  W8_NEED=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB + RAM_MARGIN_GIB))
-  [ "$RAM_AV" -ge "$W8_NEED" ] || die "RAM: $RAM_AV GiB available. An 8-bit copy on one card keeps about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM (they do not fit the card) plus a ${ENGRAM_GIB} GB table, and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $W8_NEED GiB free. Close programs, add memory, or use 2 cards per copy (needs only $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB)."
-  ok "RAM: $RAM_TOT GiB ($RAM_AV available): enough for a 1-card 8-bit copy (about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM + a ${ENGRAM_GIB} GB table, plus ${RAM_MARGIN_GIB} GiB spare; each further 1-card copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB more)"
-elif [ "$MAX_COPIES" -lt 1 ]; then
-  die "RAM: $RAM_AV GiB available. One server copy copies a ${ENGRAM_GIB} GB table into RAM and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory."
+if [ "$MODEL_KIND" = qwen38 ]; then
+  case $COPIES_OF in
+    4) Q38_RAM_NEED=$Q38_RAM_TP4_GIB ;;
+    2) Q38_RAM_NEED=$Q38_RAM_TP2_GIB ;;
+    1) Q38_RAM_NEED=$Q38_RAM_TP1_GIB ;;
+  esac
+  MAX_COPIES=$(( RAM_AV / Q38_RAM_NEED ))
+  if [ "$MAX_COPIES" -lt 1 ]; then
+    die "RAM: $RAM_AV GiB available. A ${COPIES_OF}-card Qwen3.8-Flash-Next copy needs at least $Q38_RAM_NEED GiB free host RAM ($([ "$COPIES_OF" = 4 ] && echo "24 GiB prefix cache + host staging/overhead" || echo "cold routed experts in pinned host RAM + prefix cache + overhead")). Close programs or add memory."
+  fi
+  ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES ${COPIES_OF}-card Qwen3.8 cop$([ "$MAX_COPIES" = 1 ] && echo y || echo ies) (at least $Q38_RAM_NEED GiB each)"
 else
-  ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
+  MAX_COPIES=$(( (RAM_AV - RAM_MARGIN_GIB) / ENGRAM_GIB ))
+  if [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ]; }; then
+    # the first copy is a 1-card copy: the table plus the experts that do not fit its card
+    W8_NEED=$((ENGRAM_GIB + W8_ONE_CARD_EXPERTS_GIB + RAM_MARGIN_GIB))
+    [ "$RAM_AV" -ge "$W8_NEED" ] || die "RAM: $RAM_AV GiB available. An 8-bit copy on one card keeps about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM (they do not fit the card) plus a ${ENGRAM_GIB} GB table, and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $W8_NEED GiB free. Close programs, add memory, or use 2 cards per copy (needs only $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB)."
+    ok "RAM: $RAM_TOT GiB ($RAM_AV available): enough for a 1-card 8-bit copy (about ${W8_ONE_CARD_EXPERTS_GIB} GB of experts in RAM + a ${ENGRAM_GIB} GB table, plus ${RAM_MARGIN_GIB} GiB spare; each further 1-card copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB more)"
+  elif [ "$MAX_COPIES" -lt 1 ]; then
+    die "RAM: $RAM_AV GiB available. One server copy copies a ${ENGRAM_GIB} GB table into RAM and wants ${RAM_MARGIN_GIB} GiB more, so it needs at least $((ENGRAM_GIB+RAM_MARGIN_GIB)) GiB free. Close programs or add memory."
+  else
+    ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
+  fi
 fi
-MEMLOCK_H=${BLINE_FAKE_MEMLOCK_KB:-$(ulimit -Hl 2>/dev/null || echo unlimited)}
-if [[ $MEMLOCK_H =~ ^[0-9]+$ ]] && [ "$MEMLOCK_H" -lt $(( (ENGRAM_GIB + 3) * 1048576 )) ]; then
-  warn "memlock hard limit is $((MEMLOCK_H / 1024)) MiB (need >= $((ENGRAM_GIB + 3)) GiB to mlock the ${ENGRAM_GIB} GB PLE table in RAM): the server still runs unlocked, but heavy disk I/O can swap out the table. To allow mlock: add '* soft memlock unlimited' and '* hard memlock unlimited' to /etc/security/limits.d/99-bline-memlock.conf (or LimitMEMLOCK=infinity in systemd), then log out and in."
+
+if [ "$MODEL_KIND" = qwen4 ]; then
+  MEMLOCK_H=${BLINE_FAKE_MEMLOCK_KB:-$(ulimit -Hl 2>/dev/null || echo unlimited)}
+  if [[ $MEMLOCK_H =~ ^[0-9]+$ ]] && [ "$MEMLOCK_H" -lt $(( (ENGRAM_GIB + 3) * 1048576 )) ]; then
+    warn "memlock hard limit is $((MEMLOCK_H / 1024)) MiB (need >= $((ENGRAM_GIB + 3)) GiB to mlock the ${ENGRAM_GIB} GB PLE table in RAM): the server still runs unlocked, but heavy disk I/O can swap out the table. To allow mlock: add '* soft memlock unlimited' and '* hard memlock unlimited' to /etc/security/limits.d/99-bline-memlock.conf (or LimitMEMLOCK=infinity in systemd), then log out and in."
+  fi
 fi
 # docker / host
 if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
@@ -586,9 +785,6 @@ if [ -z "${BLINE_SYSFS:-}" ] && ! render_ok; then
   m="you cannot open /dev/dri/renderD* (the cards): add yourself to the render group (sudo usermod -aG render,video \$USER), log out and in, then run again."
   if [ $DRY = 1 ]; then warn "$m"; else die "$m"; fi
 fi
-# soft(): a problem that only matters when the servers start: a warning in a dry run and with --no-serve, else a stop
-soft() { if [ $DRY = 1 ] || [ $NOSERVE = 1 ]; then warn "$1$([ $NOSERVE = 1 ] && echo " (--no-serve: it has to be sorted out before you serve)")"; else die "$1"; fi; }
-hard() { if [ $DRY = 1 ]; then warn "$1"; else die "$1"; fi; }   # a stop, only warned about in a dry run
 # the cards in use must be free: a process that has one of their render nodes open (other than our own copies) uses it
 NODES=() busy= nonode=
 for ((i = 0; i < USE_CARDS; i++)); do
@@ -617,83 +813,237 @@ if [ -n "$others" ]; then
     soft "other GPU programs run on this machine (pid$others). B-Line expects the machine to itself: stop them, or pass --share-host to run beside them on other cards (pick the cards with --pci)."
   fi
 fi
-[ ! -f "$REPO/server.env" ] || info "$REPO/server.env is not used by the B-Line copies (they run the cookbook's settings; see docs/install.md)."
+[ ! -f "$REPO/server.env" ] || info "$REPO/server.env is not used by the B-Line copies (they run B-Line's preset settings; see docs/install.md)."
+
 # models on disk? (read only), then disk space
 for md in "${MODEL_DIRS[@]}"; do [ -d "$md" ] || warn "--model-dir $md: no such folder"; scan_dir "$md"; done
-valid_kind bf16 "$BF16_DIR" || BF16_DIR=; valid_kind baked "$BAKED_DIR" || BAKED_DIR=; valid_kind drafter "$DRAFTER_DIR" || DRAFTER_DIR=
-if [ "${#MODEL_DIRS[@]}" = 0 ]; then scan_dir "$SRC_DIR"; scan_dir "$MODEL_OUT"; fi
-[ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/.bline-baked" ] && valid_kind baked "$MODEL_OUT" && BAKED_DIR=$MODEL_OUT
+if [ "$MODEL_KIND" = qwen38 ]; then
+  valid_kind q38-int4 "$Q38_DIR" || Q38_DIR=
+  valid_kind drafter "$Q38_DRAFTER_DIR" || Q38_DRAFTER_DIR=
+  if [ "${#MODEL_DIRS[@]}" = 0 ]; then scan_dir "$MODEL_OUT"; [ $NO_DRAFTER = 1 ] || scan_dir "$Q38_DRAFT_OUT"; fi
+  valid_kind q38-int4 "$Q38_DIR" || Q38_DIR=
+  valid_kind drafter "$Q38_DRAFTER_DIR" || Q38_DRAFTER_DIR=
+else
+  valid_kind bf16 "$BF16_DIR" || BF16_DIR=; valid_kind baked "$BAKED_DIR" || BAKED_DIR=; valid_kind drafter "$DRAFTER_DIR" || DRAFTER_DIR=
+  if [ "${#MODEL_DIRS[@]}" = 0 ]; then scan_dir "$SRC_DIR"; scan_dir "$MODEL_OUT"; fi
+  [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/.bline-baked" ] && valid_kind baked "$MODEL_OUT" && BAKED_DIR=$MODEL_OUT
+fi
 fs_of() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done; stat -c %d "$p" 2>/dev/null || echo 0; }
-# what is still to come (a download or bake that stopped half way already holds part of it)
-# pre-baked download (default) or from source? A BF16 source already on disk is baked, not downloaded around.
-if [ $FROM_SOURCE = 0 ] && [ -z "$BAKED_DIR" ] && [ -z "$BF16_DIR" ]; then
-  if [[ $BAKED_REV =~ ^[0-9a-f]{40}$ ]]; then
-    [ -f "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is missing, so the pre-baked model cannot be checked. Use --from-source."
-    [ -s "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is empty, so the pre-baked model cannot be checked. Use --from-source."
-    USE_PREBAKED=1
-  else
-    info "the pre-baked model download is not available in this version yet (no published revision is pinned in install.sh): building it from Qwen's originals instead, as --from-source does"
-  fi
-fi
-d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || [ $USE_PREBAKED = 1 ] || d_src=$(( 108 - $(du_gib "$SRC_DIR/Qwen4-35B-A3B") ))   # the BF16 download
-d_out=0; [ -n "$BAKED_DIR" ] || d_out=$(( BAKE_NEED_GIB - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.work") ))   # bake: 80 (4-bit) or 107 (8-bit)
-[ $USE_PREBAKED = 0 ] || d_out=$(( BAKED_NEED_GIB - $(du_gib "$MODEL_OUT.part") ))                            # download + spare
-[ "$d_src" -ge 0 ] || d_src=0; [ "$d_out" -ge 0 ] || d_out=0
-[ -n "$DRAFTER_DIR" ] || d_src=$((d_src+1))
-# the bake writes into MODEL_OUT: never into a folder that holds another model
-if [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/config.json" ]; then
-  case $(classify "$MODEL_OUT") in
-    partial-baked) ;;   # an earlier bake that stopped: it is redone in place
-    *) die "$MODEL_OUT holds another model (not this port's ${BITS}-bit bake), and the bake would write into it. Move it, or pick another place with --models-dir." ;;
-  esac
-fi
-# --model-dir folders are only read: a download or the bake never writes into one of them (or into a folder of yours
-# inside one), nor into a folder that holds one. A new folder of the installer's own beside your files is fine.
 w_into() {  # w_into TARGET MODEL_DIR : writing TARGET would change MODEL_DIR's files
   [ "$1" = "$2" ] || [[ $2 == "$1"/* ]] || { [[ $1 == "$2"/* ]] && [ -e "$1" ] && ! is_added model "$1"; }
 }
-for md in "${MODEL_DIRS[@]}"; do
-  tgt=()
-  [ -n "$BAKED_DIR" ] || tgt+=("$MODEL_OUT" "$MODEL_OUT.work")
-  [ $USE_PREBAKED = 0 ] || tgt+=("$MODEL_OUT.part")
-  [ -n "$BAKED_DIR" ] || [ -n "$BF16_DIR" ] || [ $USE_PREBAKED = 1 ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B")
-  [ -n "$DRAFTER_DIR" ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B-Dflash2")
-  for t in "${tgt[@]}"; do
-    if w_into "$t" "$md"; then
-      hard "--model-dir $md is only read, but the installer would write $t (a download or the bake). Point --models-dir at another place, or leave out --model-dir and let the installer find and resume its own files."
-    fi
-  done
-done
-disk_src=$(free_gib "$SRC_DIR"); disk_out=$(free_gib "$MODEL_OUT")
-if [ $((d_src+d_out)) -le 1 ]; then
-  [ "$disk_src" -ge $((d_src+1)) ] || die "disk: $disk_src GiB free at $SRC_DIR, the drafter needs about 1 GiB. Free space or use --models-dir."
-  ok "disk: nothing big to download or bake ($disk_src GiB free)"
-else
-  if [ "$(fs_of "$SRC_DIR")" = "$(fs_of "$MODEL_OUT")" ]; then
-    [ "$disk_src" -ge $((d_src+d_out+5)) ] || die "disk: about $((d_src+d_out)) GiB are needed ($( [ $USE_PREBAKED = 1 ] && echo "pre-baked model $d_out GiB, drafter 1 GiB" || echo "BF16 source $d_src GiB, baking $d_out GiB")) and $disk_src GiB are free at $SRC_DIR. Free space, point --models-dir at a bigger disk, or use --model-dir for files you already have."
-  else
-    [ "$disk_src" -ge $((d_src+5)) ] || die "disk: $d_src GiB are needed for the download at $SRC_DIR and $disk_src GiB are free. Free space or use --models-dir."
-    [ "$disk_out" -ge $((d_out+5)) ] || die "disk: $d_out GiB are needed for the baked model at $MODEL_OUT and $disk_out GiB are free. Free space or use --models-dir."
+
+if [ "$MODEL_KIND" = qwen38 ]; then
+  [ $FROM_SOURCE = 0 ] || info "--from-source is for --model qwen4; --model qwen38 uses Intel/Qwen3.8-Flash-Next-W4A16-AutoRound directly (no local bake)."
+  d_src=0; d_out=0
+  [ -n "$Q38_DIR" ] || d_out=$(( Q38_NEED_GIB - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.part") ))
+  [ "$d_out" -ge 0 ] || d_out=0
+  if [ $NO_DRAFTER = 0 ] && [ -z "$Q38_DRAFTER_DIR" ]; then d_src=$Q38_DRAFT_DL_GIB; fi
+  if [ -z "$Q38_DIR" ] && [ -f "$MODEL_OUT/config.json" ]; then
+    case $(classify "$MODEL_OUT") in
+      partial-q38) ;;
+      *) die "$MODEL_OUT holds another model (not Qwen3.8-Flash-Next int4). Move it, or pick another place with --models-dir." ;;
+    esac
   fi
-  ok "disk: enough room (need about $d_src GiB for downloads and $d_out GiB for $([ $USE_PREBAKED = 1 ] && echo "the pre-baked model" || echo baking); $disk_src / $disk_out GiB free)"
+  for md in "${MODEL_DIRS[@]}"; do
+    tgt=()
+    [ -n "$Q38_DIR" ] || tgt+=("$MODEL_OUT" "$MODEL_OUT.part")
+    [ $NO_DRAFTER = 1 ] || [ -n "$Q38_DRAFTER_DIR" ] || tgt+=("$Q38_DRAFT_OUT")
+    for t in "${tgt[@]}"; do
+      if w_into "$t" "$md"; then
+        hard "--model-dir $md is only read, but the installer would write $t. Point --models-dir at another place, or leave out --model-dir."
+      fi
+    done
+  done
+  disk_src=$(free_gib "$Q38_DRAFT_OUT"); disk_out=$(free_gib "$MODEL_OUT")
+  if [ $((d_src+d_out)) -le 1 ]; then
+    [ "$disk_src" -ge $((d_src+1)) ] || die "disk: $disk_src GiB free at $Q38_DRAFT_OUT, the drafter needs about 1 GiB. Free space or use --models-dir."
+    ok "disk: nothing big to download ($disk_out GiB free)"
+  else
+    if [ "$(fs_of "$Q38_DRAFT_OUT")" = "$(fs_of "$MODEL_OUT")" ]; then
+      [ "$disk_out" -ge $((d_src+d_out+5)) ] || die "disk: about $((d_src+d_out)) GiB are needed (Qwen3.8 checkpoint $d_out GiB$([ "$d_src" -gt 0 ] && echo ", drafter $d_src GiB")) and $disk_out GiB are free at $MODEL_OUT. Free space, point --models-dir at a bigger disk, or use --model-dir."
+    else
+      [ "$disk_out" -ge $((d_out+5)) ] || die "disk: $d_out GiB are needed for $MODEL_OUT and $disk_out GiB are free. Free space or use --models-dir."
+      [ "$d_src" = 0 ] || [ "$disk_src" -ge $((d_src+2)) ] || die "disk: $d_src GiB are needed for the drafter at $Q38_DRAFT_OUT and $disk_src GiB are free."
+    fi
+    ok "disk: enough room (need about $d_out GiB for Qwen3.8 checkpoint$([ "$d_src" -gt 0 ] && echo " + $d_src GiB for drafter"); $disk_out GiB free)"
+  fi
+  if [ -n "$Q38_DIR" ]; then ok "model: Qwen3.8-Flash-Next int4 found: $Q38_DIR"
+  else info "model: none on disk: will download $Q38_REPO (about $Q38_DL_GIB GB, Intel AutoRound int4; no local bake needed)"; fi
+  if [ $NO_DRAFTER = 1 ]; then info "drafter: disabled (--no-drafter)"
+  elif [ -n "$Q38_DRAFTER_DIR" ]; then ok "drafter: found $Q38_DRAFTER_DIR"
+  else info "drafter: not on disk: will download $Q38_DRAFT_REPO (about $Q38_DRAFT_DL_GIB GB; third-party DFlash 2 drafter, never re-hosted)"; fi
+else
+  # what is still to come (a download or bake that stopped half way already holds part of it)
+  # pre-baked download (default) or from source? A BF16 source already on disk is baked, not downloaded around.
+  if [ $FROM_SOURCE = 0 ] && [ -z "$BAKED_DIR" ] && [ -z "$BF16_DIR" ]; then
+    if [[ $BAKED_REV =~ ^[0-9a-f]{40}$ ]]; then
+      [ -f "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is missing, so the pre-baked model cannot be checked. Use --from-source."
+      [ -s "$DATA/$BAKED_MANIFEST" ] || die "the checksum list $DATA/$BAKED_MANIFEST is empty, so the pre-baked model cannot be checked. Use --from-source."
+      USE_PREBAKED=1
+    else
+      info "the pre-baked model download is not available in this version yet (no published revision is pinned in install.sh): building it from Qwen's originals instead, as --from-source does"
+    fi
+  fi
+  d_src=0; [ -n "$BF16_DIR" ] || [ -n "$BAKED_DIR" ] || [ $USE_PREBAKED = 1 ] || d_src=$(( 108 - $(du_gib "$SRC_DIR/Qwen4-35B-A3B") ))   # the BF16 download
+  d_out=0; [ -n "$BAKED_DIR" ] || d_out=$(( BAKE_NEED_GIB - $(du_gib "$MODEL_OUT") - $(du_gib "$MODEL_OUT.work") ))   # bake: 80 (4-bit) or 107 (8-bit)
+  [ $USE_PREBAKED = 0 ] || d_out=$(( BAKED_NEED_GIB - $(du_gib "$MODEL_OUT.part") ))                            # download + spare
+  [ "$d_src" -ge 0 ] || d_src=0; [ "$d_out" -ge 0 ] || d_out=0
+  [ -n "$DRAFTER_DIR" ] || d_src=$((d_src+1))
+  # the bake writes into MODEL_OUT: never into a folder that holds another model
+  if [ -z "$BAKED_DIR" ] && [ -f "$MODEL_OUT/config.json" ]; then
+    case $(classify "$MODEL_OUT") in
+      partial-baked) ;;   # an earlier bake that stopped: it is redone in place
+      *) die "$MODEL_OUT holds another model (not this port's ${BITS}-bit bake), and the bake would write into it. Move it, or pick another place with --models-dir." ;;
+    esac
+  fi
+  for md in "${MODEL_DIRS[@]}"; do
+    tgt=()
+    [ -n "$BAKED_DIR" ] || tgt+=("$MODEL_OUT" "$MODEL_OUT.work")
+    [ $USE_PREBAKED = 0 ] || tgt+=("$MODEL_OUT.part")
+    [ -n "$BAKED_DIR" ] || [ -n "$BF16_DIR" ] || [ $USE_PREBAKED = 1 ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B")
+    [ -n "$DRAFTER_DIR" ] || tgt+=("$SRC_DIR/Qwen4-35B-A3B-Dflash2")
+    for t in "${tgt[@]}"; do
+      if w_into "$t" "$md"; then
+        hard "--model-dir $md is only read, but the installer would write $t (a download or the bake). Point --models-dir at another place, or leave out --model-dir and let the installer find and resume its own files."
+      fi
+    done
+  done
+  disk_src=$(free_gib "$SRC_DIR"); disk_out=$(free_gib "$MODEL_OUT")
+  if [ $((d_src+d_out)) -le 1 ]; then
+    [ "$disk_src" -ge $((d_src+1)) ] || die "disk: $disk_src GiB free at $SRC_DIR, the drafter needs about 1 GiB. Free space or use --models-dir."
+    ok "disk: nothing big to download or bake ($disk_src GiB free)"
+  else
+    if [ "$(fs_of "$SRC_DIR")" = "$(fs_of "$MODEL_OUT")" ]; then
+      [ "$disk_src" -ge $((d_src+d_out+5)) ] || die "disk: about $((d_src+d_out)) GiB are needed ($( [ $USE_PREBAKED = 1 ] && echo "pre-baked model $d_out GiB, drafter 1 GiB" || echo "BF16 source $d_src GiB, baking $d_out GiB")) and $disk_src GiB are free at $SRC_DIR. Free space, point --models-dir at a bigger disk, or use --model-dir for files you already have."
+    else
+      [ "$disk_src" -ge $((d_src+5)) ] || die "disk: $d_src GiB are needed for the download at $SRC_DIR and $disk_src GiB are free. Free space or use --models-dir."
+      [ "$disk_out" -ge $((d_out+5)) ] || die "disk: $d_out GiB are needed for the baked model at $MODEL_OUT and $disk_out GiB are free. Free space or use --models-dir."
+    fi
+    ok "disk: enough room (need about $d_src GiB for downloads and $d_out GiB for $([ $USE_PREBAKED = 1 ] && echo "the pre-baked model" || echo baking); $disk_src / $disk_out GiB free)"
+  fi
+  if [ -n "$BAKED_DIR" ]; then ok "model: baked ${BITS}-bit model found: $BAKED_DIR"
+  elif [ -n "$BF16_DIR" ]; then
+    if [ "$BITS" = 8 ]; then ok "model: BF16 source found: $BF16_DIR (will be baked to 8-bit, about 2 minutes)"
+    else ok "model: BF16 source found: $BF16_DIR (will be baked, about 4 minutes)"; fi
+  elif [ $USE_PREBAKED = 1 ]; then info "model: none on disk: will download the pre-baked ${BITS}-bit model $BAKED_REPO (about $BAKED_DL_GIB GB); no bake"
+  else info "model: none on disk: will download $QWEN_REPO (about 106 GB), then bake$([ "$BITS" = 8 ] && echo " (8-bit, BITS=8)")"; fi
+  if [ -n "$DRAFTER_DIR" ]; then ok "drafter: found $DRAFTER_DIR"; else info "drafter: not on disk: will download $DRAFT_REPO (about 0.8 GB)"; fi
 fi
-if [ -n "$BAKED_DIR" ]; then ok "model: baked ${BITS}-bit model found: $BAKED_DIR"
-elif [ -n "$BF16_DIR" ]; then
-  if [ "$BITS" = 8 ]; then ok "model: BF16 source found: $BF16_DIR (will be baked to 8-bit, about 2 minutes)"
-  else ok "model: BF16 source found: $BF16_DIR (will be baked, about 4 minutes)"; fi
-elif [ $USE_PREBAKED = 1 ]; then info "model: none on disk: will download the pre-baked ${BITS}-bit model $BAKED_REPO (about $BAKED_DL_GIB GB); no bake"
-else info "model: none on disk: will download $QWEN_REPO (about 106 GB), then bake$([ "$BITS" = 8 ] && echo " (8-bit, BITS=8)")"; fi
-if [ -n "$DRAFTER_DIR" ]; then ok "drafter: found $DRAFTER_DIR"; else info "drafter: not on disk: will download $DRAFT_REPO (about 0.8 GB)"; fi
+
 # the layout
 compute_layout
 NCOP=${#LAY_NAME[@]}
+if [ "$NCOP" = 0 ]; then
+  die "no server copies fit the selected card / RAM configuration ($USE_CARDS card(s), --copies-of $COPIES_OF)."
+fi
 if [ "$NCOP" -lt "$WANT_COPIES" ]; then
-  if [ "$BITS" = 8 ]; then warn "RAM allows only $NCOP of $WANT_COPIES copies (a 1-card 8-bit copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB, a 2-card copy $ENGRAM_GIB GiB), so the last cards stay unused. More RAM lets them all run."
+  if [ "$MODEL_KIND" = qwen38 ]; then
+    warn "RAM allows only $NCOP of $WANT_COPIES copies (each ${COPIES_OF}-card copy needs at least $Q38_RAM_NEED GiB free), so the last cards stay unused."
+  elif [ "$BITS" = 8 ]; then warn "RAM allows only $NCOP of $WANT_COPIES copies (a 1-card 8-bit copy needs $((ENGRAM_GIB+W8_ONE_CARD_EXPERTS_GIB)) GiB, a 2-card copy $ENGRAM_GIB GiB), so the last cards stay unused. More RAM lets them all run."
   else warn "RAM allows only $MAX_COPIES copies, so the last cards stay unused. More RAM lets them all run."; fi
 fi
-say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")"
+if [ "$MODEL_KIND" = qwen38 ] && [ "$LEFTOVER_CARDS" -gt 0 ]; then
+  warn "$USE_CARDS cards with --copies-of $COPIES_OF leaves $LEFTOVER_CARDS leftover card(s) unused (mixing a full-VRAM 4-card copy with slower RAM-expert copies behind one router is avoided; use --cards $((USE_CARDS - LEFTOVER_CARDS)), --pci, or --copies-of 2)."
+fi
+
+# ---- PCIe root-complex safety check (Qwen3.8 multi-card) --------------------------------------------------------
+check_q38_pcie_topology() {
+  local topo_extra=()
+  [ -z "${BLINE_LSPCI_FILE:-}" ] || topo_extra+=(--lspci-file "$BLINE_LSPCI_FILE")
+  [ "${BLINE_NO_LSPCI:-0}" != 1 ] || topo_extra+=(--no-lspci)
+  P2P_EFF=peer
+  local any_cross=0 any_unknown=0 cross_rcs="" i bdfs idx c jjson st rcs desc quad
+  for i in "${!LAY_NAME[@]}"; do
+    case ${LAY_CARDS[$i]} in *,*) ;; *) continue ;; esac
+    bdfs=
+    IFS=, read -ra idx <<<"${LAY_CARDS[$i]}"
+    for c in "${idx[@]}"; do bdfs="$bdfs${bdfs:+,}${CARD_ADDR[$c]}"; done
+    jjson=$(python3 -I "$TOPO_CHECK" --json --sysfs "$SYSFS" --pci "$bdfs" "${topo_extra[@]}" 2>/dev/null || true)
+    [ -n "$jjson" ] || { any_unknown=1; continue; }
+    read -r st rcs <<<"$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["status"], ",".join(sorted(d["by_root_complex"].keys())) or "unknown")' "$jjson")"
+    desc=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(", ".join("%s (%s, %s)" % (r["bdf"], r["root_complex"], r["source"]) for r in d["cards"]))' "$jjson")
+    info "PCIe topology (${LAY_NAME[$i]}): $desc"
+    case $st in
+      shared-switch|same-root-complex)
+        ok "PCIe topology (${LAY_NAME[$i]}): all ${#idx[@]} cards share one root complex ($rcs; $st) -> direct P2P safe" ;;
+      cross-root-complex)
+        any_cross=1
+        cross_rcs="$cross_rcs${cross_rcs:+; }${LAY_NAME[$i]}: $rcs"
+        warn "PCIe topology (${LAY_NAME[$i]}): cards span multiple PCIe root complexes ($rcs). Direct GPU-to-GPU P2P across root complexes can trigger AMD EPYC Data Fabric sync floods, PCIe completion timeouts, and hard machine resets." ;;
+      *)
+        any_unknown=1
+        warn "PCIe topology (${LAY_NAME[$i]}): could not read PCIe root complexes from sysfs or lspci." ;;
+    esac
+  done
+
+  if [ $any_cross = 1 ]; then
+    # Check if the full machine has 4 cards on a single root complex and suggest --pci
+    local all_bdfs; all_bdfs=$(IFS=,; echo "${ALL_ADDR[*]}")
+    jjson=$(python3 -I "$TOPO_CHECK" --json --sysfs "$SYSFS" --pci "$all_bdfs" "${topo_extra[@]}" 2>/dev/null || true)
+    if [ -n "$jjson" ]; then
+      quad=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(d.get("same_rc_quad") or []))' "$jjson")
+      [ -z "$quad" ] || info "tip: 4 cards on this machine share one PCIe root complex; for full direct-P2P speed use: --pci $quad"
+    fi
+  fi
+
+  case $P2P_REQ in
+    auto)
+      if [ $any_cross = 1 ]; then
+        P2P_EFF=host
+        warn "PCIe topology: auto-selecting host-staged transport (XEN_P2P_MODE=host) so cards never issue cross-root-complex peer BAR writes. Move all 4 cards onto one root complex (or pass --pci) for full ~250 (1 user) / 746 (16 users) / 935 (64 users) tok/s speed."
+      elif [ $any_unknown = 1 ]; then
+        P2P_EFF=host
+        warn "PCIe topology: defaulting safely to host-staged transport (XEN_P2P_MODE=host) because root-complex layout could not be verified. Run 'lspci -Dtv' and pass --p2p peer if all cards share one root complex."
+      else
+        P2P_EFF=peer
+      fi ;;
+    host)
+      P2P_EFF=host
+      ok "PCIe transport: XEN_P2P_MODE=host (explicit; zero direct peer BAR writes)" ;;
+    topo)
+      P2P_EFF=topo
+      ok "PCIe transport: XEN_P2P_MODE=topo (direct P2P only behind a shared PCIe switch; cross-RC pairs host-staged)" ;;
+    peer)
+      P2P_EFF=peer
+      if [ $any_cross = 1 ]; then
+        if [ $UNSAFE_CROSS_RC = 1 ]; then
+          warn "PCIe topology: --p2p peer forced across multiple root complexes ($cross_rcs) via --unsafe-cross-rc; risk of PCIe CTO / machine reset!"
+        else
+          hard "PCIe topology: --p2p peer refused because cards span multiple PCIe root complexes ($cross_rcs). Direct P2P across root complexes can hard-reset the host. Use --p2p host (or omit --p2p for auto), move all 4 cards onto one root complex, or pass --unsafe-cross-rc to override."
+        fi
+      elif [ $any_unknown = 1 ]; then
+        warn "PCIe topology: --p2p peer requested with unverified root-complex layout; confirm with 'lspci -Dtv' that all cards share one root complex."
+      else
+        ok "PCIe transport: XEN_P2P_MODE=peer (all cards verified on one root complex)"
+      fi ;;
+  esac
+
+  # Auto-enable XEN_PLE_RESIDENT=1 in host-staged mode when plenty of RAM is free (strongly recommended by docs/transport.md)
+  PLE_RESIDENT_EFF=
+  if [ "$P2P_EFF" != peer ]; then
+    if [ "$RAM_AV" -ge $((Q38_PLE_RESIDENT_MIN_GIB * NCOP)) ]; then
+      PLE_RESIDENT_EFF=1
+      info "host-staged mode: enabling XEN_PLE_RESIDENT=1 ($RAM_AV GiB RAM free >= $((Q38_PLE_RESIDENT_MIN_GIB * NCOP)) GiB; avoids unhidden PLE file reads before each step)"
+    else
+      PLE_RESIDENT_EFF=0
+      info "host-staged mode: XEN_PLE_RESIDENT=0 (needs >= $((Q38_PLE_RESIDENT_MIN_GIB * NCOP)) GiB free RAM for ~48 GiB resident PLE table; reading PLE through page cache)"
+    fi
+  fi
+}
+
+if [ "$MODEL_KIND" = qwen38 ]; then
+  if [ "$COPIES_OF" -gt 1 ]; then
+    check_q38_pcie_topology
+  else
+    P2P_EFF=peer
+    info "PCIe topology: 1-card mode (TP1), no inter-card P2P"
+  fi
+fi
+
+say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")$([ "$MODEL_KIND" = qwen38 ] && echo " (Qwen3.8-Flash-Next, TP$COPIES_OF, $SLOTS slots, XEN_P2P_MODE=$P2P_EFF)")"
 layout_summary
-[ "$BITS" = 8 ] || [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
+[ "$MODEL_KIND" = qwen38 ] || [ "$BITS" = 8 ] || [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
 if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
 pbusy=
 if ! sup_running; then
@@ -757,8 +1107,7 @@ else
   else die "install oneAPI 2026.2 as described above, then run again."; fi
 fi
 # oneDNN: the build takes libdnnl.so where CMake finds it ($DNNLROOT/lib first, then oneAPI's) and wants its headers
-# beside it (lib/../include/oneapi/dnnl/dnnl.hpp). A oneAPI without the dnnl-devel part (a conda or pip environment,
-# for example) has the library but not the headers: the build would stop in its first seconds.
+# beside it (lib/../include/oneapi/dnnl/dnnl.hpp).
 dnnl_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1
   c=; [ -z "${DNNLROOT:-}" ] || c="$DNNLROOT/lib"
   IFS=:; for p in ${CMAKE_PREFIX_PATH:-}; do c="$c:$p/lib"; done
@@ -804,8 +1153,35 @@ step 4 "model and drafter"
 verify_sums() {  # verify_sums DIR MANIFEST NAME
   [ -f "$2" ] || { warn "no checksum list $2"; return 0; }
   if [ $DRY = 1 ]; then plan "check sha256 of $3 files against $(basename "$2")"; return 0; fi
-  info "checking sha256 of $3 (reads every file once: a few minutes for the 106 GB model, seconds for the 0.8 GB drafter)"
+  info "checking sha256 of $3 (reads every file once)"
   ( cd "$1" && sha256sum --quiet -c "$2" ) || return 1
+}
+# ---- Qwen3.8 integrity: the pinned revision's own list, scripts/data/qwen38-model.sha256 and qwen38-drafter.sha256 ----
+# Both lists are sha256sum -c format: one '<sha256>  <file>' line per LFS blob of the pinned revision, and '#' comment
+# lines for the small non-LFS files (they carry no lfs.sha256, so --revision covers them; GNU coreutils sha256sum
+# ignores '#' lines, so they are harmless here). A file that does not match is never renamed into place: the failing
+# names are printed and the installer stops with a non-zero exit.
+q38_sums() {  # q38_sums NEW OLD : the list to use ($DATA/NEW, else $DATA/OLD for a checkout that still has the old name)
+  local n
+  for n in "$1" "$2"; do
+    if [ -n "$n" ] && [ -f "$DATA/$n" ]; then printf '%s\n' "$DATA/$n"; return 0; fi
+  done
+  return 1
+}
+q38_verify() {  # q38_verify DIR MANIFEST NAME : sha256sum -c every listed file in DIR; stops, naming each bad or absent one
+  local dir=$1 man=$2 name=$3 out rc=0 bad
+  [ -f "$man" ] || die "the checksum list $man for $name is missing: it carries the sha256 of every file of the pinned revision. Put it back in scripts/data/ and run again."
+  [ -s "$man" ] || die "the checksum list $man for $name is empty: there is nothing to check against. Put it back in scripts/data/ and run again."
+  if [ $DRY = 1 ]; then plan "check sha256 of $name files against $(basename "$man")"; return 0; fi
+  info "checking sha256 of $name against $(basename "$man") (reads every file once)"
+  out=$( cd "$dir" && sha256sum --quiet -c "$man" 2>&1 ) || rc=$?
+  if [ "$rc" != 0 ]; then
+    if [ -n "$out" ]; then printf '%s\n' "$out" >&2; fi
+    bad=$(sed -n 's/^\(.*\): FAILED.*/\1/p' <<<"$out" | awk '{printf "%s%s", sep, $0; sep=", "}')
+    [ -n "$bad" ] || bad="a file listed in $(basename "$man")"
+    die "sha256 check of $name failed: $bad does not match its sha256 (or is missing) in $dir. Delete those files and run again: the download resumes and fetches them anew."
+  fi
+  ok "$name: every file in $(basename "$man") matches its sha256"
 }
 # a check that passed is remembered (state "verified:DIR"); one that failed is run again next time
 verified() { [ -f "$STATE" ] && grep -qxF "verified:$1" "$STATE"; }
@@ -834,10 +1210,112 @@ need_hf() {  # the hf command, or a plain way to get it
   fi
 }
 
-# the pre-baked model: downloaded into MODEL_OUT.part (a folder the scans never take for a model), checked there, and only
-# then renamed to MODEL_OUT. So a stopped or damaged download is never taken for a finished model, and a rerun resumes.
-prebaked_checks() {  # prebaked_checks DIR : what must hold on top of the sha256 of every listed file
-  python3 -I - "$1" "$DATA/$BAKED_MANIFEST" "$BITS" <<'PY' || return 1
+if [ "$MODEL_KIND" = qwen38 ]; then
+  if [ -n "$Q38_DIR" ]; then
+    skip "Qwen3.8-Flash-Next int4 on disk: $Q38_DIR"
+    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+      Q38_FOUND_SUMS=$(q38_sums "$Q38_MANIFEST" "$Q38_MANIFEST_OLD") || Q38_FOUND_SUMS=
+      if [ -n "$Q38_FOUND_SUMS" ]; then
+        check_found "$Q38_DIR" "$Q38_FOUND_SUMS" "Qwen3.8-Flash-Next" "$Q38_REV"
+      else
+        warn "no checksum list for $Q38_REPO ($DATA/$Q38_MANIFEST or $DATA/$Q38_MANIFEST_OLD): the folder on disk is not checked against any sha256 list."
+      fi
+    fi
+  else
+    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+      info "Downloads $Q38_REPO at pinned revision $Q38_REV (about $Q38_DL_GIB GB, resumable) to $MODEL_OUT."
+    else
+      warn "$Q38_REPO has no pinned commit revision in this pre-release checkout yet (Q38_REV=$Q38_REV); downloading main branch (pin before public release)."
+      info "Downloads $Q38_REPO (about $Q38_DL_GIB GB, Intel AutoRound W4A16 int4 public checkpoint; no local bake needed) to $MODEL_OUT."
+    fi
+    # the checksum list of the pinned revision: without it a pinned download is refused before it starts (a 181 GB
+    # download that cannot be checked is not an install), and an unpinned one simply skips the check as before
+    Q38_SUMS=$(q38_sums "$Q38_MANIFEST" "$Q38_MANIFEST_OLD") || Q38_SUMS=
+    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+      [ -n "$Q38_SUMS" ] || die "no checksum list for $Q38_REPO at revision $Q38_REV: looked for $DATA/$Q38_MANIFEST and $DATA/$Q38_MANIFEST_OLD. A pinned download is only accepted when every listed file can be checked. Restore scripts/data/ and run again."
+      info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_SUMS"); the --revision pin covers the small non-LFS files."
+    fi
+    info "Plan: Intel's public AutoRound int4 checkpoint now; B-Line's own int4 (generic calibration only) will follow after quality checks (see docs/qwen38.md)."
+    need_hf
+    if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
+      if [ "$(classify "$MODEL_OUT")" = partial-q38 ] && is_added model "$MODEL_OUT"; then
+        info "removing unfinished download at $MODEL_OUT (created by an earlier run of this installer)"
+        act "remove $MODEL_OUT" rm -rf -- "$MODEL_OUT"
+      else
+        die "$MODEL_OUT already holds files that are not a finished Qwen3.8-Flash-Next int4 model. Move them, or pick another place with --models-dir."
+      fi
+    fi
+    confirm "Download $Q38_REPO (about $Q38_DL_GIB GB)?" || die "download not confirmed."
+    [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
+    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+      act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --revision "$Q38_REV" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
+    else
+      act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
+    fi
+    if [ $DRY = 1 ]; then
+      plan "validate Qwen3.8-Flash-Next checkpoint${Q38_SUMS:+ + sha256 against $(basename "$Q38_SUMS")}, then rename $MODEL_OUT.part to $MODEL_OUT"
+    else
+      if [ -n "$Q38_SUMS" ]; then
+        q38_verify "$MODEL_OUT.part" "$Q38_SUMS" "Qwen3.8-Flash-Next"
+      else
+        warn "no checksum list for $Q38_REPO ($DATA/$Q38_MANIFEST or $DATA/$Q38_MANIFEST_OLD): the download is not checked against any sha256 list."
+      fi
+      valid_kind q38-int4 "$MODEL_OUT.part" || die "the download in $MODEL_OUT.part is not a complete Qwen3.8-Flash-Next symmetric int4 g128 checkpoint (config.json and every shard of model.safetensors.index.json)."
+      rm -rf -- "$MODEL_OUT.part/.cache"
+      mkdir -p "$(dirname "$MODEL_OUT")"; mv -T -- "$MODEL_OUT.part" "$MODEL_OUT" || die "could not rename $MODEL_OUT.part to $MODEL_OUT."
+      mark_verified "$MODEL_OUT"
+    fi
+    Q38_DIR=$MODEL_OUT
+  fi
+
+  if [ $NO_DRAFTER = 1 ]; then
+    skip "drafter skipped (--no-drafter)"
+    Q38_DRAFTER_DIR=
+  elif [ -n "$Q38_DRAFTER_DIR" ]; then
+    skip "drafter on disk: $Q38_DRAFTER_DIR"
+    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+      Q38_DRAFT_FOUND_SUMS=$(q38_sums "$Q38_DRAFT_MANIFEST" "$Q38_DRAFT_MANIFEST_OLD") || Q38_DRAFT_FOUND_SUMS=
+      if [ -n "$Q38_DRAFT_FOUND_SUMS" ]; then
+        check_found "$Q38_DRAFTER_DIR" "$Q38_DRAFT_FOUND_SUMS" "the Qwen3.8 DFlash 2 drafter" "$Q38_DRAFT_REV"
+      else
+        warn "no checksum list for $Q38_DRAFT_REPO ($DATA/$Q38_DRAFT_MANIFEST or $DATA/$Q38_DRAFT_MANIFEST_OLD): the drafter on disk is not checked against any sha256 list."
+      fi
+    fi
+  else
+    info "The DFlash 2 drafter ($Q38_DRAFT_REPO, about $Q38_DRAFT_DL_GIB GB) is a third-party model by Inco AI (Apache-2.0)."
+    info "It is downloaded directly from Hugging Face to your disk, NEVER re-hosted by B-Line. Check its licence on its Hugging Face page (or pass --no-drafter)."
+    need_hf
+    confirm "Download the DFlash 2 drafter (~$Q38_DRAFT_DL_GIB GB) from huggingface.co/$Q38_DRAFT_REPO?" || die "download not confirmed."
+    [ -e "$Q38_DRAFT_OUT" ] || added model "$Q38_DRAFT_OUT"
+    Q38_DRAFT_SUMS=$(q38_sums "$Q38_DRAFT_MANIFEST" "$Q38_DRAFT_MANIFEST_OLD") || Q38_DRAFT_SUMS=
+    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+      [ -n "$Q38_DRAFT_SUMS" ] || die "no checksum list for $Q38_DRAFT_REPO at revision $Q38_DRAFT_REV: looked for $DATA/$Q38_DRAFT_MANIFEST and $DATA/$Q38_DRAFT_MANIFEST_OLD. Restore scripts/data/ and run again."
+      info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_DRAFT_SUMS"); the --revision pin covers the small non-LFS files."
+    fi
+    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+      act "download the DFlash 2 drafter" "${HF:-hf}" download "$Q38_DRAFT_REPO" --revision "$Q38_DRAFT_REV" --local-dir "$Q38_DRAFT_OUT"
+    else
+      warn "$Q38_DRAFT_REPO has no pinned commit revision in this pre-release checkout yet (Q38_DRAFT_REV=$Q38_DRAFT_REV)."
+      act "download the DFlash 2 drafter" "${HF:-hf}" download "$Q38_DRAFT_REPO" --local-dir "$Q38_DRAFT_OUT"
+    fi
+    if [ $DRY = 0 ]; then
+      if [ -n "$Q38_DRAFT_SUMS" ]; then
+        q38_verify "$Q38_DRAFT_OUT" "$Q38_DRAFT_SUMS" "the Qwen3.8 DFlash 2 drafter"
+      else
+        warn "no checksum list for $Q38_DRAFT_REPO ($DATA/$Q38_DRAFT_MANIFEST or $DATA/$Q38_DRAFT_MANIFEST_OLD): the drafter download is not checked against any sha256 list."
+      fi
+      valid_kind drafter "$Q38_DRAFT_OUT" || die "the drafter download in $Q38_DRAFT_OUT is not a complete Qwen3.8 DFlash 2 drafter."
+      mark_verified "$Q38_DRAFT_OUT"
+    fi
+    Q38_DRAFTER_DIR=$Q38_DRAFT_OUT
+  fi
+  conf_set Q38_DIR "$Q38_DIR"; conf_set Q38_DRAFTER_DIR "$Q38_DRAFTER_DIR"
+  mark_done model
+else
+  # the pre-baked model: downloaded into MODEL_OUT.part (a folder the scans never take for a model), checked there, and only
+  # then renamed to MODEL_OUT. So a stopped or damaged download is never taken for a finished model, and a rerun resumes.
+  prebaked_checks() {  # prebaked_checks DIR : what must hold on top of the sha256 of every listed file
+    python3 -I - "$1" "$DATA/$BAKED_MANIFEST" "$BITS" <<'PY' || return 1
 import json, os, sys
 d, man, want_bits = sys.argv[1], sys.argv[2], int(sys.argv[3])
 want = set(l.split(None, 1)[1].strip().lstrip("*") for l in open(man) if l.strip())
@@ -864,104 +1342,112 @@ if want_bits == 8:
 elif q.get("xenithium_bake") != "rtn" or ple_dt != "int8":
     print("format: config.json is not this installer's 4-bit format (quantization_config.xenithium_bake rtn, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
 PY
-}
-if [ -n "$BAKED_DIR" ]; then skip "baked model on disk: $BAKED_DIR (no BF16 source needed)"
-elif [ $USE_PREBAKED = 1 ]; then
-  # the engine must know the format: this repo must contain the commit that added it (checked when this is a git checkout)
-  if [ -e "$REPO/.git" ] && command -v git >/dev/null 2>&1; then   # a tarball has no history to ask: its files are this version's
-    { git -C "$REPO" cat-file -e "$BAKED_MIN_COMMIT^{commit}" 2>/dev/null && git -C "$REPO" merge-base --is-ancestor "$BAKED_MIN_COMMIT" HEAD 2>/dev/null; } ||
-      die "this B-Line checkout does not contain commit $BAKED_MIN_COMMIT (an older or a shallow clone), which the pre-baked model needs. Update it (git pull, or git fetch --unshallow), or use --from-source."
-  fi
-  info "Downloads the pre-baked ${BITS}-bit model $BAKED_REPO at revision ${BAKED_REV:0:12} (about $BAKED_DL_GIB GB, resumable) to $MODEL_OUT."
-  info "It is Qwen4-35B-A3B quantized with $([ "$BITS" = 8 ] && echo "BITS=8 ")scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
-  info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source$([ "$BITS" = 8 ] && echo " --bits 8")."
-  need_hf
-  # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)
-  stale=0
-  if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
-    if [ "$(classify "$MODEL_OUT")" = partial-baked ] && is_added model "$MODEL_OUT"; then stale=1
-    else die "$MODEL_OUT already holds files that are not a finished ${BITS}-bit model. Move them, or pick another place with --models-dir."; fi
-  fi
-  confirm "Download $BAKED_REPO (about $BAKED_DL_GIB GB)?" || die "download not confirmed."
-  if [ $stale = 1 ]; then
-    info "removing the unfinished bake at $MODEL_OUT (made by an earlier run of this installer)"
-    act "remove $MODEL_OUT" rm -rf -- "$MODEL_OUT" "$MODEL_OUT.work"
-  fi
-  [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
-  act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
-  if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
+  }
+  if [ -n "$BAKED_DIR" ]; then skip "baked model on disk: $BAKED_DIR (no BF16 source needed)"
+  elif [ $USE_PREBAKED = 1 ]; then
+    # the engine must know the format: this repo must contain the commit that added it (checked when this is a git checkout)
+    if [ -e "$REPO/.git" ] && command -v git >/dev/null 2>&1; then   # a tarball has no history to ask: its files are this version's
+      { git -C "$REPO" cat-file -e "$BAKED_MIN_COMMIT^{commit}" 2>/dev/null && git -C "$REPO" merge-base --is-ancestor "$BAKED_MIN_COMMIT" HEAD 2>/dev/null; } ||
+        die "this B-Line checkout does not contain commit $BAKED_MIN_COMMIT (an older or a shallow clone), which the pre-baked model needs. Update it (git pull, or git fetch --unshallow), or use --from-source."
+    fi
+    info "Downloads the pre-baked ${BITS}-bit model $BAKED_REPO at revision ${BAKED_REV:0:12} (about $BAKED_DL_GIB GB, resumable) to $MODEL_OUT."
+    info "It is Qwen4-35B-A3B quantized with $([ "$BITS" = 8 ] && echo "BITS=8 ")scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
+    info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source$([ "$BITS" = 8 ] && echo " --bits 8")."
+    need_hf
+    # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)
+    stale=0
+    if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
+      if [ "$(classify "$MODEL_OUT")" = partial-baked ] && is_added model "$MODEL_OUT"; then stale=1
+      else die "$MODEL_OUT already holds files that are not a finished ${BITS}-bit model. Move them, or pick another place with --models-dir."; fi
+    fi
+    confirm "Download $BAKED_REPO (about $BAKED_DL_GIB GB)?" || die "download not confirmed."
+    if [ $stale = 1 ]; then
+      info "removing the unfinished bake at $MODEL_OUT (made by an earlier run of this installer)"
+      act "remove $MODEL_OUT" rm -rf -- "$MODEL_OUT" "$MODEL_OUT.work"
+    fi
+    [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
+    act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
+    if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
+    else
+      # first what is cheap (only listed plain files, our SHA256SUMS, the format), then the hashes: nothing is read through a link
+      prebaked_checks "$MODEL_OUT.part" || die "the download in $MODEL_OUT.part is not what this installer expects (named above). Nothing was used. Delete $MODEL_OUT.part and run again, or use --from-source."
+      verify_sums "$MODEL_OUT.part" "$DATA/$BAKED_MANIFEST" "the pre-baked model" || die "a file does not match its sha256 (named above). Delete that file in $MODEL_OUT.part and run again: the download resumes and fetches it anew. Nothing was used."
+      valid_kind baked "$MODEL_OUT.part" || die "the download is not a complete ${BITS}-bit model folder (config.json, every layer's experts file, trunk and ple files)."
+      rm -rf -- "$MODEL_OUT.part/.cache" "$MODEL_OUT.part/.gitattributes"
+      : > "$MODEL_OUT.part/.bline-baked"
+      mkdir -p "$(dirname "$MODEL_OUT")"; mv -T -- "$MODEL_OUT.part" "$MODEL_OUT" || die "could not rename $MODEL_OUT.part to $MODEL_OUT."
+      mark_verified "$MODEL_OUT"
+    fi
+    BAKED_DIR=$MODEL_OUT
+  elif [ -n "$BF16_DIR" ]; then
+    skip "BF16 source on disk: $BF16_DIR"
+    check_found "$BF16_DIR" "$DATA/qwen4-35b-a3b.sha256" "the Qwen4-35B-A3B files" "$QWEN_REV"
   else
-    # first what is cheap (only listed plain files, our SHA256SUMS, the format), then the hashes: nothing is read through a link
-    prebaked_checks "$MODEL_OUT.part" || die "the download in $MODEL_OUT.part is not what this installer expects (named above). Nothing was used. Delete $MODEL_OUT.part and run again, or use --from-source."
-    verify_sums "$MODEL_OUT.part" "$DATA/$BAKED_MANIFEST" "the pre-baked model" || die "a file does not match its sha256 (named above). Delete that file in $MODEL_OUT.part and run again: the download resumes and fetches it anew. Nothing was used."
-    valid_kind baked "$MODEL_OUT.part" || die "the download is not a complete ${BITS}-bit model folder (config.json, every layer's experts file, trunk and ple files)."
-    rm -rf -- "$MODEL_OUT.part/.cache" "$MODEL_OUT.part/.gitattributes"
-    : > "$MODEL_OUT.part/.bline-baked"
-    mkdir -p "$(dirname "$MODEL_OUT")"; mv -T -- "$MODEL_OUT.part" "$MODEL_OUT" || die "could not rename $MODEL_OUT.part to $MODEL_OUT."
-    mark_verified "$MODEL_OUT"
+    info "Downloads $QWEN_REPO at revision ${QWEN_REV:0:12} (about 106 GB, resumable) to $SRC_DIR/Qwen4-35B-A3B."
+    need_hf
+    confirm "Download $QWEN_REPO (about 106 GB)?" || die "download not confirmed."
+    [ -e "$SRC_DIR/Qwen4-35B-A3B" ] || added model "$SRC_DIR/Qwen4-35B-A3B"
+    act "download Qwen4-35B-A3B (resumes where it stopped)" hf_dl "${HF:-hf}" "$QWEN_REPO" "$QWEN_REV" "$SRC_DIR/Qwen4-35B-A3B" 106
+    verify_sums "$SRC_DIR/Qwen4-35B-A3B" "$DATA/qwen4-35b-a3b.sha256" "Qwen4-35B-A3B" || die "a file does not match its sha256. Delete the named file in $SRC_DIR/Qwen4-35B-A3B and run again: the download resumes and fetches it anew."
+    mark_verified "$SRC_DIR/Qwen4-35B-A3B"
+    BF16_DIR=$SRC_DIR/Qwen4-35B-A3B
+    [ $DRY = 1 ] || { valid_kind bf16 "$BF16_DIR" || die "the download is not a complete Qwen4 folder (config.json and every shard of the index)."; }
   fi
-  BAKED_DIR=$MODEL_OUT
-elif [ -n "$BF16_DIR" ]; then
-  skip "BF16 source on disk: $BF16_DIR"
-  check_found "$BF16_DIR" "$DATA/qwen4-35b-a3b.sha256" "the Qwen4-35B-A3B files" "$QWEN_REV"
-else
-  info "Downloads $QWEN_REPO at revision ${QWEN_REV:0:12} (about 106 GB, resumable) to $SRC_DIR/Qwen4-35B-A3B."
-  need_hf
-  confirm "Download $QWEN_REPO (about 106 GB)?" || die "download not confirmed."
-  [ -e "$SRC_DIR/Qwen4-35B-A3B" ] || added model "$SRC_DIR/Qwen4-35B-A3B"
-  act "download Qwen4-35B-A3B (resumes where it stopped)" hf_dl "${HF:-hf}" "$QWEN_REPO" "$QWEN_REV" "$SRC_DIR/Qwen4-35B-A3B" 106
-  verify_sums "$SRC_DIR/Qwen4-35B-A3B" "$DATA/qwen4-35b-a3b.sha256" "Qwen4-35B-A3B" || die "a file does not match its sha256. Delete the named file in $SRC_DIR/Qwen4-35B-A3B and run again: the download resumes and fetches it anew."
-  mark_verified "$SRC_DIR/Qwen4-35B-A3B"
-  BF16_DIR=$SRC_DIR/Qwen4-35B-A3B
-  [ $DRY = 1 ] || { valid_kind bf16 "$BF16_DIR" || die "the download is not a complete Qwen4 folder (config.json and every shard of the index)."; }
+  if [ -n "$DRAFTER_DIR" ]; then skip "drafter on disk: $DRAFTER_DIR"
+    check_found "$DRAFTER_DIR" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" "$DRAFT_REV"
+  else
+    info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page lists Apache-2.0 (checked 8 Dec 2026);"
+    info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md; keep its licence with any copy you share."
+    [ -n "$(hf_tool)" ] || [ ! -x "$HOME/.local/bin/hf" ] || export PATH="$HOME/.local/bin:$PATH"
+    HF=$(hf_tool)
+    [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."
+    confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
+    [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+    act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
+    verify_sums "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" || die "the drafter does not match its sha256: delete $SRC_DIR/Qwen4-35B-A3B-Dflash2/model.safetensors and run again."
+    mark_verified "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+    DRAFTER_DIR=$SRC_DIR/Qwen4-35B-A3B-Dflash2
+    [ $DRY = 1 ] || { valid_kind drafter "$DRAFTER_DIR" || die "the drafter download is not complete."; }
+  fi
+  conf_set BF16_DIR "$BF16_DIR"; conf_set DRAFTER_DIR "$DRAFTER_DIR"
+  mark_done model
 fi
-if [ -n "$DRAFTER_DIR" ]; then skip "drafter on disk: $DRAFTER_DIR"
-  check_found "$DRAFTER_DIR" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" "$DRAFT_REV"
-else
-  info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page lists Apache-2.0 (checked 8 Dec 2026);"
-  info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md; keep its licence with any copy you share."
-  [ -n "$(hf_tool)" ] || [ ! -x "$HOME/.local/bin/hf" ] || export PATH="$HOME/.local/bin:$PATH"
-  HF=$(hf_tool)
-  [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."
-  confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
-  [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
-  act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
-  verify_sums "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" || die "the drafter does not match its sha256: delete $SRC_DIR/Qwen4-35B-A3B-Dflash2/model.safetensors and run again."
-  mark_verified "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
-  DRAFTER_DIR=$SRC_DIR/Qwen4-35B-A3B-Dflash2
-  [ $DRY = 1 ] || { valid_kind drafter "$DRAFTER_DIR" || die "the drafter download is not complete."; }
-fi
-conf_set BF16_DIR "$BF16_DIR"; conf_set DRAFTER_DIR "$DRAFTER_DIR"
-mark_done model
 
 # ---- 5 bake -----------------------------------------------------------------------------------------------------
-step 5 "bake (make the ${BITS}-bit model, CPU only)"
-if [ -n "$BAKED_DIR" ]; then skip "baked model ready: $BAKED_DIR"
+if [ "$MODEL_KIND" = qwen38 ]; then
+  step 5 "bake (not needed for Intel AutoRound int4) + optional card clocks"
+  skip "Qwen3.8-Flash-Next uses Intel AutoRound int4 directly: no local bake needed"
+  mark_done bake
 else
-  if [ "$BITS" = 8 ]; then
-    info "Turns the BF16 weights into the 8-bit model the server loads (BITS=8, about 2 minutes, CPU only, about 107 GB of disk)."
+  step 5 "bake (make the ${BITS}-bit model, CPU only)"
+  if [ -n "$BAKED_DIR" ]; then skip "baked model ready: $BAKED_DIR"
   else
-    info "Turns the BF16 weights into the 4-bit model the server loads (about 4 minutes, CPU only, about 80 GB of disk)."
+    if [ "$BITS" = 8 ]; then
+      info "Turns the BF16 weights into the 8-bit model the server loads (BITS=8, about 2 minutes, CPU only, about 107 GB of disk)."
+    else
+      info "Turns the BF16 weights into the 4-bit model the server loads (about 4 minutes, CPU only, about 80 GB of disk)."
+    fi
+    if [ $DRY = 1 ]; then
+      plan "bake"
+      if [ "$BITS" = 8 ]; then info "(cd $REPO && BITS=8 SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"
+      else info "(cd $REPO && SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"; fi
+    else
+      [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.work" ] || added model "$MODEL_OUT.work"
+      mkhome; mkdir -p "$BLINE_HOME/logs"; plan "bake (log: $BLINE_HOME/logs/bake.log)"
+      bake_env=(env "NEO_DIR=$NEO_DIR" "SRC=$BF16_DIR" "OUT=$MODEL_OUT")
+      [ "$BITS" = 8 ] && bake_env=(env BITS=8 "NEO_DIR=$NEO_DIR" "SRC=$BF16_DIR" "OUT=$MODEL_OUT")
+      ( cd "$REPO" && "${bake_env[@]}" "$SCRIPTS/b70/bake.sh" ) > "$BLINE_HOME/logs/bake.log" 2>&1 \
+        || { tail -n 20 "$BLINE_HOME/logs/bake.log" >&2; die "baking failed (last lines above; log $BLINE_HOME/logs/bake.log)."; }
+      valid_kind baked "$MODEL_OUT" || die "baking ended but $MODEL_OUT is not a complete baked model."
+      : > "$MODEL_OUT/.bline-baked"
+      info "the work folder $MODEL_OUT.work is not needed by the server; delete it to free about 21 GB."
+    fi
+    BAKED_DIR=$MODEL_OUT
   fi
-  if [ $DRY = 1 ]; then
-    plan "bake"
-    if [ "$BITS" = 8 ]; then info "(cd $REPO && BITS=8 SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"
-    else info "(cd $REPO && SRC=${BF16_DIR:-$SRC_DIR/Qwen4-35B-A3B} OUT=$MODEL_OUT $SCRIPTS/b70/bake.sh)"; fi
-  else
-    [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.work" ] || added model "$MODEL_OUT.work"
-    mkhome; mkdir -p "$BLINE_HOME/logs"; plan "bake (log: $BLINE_HOME/logs/bake.log)"
-    bake_env=(env "NEO_DIR=$NEO_DIR" "SRC=$BF16_DIR" "OUT=$MODEL_OUT")
-    [ "$BITS" = 8 ] && bake_env=(env BITS=8 "NEO_DIR=$NEO_DIR" "SRC=$BF16_DIR" "OUT=$MODEL_OUT")
-    ( cd "$REPO" && "${bake_env[@]}" "$SCRIPTS/b70/bake.sh" ) > "$BLINE_HOME/logs/bake.log" 2>&1 \
-      || { tail -n 20 "$BLINE_HOME/logs/bake.log" >&2; die "baking failed (last lines above; log $BLINE_HOME/logs/bake.log)."; }
-    valid_kind baked "$MODEL_OUT" || die "baking ended but $MODEL_OUT is not a complete baked model."
-    : > "$MODEL_OUT/.bline-baked"
-    info "the work folder $MODEL_OUT.work is not needed by the server; delete it to free about 21 GB."
-  fi
-  BAKED_DIR=$MODEL_OUT
+  conf_set BAKED_DIR "$BAKED_DIR"
+  mark_done bake
 fi
-conf_set BAKED_DIR "$BAKED_DIR"
-mark_done bake
+
 # card clocks (cookbook 6b): shown; applied only with consent
 info "Optional speed settings (cookbook 6b; every number in our docs used them; not permanent, a reboot resets them):"
 info "  card minimum clock = maximum clock, and PCIe power policy 'performance'. They need root."
@@ -998,7 +1484,7 @@ elif info "  ${#LOW[@]} of ${#CLK[@]} clock folder(s) of the cards in use run be
       sudo_write performance "$ASPM" || warn "could not set the PCIe policy"
     fi
   fi
-else info "  not applied (you can do it later by hand: docs/b70-cookbook.md step 6b)."; fi
+else info "  not applied (you can do it later by hand: docs/qwen38.md or docs/b70-cookbook.md step 6b)."; fi
 
 if [ $NOSERVE = 1 ]; then
   say ""
@@ -1093,8 +1579,8 @@ probe_map() {
   [ -z "$missing" ] || die "Level Zero does not see the card(s) at$missing (xenithium-probe devices lists ${#at[@]}). Check that the xe driver is bound to them and that you can open /dev/dri/renderD*."
   [ -n "$mask" ] || ok "Level Zero sees the $USE_CARDS card(s) in use (matched by PCI address)"
   [ $moved = 0 ] || info "Level Zero numbers the cards differently from PCI order (another Intel GPU is seen too); the copies use the Level Zero numbers below."
-  # a 2-card copy's cards write into each other's memory: the probe prints the driver's peer-access answer per pair
-  # (in the probe's own numbering: with a mask, 0.. are the masked cards in order)
+  # peer-access check for direct P2P copies (skipped when host-staged transport is active)
+  if [ "$MODEL_KIND" = qwen38 ] && [ "$P2P_EFF" = host ]; then return 0; fi
   declare -A peer=()
   local re='^peer ([0-9]+) -> ([0-9]+): (yes|no)' x y
   while IFS= read -r line; do
@@ -1104,12 +1590,24 @@ probe_map() {
       peer[$x,$y]=${BASH_REMATCH[3]}
     fi
   done <<<"$out"
-  local z x y
+  local z zl p1 p2 nop
   for i in "${!LAY_CARDS[@]}"; do
     case ${LAY_CARDS[$i]} in *,*) ;; *) continue ;; esac
-    z=$(ze_list "${LAY_CARDS[$i]}"); x=${z%,*}; y=${z#*,}
-    if [ "${peer[$x,$y]:-}" = no ] || [ "${peer[$y,$x]:-}" = no ]; then
-      warn "${LAY_NAME[$i]}: cards $z cannot reach each other's memory (the driver says no peer access). A 2-card copy needs that; it may fail to load. --copies-of 1 avoids it."
+    z=$(ze_list "${LAY_CARDS[$i]}")
+    IFS=, read -ra zl <<<"$z"
+    nop=0
+    for ((p1 = 0; p1 < ${#zl[@]}; p1++)); do
+      for ((p2 = p1 + 1; p2 < ${#zl[@]}; p2++)); do
+        x=${zl[$p1]}; y=${zl[$p2]}
+        if [ "${peer[$x,$y]:-}" = no ] || [ "${peer[$y,$x]:-}" = no ]; then nop=1; break 2; fi
+      done
+    done
+    if [ $nop = 1 ]; then
+      if [ "$MODEL_KIND" = qwen38 ]; then
+        warn "${LAY_NAME[$i]}: cards $z report no direct peer access from the driver. Run with --p2p host (host-staged mode) so the cards exchange through pinned RAM instead."
+      else
+        warn "${LAY_NAME[$i]}: cards $z cannot reach each other's memory (the driver says no peer access). A 2-card copy needs that; it may fail to load. --copies-of 1 avoids it."
+      fi
     fi
   done
 }
@@ -1119,18 +1617,27 @@ nodes_of() {  # nodes_of LAYOUT_CARDS : the render nodes of those cards, comma s
   printf '%s' "${out:--}"
 }
 write_layout() {
-  { echo "repo=$REPO"; echo "scripts=$SCRIPTS"; echo "model=$BAKED_DIR"; echo "drafter=$DRAFTER_DIR"; echo "keyfile=$KEYFILE"
+  local mpath dpath
+  if [ "$MODEL_KIND" = qwen38 ]; then mpath=$Q38_DIR; dpath=$Q38_DRAFTER_DIR
+  else mpath=$BAKED_DIR; dpath=$DRAFTER_DIR; fi
+  { echo "repo=$REPO"; echo "scripts=$SCRIPTS"; echo "model_kind=$MODEL_KIND"; echo "model=$mpath"; echo "drafter=$dpath"
+    echo "served_name=$SERVED_NAME"; echo "keyfile=$KEYFILE"
     echo "neo_dir=$NEO_DIR"; [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || echo "ze_loader=$ZE_LOADER_DIR"
     # a oneAPI / oneDNN given by environment: the copies get it too, also when bline-ctl.sh is started from another shell
     [ ! -d "${XEN_ONEAPI:-/nonexistent}" ] || echo "xen_oneapi=$(realpath -m "$XEN_ONEAPI")"
     [ ! -d "${XEN_DNNL_ROOT:-/nonexistent}" ] || echo "xen_dnnl_root=$(realpath -m "$XEN_DNNL_ROOT")"
     echo "host=$HOST"; echo "copy_host=$COPYH"; echo "port=$PORT"; echo "spill_gib=$SPILL"; echo "share_host=$SHARE"
+    if [ "$MODEL_KIND" = qwen38 ]; then
+      echo "p2p_mode=$P2P_EFF"; echo "slots=$SLOTS"
+      [ -z "$PLE_RESIDENT_EFF" ] || echo "ple_resident=$PLE_RESIDENT_EFF"
+    fi
     # copy NAME LEVEL_ZERO_NUMBERS PORT RENDER_NODES (bline-ctl does not start a copy while another program has its cards open)
     for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]} $(nodes_of "${LAY_CARDS[$i]}")"; done
     [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; } > "$BLINE_HOME/layout.new"
 }
 CTL=$REPO/scripts/bline-ctl.sh
-envfile=$REPO/models/$SERVED_NAME.env   # the -w8 preset's copy is models/qwen4-35b-a3b-w8.env
+if [ "$MODEL_KIND" = qwen38 ]; then envfile=$REPO/models/$Q38_ENV_ID.env
+else envfile=$REPO/models/$SERVED_NAME.env; fi
 probe_map
 layout_summary
 spill_arg() { [ "$SPILL" = off ] || echo " --kv-spill-dir $BLINE_HOME/spill/$1 --kv-spill-gib $SPILL"; }
@@ -1138,16 +1645,20 @@ if [ $DRY = 1 ]; then
   [ "$N_B60" -eq 0 ] || plan "24 GB preset in $BLINE_HOME/copies.env (only if the file does not exist yet): ${B60_PRESET// /, }"
   plan "write $BLINE_HOME/layout and start: $CTL start  (a small supervisor in the background; restarts a copy that dies)"
   for i in "${!LAY_NAME[@]}"; do
-    case ${LAY_CARDS[$i]} in
-      *,*) info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
-      *)   info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
-    esac
+    if [ "$MODEL_KIND" = qwen38 ]; then
+      info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") XEN_P2P_MODE=$P2P_EFF XEN_SLOTS=$SLOTS$([ -z "$PLE_RESIDENT_EFF" ] || echo " XEN_PLE_RESIDENT=$PLE_RESIDENT_EFF") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-qwen38.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"
+    else
+      case ${LAY_CARDS[$i]} in
+        *,*) info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
+        *)   info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
+      esac
+    fi
   done
   if [ $SHARE = 1 ]; then info "(--share-host: every copy gets XEN_OTHER_SERVER_OK=1 and is not started while another program has its cards open)"
   elif [ "$NCOP" != 1 ]; then info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"; fi
-  [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
+  [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY$([ "$MODEL_KIND" = qwen38 ] && echo " --max-inflight $SLOTS") $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
 else
-  # the serve scripts rewrite models/qwen4-35b-a3b.env at every start: keep your own copy of it once
+  # the serve scripts rewrite models/<id>.env at every start: keep your own copy of it once
   if [ -e "$envfile" ] && ! is_added file "$envfile" && ! is_added envbak "$envfile"; then
     cp -p -- "$envfile" "$envfile.before-bline"; added envbak "$envfile"
     info "kept your $envfile as $envfile.before-bline (the serve scripts rewrite it; --uninstall puts it back)"
@@ -1174,7 +1685,7 @@ else
 fi
 # wait for health
 if [ $DRY = 1 ]; then
-  plan "wait up to $((WAIT_S/60 + NCOP)) minutes for every copy to answer /health (loading takes about 30 s each, started one after the other)"
+  plan "wait up to $((WAIT_S/60 + NCOP)) minutes for every copy to answer /health (loading takes about 30-90 s each, started one after the other)"
 else
   deadline=$(( $(date +%s) + WAIT_S + 60*NCOP ))
   for i in "${!LAY_NAME[@]}"; do
@@ -1227,4 +1738,8 @@ say "  status     $CTL status"
 say "  logs       $CTL logs [copy1|router|supervisor]"
 [ "$HOST" = 127.0.0.1 ] || say "  note       listening on $HOST: reachable from the network; the key is required for every /v1 call."
 say "  uninstall  scripts/install.sh --uninstall   (keeps the model files unless --purge-models)"
-say "  B-Line is built on Niluthon's Xenithium; the drafter is RadixArk's."
+if [ "$MODEL_KIND" = qwen38 ]; then
+  say "  B-Line is built on Niluthon's Xenithium; checkpoint by Intel (AutoRound) at revision $Q38_REV; DFlash 2 drafter by Inco AI (Apache-2.0, never re-hosted)."
+else
+  say "  B-Line is built on Niluthon's Xenithium; the drafter is RadixArk's."
+fi

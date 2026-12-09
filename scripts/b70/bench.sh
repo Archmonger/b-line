@@ -12,6 +12,7 @@
 #
 # Usage (from the port's repo root, server already running, e.g. in a second terminal):
 #   URL=http://127.0.0.1:8000/v1 scripts/b70/bench.sh [name]
+#   (Qwen3.8: MODEL=qwen38-flash-next-w4a16-intel LEVELS=1,4,8,16,64 scripts/b70/bench.sh qwen38)
 set -euo pipefail
 URL=${URL:-http://127.0.0.1:8000/v1}
 MODEL=${MODEL:-qwen4-35b-a3b}
@@ -25,7 +26,7 @@ export LD_LIBRARY_PATH=$(realpath -m "${BUILD:-build}")${LD_LIBRARY_PATH:+:$LD_L
 mkdir -p "$OUT"
 KEY=(); if [ -n "${API_KEY:-}" ]; then KEY=(--api-key "$API_KEY"); fi
 
-"$B" run --url "$URL" --model "$MODEL" "${KEY[@]}" --scenario concurrency --set concurrency.levels=1,4,8,16 \
+"$B" run --url "$URL" --model "$MODEL" "${KEY[@]}" --scenario concurrency --set "concurrency.levels=${LEVELS:-1,4,8,16}" \
   --thinking off --name "$NAME-conc" --out "$OUT"
 "$B" run --url "$URL" --model "$MODEL" "${KEY[@]}" --scenario long-agents --set long-agents.agents=1,4 \
   --set long-agents.depth=64000 --set long-agents.produce_tokens=2000 --thinking off --name "$NAME-64k" --out "$OUT"

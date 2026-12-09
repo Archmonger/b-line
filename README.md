@@ -1,10 +1,10 @@
-# B-Line: Qwen4 on Intel Arc Pro, built on Xenithium
+# B-Line: Qwen4 and Qwen3.8 on Intel Arc Pro, built on Xenithium
 
 > **Unofficial modified copy.** B-Line is Xenithium by Niluthon (upstream commit `ab8e45b8`) with changes for
-> Qwen4-35B-A3B and Intel Arc Pro B70 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
+> Qwen4-35B-A3B, Qwen3.8-Flash-Next and Intel Arc Pro B70 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
 > the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md); the Qwen4 port:
-> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The title
-> and the section below ("Qwen4-35B-A3B on Intel Arc Pro B70") are ours; the rest of this README is upstream's
+> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); Qwen3.8: [docs/qwen38.md](docs/qwen38.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The title
+> and the sections below ("Qwen4-35B-A3B on Intel Arc Pro B70", "Qwen3.8-Flash-Next on Intel Arc Pro B70") are ours; the rest of this README is upstream's
 > (its heading was "Xenithium"), unchanged.
 
 ## Qwen4-35B-A3B on Intel Arc Pro B70 (B-Line)
@@ -116,6 +116,94 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 </p>
 
 </div>
+
+## Qwen3.8-Flash-Next on Intel Arc Pro B70 (B-Line)
+
+**Credit:** Xenithium is Niluthon's native C++20 / SYCL / ESIMD inference engine (Apache-2.0); B-Line is our unofficial
+modified fork on top of it. **Qwen3.8-Flash-Next** is Qwen's model. The public W4A16 int4 checkpoint is Intel's
+([Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound)).
+The checkpoint (181.2 GB, revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897`) is under the Qwen community licence
+(`qwen-community-1.0`). Speculative decoding uses the third-party **DFlash 2** drafter by **Inco AI**
+([`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), Apache-2.0, revision
+`a22a1744e85c17364dcc54a6a420af7135d4c7f6`); B-Line **never re-hosts** any drafter or third-party weights — the installer
+downloads directly from Hugging Face to your disk and checks every large file against a pinned sha256 list.
+
+Community reports with other inference engines see roughly **~85 tok/s on 1x Arc Pro B70** and **under 150 tok/s on
+4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measured **~250 tok/s for 1 user on normal answers (311 on pure writing) / 746 tok/s for 16 users together / 935
+tok/s for 64 users together** (8 Dec 2026: all 58.03 GiB of symmetric int4 experts in VRAM, `int8-v4` KV cache, DFlash 2
+drafter, 64 slots). The 1-user figures are medians of the 8 Dec parity run (run 20261208T231755Z), taken while other jobs
+kept the box busy (load 5-23). An earlier build of ours read 298 tok/s for 1 user on a quiet box (7 Dec). Greedy output is identical to our production build (8 of 8 prompts). This is part of the rc3 **prerelease** branch.
+
+> **Our own int4 checkpoint:** B-Line's int4 checkpoint ([`nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4`](https://huggingface.co/nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4)) is now on Hugging Face. The installer downloads Intel's public checkpoint by default (the speeds on this page were measured with it); to use ours, download it yourself and point `--model-dir` at the folder.
+
+**Why one root complex:** inside one PCIe root complex the 4 cards access each other directly (direct card-to-card
+access), with no detour through system RAM. That is what makes this speed possible, so put all 4 cards in one root
+complex. If they are not, the installer switches to a slower, safe mode on its own.
+
+| Setup | Cards | Transport (`XEN_P2P_MODE`) | 1 user (tok/s) | 16 users total (tok/s) | 64 users total (tok/s) | Notes |
+|---|---:|---|---:|---:|---:|---|
+| **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~250** *(normal answers; 311 pure writing)* | **746** | **935** | All 58 GiB experts in VRAM. 8 Dec 2026: 16 / 64 users from the release card gate, 1 user from the parity run (box busy, load 5-23). Quiet-box 1-user, earlier build, 7 Dec: 298 |
+| **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (auto-selected) | *pending card run* | *pending card run* | *pending card run* | Safe across PCIe root complexes (zero peer BAR writes; prevents EPYC Data Fabric CTO resets) |
+| **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — *(max 16 slots)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM |
+| **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~88.4 *(community ref)* | — *(4 slots)* | — | ~40 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 64 GiB free RAM |
+| Other engines (community reports) | 1x / 4x B70 | — | ~85 (1x) / <150 (4x) | — | — | Public community reports |
+
+### One-command install (with automatic PCIe root-complex safety checks)
+
+On Ubuntu 26.04 (kernel 7.0+) with 1–8 Intel Arc Pro B70 / B65 cards (32 GB):
+
+```bash
+scripts/install.sh --model qwen38 --dry-run    # checks cards, PCIe root complexes, RAM, disk; changes nothing
+scripts/install.sh --model qwen38              # unpacks runtime 26.44, builds, downloads Intel AutoRound + drafter, serves
+```
+
+Before touching the GPUs, `scripts/install.sh --model qwen38` runs `scripts/b70/check-pcie-topo.py` (sysfs + `lspci -Dtv`
+fallback): if all 4 cards share **one PCIe root complex**, it uses direct P2P (`XEN_P2P_MODE=peer`) for full speed; if
+cards span multiple root complexes (or topology cannot be read), it **automatically switches to safe host-staged mode
+(`XEN_P2P_MODE=host`)** and refuses `--p2p peer` across root complexes unless `--unsafe-cross-rc` is explicitly passed.
+
+- **[docs/qwen38.md](docs/qwen38.md):** hardware & VRAM/RAM breakdown, why one PCIe root complex matters (and host-staged mode across complexes), 1-card & 2-card RAM-expert modes, expected speeds, settings, manual setup, and our two-phase model-download plan (Intel AutoRound int4 now; B-Line's own int4 with generic calibration only later after quality checks).
+- **[docs/install.md](docs/install.md):** `scripts/install.sh --model qwen38` flags, multi-copy router (`scripts/bline-router.py`), `scripts/bline-ctl.sh`, and `--uninstall`.
+- **[docs/transport.md](docs/transport.md):** host-staged transport (`XEN_P2P_MODE=host|topo`) design and opt-in dual-RC switches.
+- **[CHANGES.md](CHANGES.md):** full list of B-Line modifications over upstream `ab8e45b`.
+
+---
+
+<div align="center">
+
+
+<h1>
+    <img src="media/logo.svg" alt="Xenithium" width="420" />
+</h1>
+
+<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
+Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
+
+<p align="center">
+  <a href="#-support--donations">
+    <img src="https://img.shields.io/badge/💖_Support_Development-Donate_Crypto-ff3366?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support & Donate" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge" alt="License"></a>
+  <a href="https://en.wikipedia.org/wiki/C%2B%2B20"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C.svg?style=for-the-badge&logo=c%2B%2B" alt="C++20"></a>
+  <a href="https://www.intel.com/content/www/us/en/developer/tools/oneapi/overview.html"><img src="https://img.shields.io/badge/Compute-SYCL%20%2F%20ESIMD-0071C5.svg?style=for-the-badge&logo=intel" alt="Intel SYCL"></a>
+  <a href="https://www.intel.com/content/www/us/en/products/details/discrete-gpus/arc.html"><img src="https://img.shields.io/badge/Hardware-Arc%20Pro%20B--Series-0071C5.svg?style=for-the-badge" alt="Hardware"></a>
+  <a href="compose.yaml"><img src="https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"></a>
+</p>
+
+<p align="center">
+  <a href="#-quick-start"><b>Quick Start</b></a> •
+  <a href="#-performance-benchmarks"><b>Performance</b></a> •
+  <a href="#-supported-models"><b>Supported Models</b></a> •
+  <a href="#-documentation-index"><b>Docs</b></a> •
+  <a href="#-support--donations"><b>Donate</b></a>
+</p>
+
+</div>
+
+---
 
 ---
 

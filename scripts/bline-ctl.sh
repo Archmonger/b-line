@@ -29,18 +29,22 @@ cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); everything else needs the layout
 [ -f "$LAYOUT" ] || [ "$cmd" = stop ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
 
-# layout: key=value lines (repo, scripts, model, drafter, keyfile, neo_dir, ze_loader, xen_oneapi, xen_dnnl_root, host,
-# copy_host, port, spill_gib, share_host) and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
-REPO= SCRIPTS= MODEL= DRAFTER= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L= HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0
+# layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
+# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident)
+# and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
+REPO= SCRIPTS= MODEL_KIND_L=qwen4 MODEL= DRAFTER= SERVED_NAME_L= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L=
+HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L=
 COPIES=()
 ROUTER_PORT=
 while IFS= read -r line; do
   case $line in
-    repo=*) REPO=${line#repo=} ;; scripts=*) SCRIPTS=${line#scripts=} ;; model=*) MODEL=${line#model=} ;;
-    drafter=*) DRAFTER=${line#drafter=} ;; keyfile=*) KEYFILE=${line#keyfile=} ;; neo_dir=*) NEO_DIR_L=${line#neo_dir=} ;;
+    repo=*) REPO=${line#repo=} ;; scripts=*) SCRIPTS=${line#scripts=} ;; model_kind=*) MODEL_KIND_L=${line#model_kind=} ;;
+    model=*) MODEL=${line#model=} ;; drafter=*) DRAFTER=${line#drafter=} ;; served_name=*) SERVED_NAME_L=${line#served_name=} ;;
+    keyfile=*) KEYFILE=${line#keyfile=} ;; neo_dir=*) NEO_DIR_L=${line#neo_dir=} ;;
     ze_loader=*) ZE_LOADER_L=${line#ze_loader=} ;; host=*) HOST_L=${line#host=} ;; copy_host=*) COPY_HOST=${line#copy_host=} ;;
     xen_oneapi=*) ONEAPI_L=${line#xen_oneapi=} ;; xen_dnnl_root=*) DNNL_L=${line#xen_dnnl_root=} ;;
     port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;; share_host=*) SHARE_L=${line#share_host=} ;;
+    p2p_mode=*) P2P_MODE_L=${line#p2p_mode=} ;; slots=*) SLOTS_L=${line#slots=} ;; ple_resident=*) PLE_RES_L=${line#ple_resident=} ;;
     "copy "*) COPIES+=("${line#copy }") ;;
     "router "*) ROUTER_PORT=${line#router } ;;
   esac
@@ -84,8 +88,17 @@ holders() {  # holders NODES : "PID COMM" of each process (not ours) that has on
 
 start_copy() {  # NAME CARDS PORT [RENDER_NODES]
   local name=$1 cards=$2 port=$3 nodes=${4:--} spill=$BLINE_HOME/spill/$1 script env=() foreign held
-  case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards") ;;
-                 *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards") ;; esac
+  if [ "$MODEL_KIND_L" = qwen38 ]; then
+    script=$SCRIPTS/b70/serve-qwen38.sh
+    env+=("CARDS=$cards")
+    [ -z "$P2P_MODE_L" ] || env+=("XEN_P2P_MODE=$P2P_MODE_L")
+    [ -z "$SLOTS_L" ] || env+=("XEN_SLOTS=$SLOTS_L")
+    [ -z "$PLE_RES_L" ] || env+=("XEN_PLE_RESIDENT=$PLE_RES_L")
+    [ -z "$SERVED_NAME_L" ] || env+=("SERVED_NAME=$SERVED_NAME_L")
+  else
+    case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards") ;;
+                   *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards") ;; esac
+  fi
   local extra=(--api-key-file "$KEYFILE")
   if [ -n "$SPILL_GIB" ] && [ "$SPILL_GIB" != off ]; then mkdir -p "$spill"; extra+=(--kv-spill-dir "$spill" --kv-spill-gib "$SPILL_GIB"); fi
   # a card runs one server at a time: never start a copy while another program has one of its cards open
@@ -119,12 +132,13 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
 }
 
 start_router() {
-  local backends=() c
+  local backends=() c rargs=()
   for c in "${COPIES[@]}"; do read -r _ _ p _ <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
+  [ -z "$SLOTS_L" ] || rargs+=(--max-inflight "$SLOTS_L")
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:router"
     setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" \
-      "${backends[@]}" >> "$LOGS/router.log" 2>&1 < /dev/null &
+      "${rargs[@]}" "${backends[@]}" >> "$LOGS/router.log" 2>&1 < /dev/null &
     echo $! > "$RUN/router.pid" )
   log "started router (port $ROUTER_PORT)"
 }
@@ -155,7 +169,7 @@ supervise() {
         log "$name is down$why"
       fi
       [ "${next[$name]:-0}" -le "$now" ] || continue
-      # BLINE_STAGGER seconds between two starts (the serve scripts all write models/qwen4-35b-a3b.env at their start).
+      # BLINE_STAGGER seconds between two starts (the serve scripts all write models/<id>.env at their start).
       # Only before the next start, not after the last one: the router below is not held back by it.
       w=$(( last + stagger - $(date +%s) )); [ "$w" -le 0 ] || sleep "$w"
       now=$(date +%s)
@@ -169,14 +183,15 @@ supervise() {
   done
 }
 
+pid_live() { kill -0 "$1" 2>/dev/null && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
 stop_pid() {  # PIDFILE NAME : only a process that carries our tag is signalled; a stale file is just removed
   # BLINE_STOP_WAIT seconds after SIGTERM (default 30), then SIGKILL; BLINE_STOP_KILL=0: never SIGKILL (the pid file stays
   # and stop exits 1 when one is still running)
   local f=$1 p
   tagged "$f" "$2" || { rm -f "$f"; return 0; }
   p=$(cat "$f"); kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
-  for _ in $(seq 1 "${BLINE_STOP_WAIT:-30}"); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
-  if kill -0 "$p" 2>/dev/null; then
+  for _ in $(seq 1 "${BLINE_STOP_WAIT:-30}"); do pid_live "$p" || break; sleep 1; done
+  if pid_live "$p"; then
     if [ "${BLINE_STOP_KILL:-1}" = 0 ]; then echo "bline-ctl: $2 (pid $p) still runs ${BLINE_STOP_WAIT:-30} s after SIGTERM; not killed (BLINE_STOP_KILL=0)" >&2; return 1; fi
     kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
   fi
@@ -193,7 +208,7 @@ case $cmd in
     if alive supervisor; then echo "bline-ctl: already running (supervisor pid $(cat "$RUN/supervisor.pid"))"; exit 0; fi
     ( export BLINE_TAG="$BLINE_HOME:supervisor"; nohup setsid "$0" supervise >> "$LOGS/supervisor.log" 2>&1 < /dev/null 9>&- &
       echo $! > "$RUN/supervisor.pid" )
-    echo "bline-ctl: started. Copies take about 30 s each to load; check with: scripts/bline-ctl.sh status"
+    echo "bline-ctl: started. Copies take about 30-90 s each to load; check with: scripts/bline-ctl.sh status"
     ;;
   stop)
     rc=0
@@ -211,12 +226,12 @@ case $cmd in
       read -r name cards port _ <<<"$c"
       st=down; alive "$name" && st=process-up
       health "$port" "$(reach "$COPY_HOST")" && st=healthy
-      printf '%-8s cards %-5s port %-5s %s\n' "$name" "$cards" "$port" "$st"
+      printf '%-8s cards %-7s port %-5s %s\n' "$name" "$cards" "$port" "$st"
       [ "$st" = healthy ] || rc=1
     done
     if [ -n "$ROUTER_PORT" ]; then
       st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
-      printf '%-8s port %-5s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
+      printf '%-8s port %-7s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
       [ "$st" = healthy ] || rc=1
     fi
     exit $rc

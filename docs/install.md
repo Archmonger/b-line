@@ -40,6 +40,22 @@ scripts/install.sh               # asks before each download and each sudo step
 Run it as your own user, not with sudo: it asks for sudo itself for the few steps that need root, and refuses to run as
 root.
 
+## Qwen3.8-Flash-Next (`--model qwen38`)
+
+Full hardware, PCIe topology, expected speeds, settings, and model-download plan: [docs/qwen38.md](qwen38.md).
+
+- **Default layout:** 4 cards per copy (`--copies-of 4`, `XEN_SLOTS=64`, all 58.03 GiB of experts in VRAM) whenever 4 or more 32 GB cards are selected; automatically chooses 2-card (`--copies-of 2`, 16 slots, cold experts in RAM) on 2–3 cards or 1-card (`--copies-of 1`, 4 slots, cold experts in RAM) on 1 card. On 5–7 cards with `--copies-of 4`, leftover cards stay unused rather than mixing a full-VRAM 4-card copy with slower RAM-expert copies behind one router.
+- **PCIe root-complex safety check:** Before installing or serving any multi-card Qwen3.8 copy, the installer runs `scripts/b70/check-pcie-topo.py` (Linux sysfs `pciDDDD:BB` matching `src/util/transport.cpp`, with `lspci -Dtv` fallback):
+  - **All cards in one root complex:** selects direct P2P (`XEN_P2P_MODE=peer`) for full ~250 (1 user, busy box) / 746 / 935 tok/s speed.
+  - **Cards split across multiple root complexes (or unknown topology):** with default `--p2p auto`, prints a clear warning and **automatically switches to host-staged mode (`XEN_P2P_MODE=host`)** so cards never issue cross-RC peer BAR writes that can trigger AMD EPYC Data Fabric sync floods / hard resets. If 4 cards on a larger machine share one root complex, it prints the exact `--pci ...` command to select them.
+  - **Explicit `--p2p peer` across root complexes:** refused (STOP) unless you also pass `--unsafe-cross-rc`.
+  - **Resident PLE in host-staged mode:** when `XEN_P2P_MODE != peer` and at least 96 GiB free RAM per copy is available, the installer automatically enables `XEN_PLE_RESIDENT=1` (as recommended by [docs/transport.md](transport.md)).
+- **Model-download plan:**
+  - **Phase 1 (now):** Downloads `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (181.2 GB) into `<target>.part`, validates its structure and checks every large file against the pinned sha256 list `scripts/data/qwen38-model.sha256`, and renames atomically into place. No local bake needed (step 5 skips straight to optional card clocks). Downloads the third-party DFlash 2 drafter directly from Hugging Face (never re-hosted; `--no-drafter` skips it).
+  - **Our own checkpoint:** B-Line's int4 checkpoint `nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4` is on Hugging Face; download it yourself and give the folder to `--model-dir` (the installer finds it by its content and warns that its files are not in the pinned Intel checksum list).
+- **RAM and disk:** Minimum free host RAM per copy: **32 GiB** (TP4, or >= 96 GiB for `XEN_PLE_RESIDENT=1` in host-staged mode), **48 GiB** (TP2), **64 GiB** (TP1). Disk: ~169 GiB (181.2 GB) for the Intel AutoRound checkpoint + ~1 GiB for the drafter + 5 GiB margin.
+
+
 ## The steps
 
 Each step prints one status line, is safe to run again, and is remembered in `~/.local/share/bline/state`. If a step
@@ -64,13 +80,18 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 
 | Flag | |
 |---|---|
+| `--model qwen4\|qwen38` | Model to install: `qwen38` (Qwen3.8-Flash-Next, 4-card preset) or `qwen4` (Qwen4-35B-A3B, default). |
 | `--dry-run` | print every action, change nothing (it still reads the machine) |
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
 | `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 142 tok/s; see "8-bit experts" below) |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
-| `--copies-of 1\|2` | with 2 or more cards: copies of 2 cards (default) or of 1 card |
+| `--copies-of 1\|2\|4` | cards per server copy. `qwen4`: 2 (default with 2 or more cards) or 1. `qwen38`: 4 (default with 4 or more cards), 2 or 1 |
+| `--p2p MODE` | (`qwen38`) Inter-card transport: `auto` (default: `peer` on one root complex, `host` across root complexes or unknown), `peer`, `host`, or `topo`. |
+| `--unsafe-cross-rc` | (`qwen38`) Override the refusal of `--p2p peer` across multiple PCIe root complexes (reset risk). |
+| `--slots N` | (`qwen38`) Concurrent request slots per copy (default `64` on 4 cards, `16` on 2, `4` on 1; capped at 16 on < 4 cards). |
+| `--no-drafter` | (`qwen38`) Skip downloading the third-party DFlash 2 drafter and serve the main checkpoint alone. |
 | `--model-dir PATH` | use files already on disk; give it more than once for files in several places. PATH and its sub-folders are searched by content: `config.json` with a Qwen4Moe architecture and every shard of its index (BF16 source), this port's 4-bit bake, or its 8-bit bake with `--bits 8` (`quantization_config` with `xenithium_bake` and the bits asked for, every layer's `experts-LNN` file, `trunk-*` and `ple-int8-*` files; another quantization is not used), or a DFlash architecture with its `model.safetensors` (drafter). Folder names do not matter; an incomplete folder is reported and skipped. Files you give are only read: never written into, never deleted. A download or the bake that would write into a `--model-dir` folder (or into an existing folder of yours inside one, such as a half-done download or bake) stops the install; point `--models-dir` elsewhere. |
 | `--models-dir PATH` | where downloads and the baked model go: `PATH/src`, `PATH/qwen4-35b-a3b-w4` (or `PATH/qwen4-35b-a3b-w8` with `--bits 8`; default `~/models-src`, `~/models/qwen4-35b-a3b-w4` or `-w8`) |
 | `--port N` | the port you use (default 8000) |
@@ -143,6 +164,17 @@ columns with each other.
 - KV pool on 2 cards: 1,853,568 tokens, about 7 chats of 262K or one of 1M (4-bit: 3,406,656, about 13).
 - Exactness: the GPU kernel gates' 8-bit sections pass 628 / 628 (bit-exact against the int8 dense GEMM and exact
   sums), and the card KL check gives bit-identical results at 1 and at 4 rows per step.
+
+## Card layouts (`--model qwen38`)
+
+| Cards | Default (`--copies-of 4` on >= 4) | 1 user (tok/s) | 16 users/copy (tok/s) | 64 users/copy (tok/s) | Notes |
+|---:|---|---:|---:|---:|---|
+| 1 | 1 x TP1 (4 slots) | ~88.4 *(community ref)* | — | — | ~40 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 64 GiB RAM |
+| 2 | 1 x TP2 (16 slots) | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — | ~15–16 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 48 GiB RAM |
+| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~250** *(1 user, normal answers, busy box, 8 Dec; 298 quiet, earlier build, 7 Dec)* | **746** *(16 users, 8 Dec)* | **935** *(64 users, 8 Dec)* | All 58 GiB experts in VRAM; no router |
+| 4 (cross RC) | 1 x TP4 (64 slots, `host`) | *pending card run* | *pending card run* | *pending card run* | Auto-selected by PCIe check; zero peer BAR writes; `XEN_PLE_RESIDENT=1` if >= 96 GiB RAM |
+| 8 (two RCs, 4 per RC) | 2 x TP4 behind router (`--max-inflight 64`) | ~250/copy (1 user, busy box) | ~1,492 *(ESTIMATE ONLY)* | ~1,870 *(ESTIMATE ONLY)* | Multi-copy throughput is **ESTIMATE ONLY, not measured** |
+
 
 ## Beside other servers (`--pci`, `--share-host`, `--no-serve`)
 

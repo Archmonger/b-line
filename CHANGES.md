@@ -328,11 +328,23 @@ sizes, not RadixArk's file (that repository's page lists Apache-2.0). The `dflas
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.
 
-## bline-unified: one engine for Qwen4 and Qwen3.8 (this branch)
+## rc3: one engine for Qwen4 and Qwen3.8
 
 The Qwen3.8 engine pieces of `q38-final` (the build behind the Qwen3.8 numbers) merged onto `release-rc2`, so one release serves both
 models: host-staged card-to-card transport (`XEN_P2P_MODE=host|topo`, `XEN_SPIN_BACKOFF`, `XEN_HOST_*`, docs/transport.md),
 the bf16 decode wire on four cards, 128-row decode steps (`--step-rows 128`, kMaxRows 128), the one-hop MoE combine, the
 repetition stop (`--repetition-detection`), the markup guard (`--markup-guard`, Qwen3.8 only), `XEN_PF_LANES_MAX`, `XEN_DEC_OWNER_MIN_ROWS`,
 `XEN_PLE_MLOCK`. Every switch keeps the old default of the model it did not come from: Qwen4 prompts still use the span encoder, the
-guard is off for every arch but qwen38, the new wires and transports are opt-in. Details and the card gates still to run: PLAN-AND-RESULT.md of the merge job.
+guard is off for every arch but qwen38, the new wires and transports are opt-in. The card gates (greedy output identical to the previous builds on both models) passed; the numbers are in RELEASE-NOTES-rc3.md.
+
+### rc3: the Qwen3.8 release layer
+
+- `scripts/install.sh --model qwen4|qwen38` (default qwen4): for qwen38 the installer checks the PCIe root complexes with
+  `scripts/b70/check-pcie-topo.py` (one root complex: direct peer transport; several or unknown: host-staged transport, and
+  `--p2p peer` across root complexes is refused unless `--unsafe-cross-rc`), takes 4, 2 or 1 cards per copy, checks RAM and disk,
+  downloads Intel's public checkpoint and Inco AI's drafter at pinned revisions (sha256 lists `scripts/data/qwen38-*.sha256`) or
+  uses folders given with `--model-dir` (including B-Line's own checkpoint, found by its content), and serves with
+  `scripts/b70/serve-qwen38.sh`. `scripts/bline-ctl.sh` and the router learned the qwen38 copies (`--max-inflight` from the slots).
+- `docs/qwen38.md`, the README section, `docs/install.md` rows and `NOTICE` credits for Qwen, Intel AutoRound and Inco AI; the chat template
+  `models/presets/qwen38-flash-next-chat_template.jinja`.
+- `tests/install/`: the fake-machine installer suite covers both models, the topology checker and `--model-dir` with both checkpoint layouts.

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech
 #
-# build.sh - build our Qwen4 port of Xenithium the way our numbers were built: Xenithium's own recipe (icpx, Release,
-# Ninja, AOT for Battlemage) with ONE change: the device code is compiled ahead of time by the ocloc of compute-runtime
-# 26.44 (IGC 2.43), the same runtime the server then runs on (env-neo.sh). CPU only; no card is used.
+# build.sh - build B-Line (our modified fork of Niluthon's Xenithium) the way our numbers were built: Xenithium's own
+# recipe (icpx, Release, Ninja, AOT for Battlemage) with ONE change: the device code is compiled ahead of time by the
+# ocloc of compute-runtime 26.44 (IGC 2.43), the same runtime the server then runs on (env-neo.sh). CPU only; no card is used.
 #
 # Usage (from the port's repo root, after `git checkout <tag>`):
 #   scripts/b70/build.sh [--test]

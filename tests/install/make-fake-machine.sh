@@ -5,9 +5,11 @@
 # (and one integrated GPU), os-release, meminfo, fake oneAPI, fake docker, hf and compile tools on bin/, and fake b70
 # scripts that only log their calls (DIR/calls.log) and start fake-backend.py as the "server". Nothing real runs; no GPU.
 # Options (env): CARD_DEV_ID=0xe223|0xe222|0xe211 (card PCI device id; default B70 0xe223), CUR_W=N (link width),
-# SWITCHED=1 (cards behind their own switch), EXTRA_B60=1 (add one B60 at 0000:20:00.0), CLOCKS=1 (drm clock files;
-# drm card numbers in reverse PCI order, as real machines do), RENDER=1 (each card's drm/renderD<128+n> in the PCI tree
-# and a plain file DIR/dev/dri/renderD<128+n> standing in for the device node: install.sh with BLINE_DEV_DRI=DIR/dev/dri).
+# SWITCHED=1 (cards behind their own switch), PCI_RCS="00,00,40,40" (sysfs pci0000:<rc> root-complex bus per card;
+# SHARED_SW=1 puts same-RC cards behind one shared switch), EXTRA_B60=1 (add one B60 at 0000:20:00.0), CLOCKS=1 (drm
+# clock files; drm card numbers in reverse PCI order, as real machines do), RENDER=1 (each card's drm/renderD<128+n>
+# in the PCI tree and a plain file DIR/dev/dri/renderD<128+n> standing in for the device node: install.sh with
+# BLINE_DEV_DRI=DIR/dev/dri).
 set -euo pipefail
 D=$(realpath -m "${1:?DIR}"); N=$2; RAM=${3:-256}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +32,23 @@ if [ -n "${SWITCHED:-}" ]; then   # cards behind their own PCIe switch: the card
     echo 1 > "$root/0000:01:00.0/0000:02:01.0/$ad/current_link_width"; echo 1 > "$root/0000:01:00.0/0000:02:01.0/$ad/max_link_width"; echo "2.5 GT/s PCIe" > "$root/0000:01:00.0/0000:02:01.0/$ad/current_link_speed"
     echo 8 > "$root/current_link_width"; echo 8 > "$root/max_link_width"; echo "16.0 GT/s PCIe" > "$root/current_link_speed"
   done
+elif [ -n "${PCI_RCS:-}" ]; then   # sysfs pci0000:<rc> root-complex hierarchy per card (matching real Linux sysfs)
+  IFS=, read -ra _rcs <<<"$PCI_RCS"
+  for i in $(seq 0 $((N-1))); do
+    ad="0000:$(printf '%02x' $((3+i))):00.0"; rc=${_rcs[$i]:-00}
+    if [ -n "${SHARED_SW:-}" ]; then
+      rp=$D/sys/devices/pci0000:$rc/0000:$rc:01.0
+      br="0000:$rc:01.0/0000:a0:00.0/0000:a1:$(printf '%02x' $((1+i))).0"
+    else
+      rp=$D/sys/devices/pci0000:$rc/0000:$rc:$(printf '%02x' $((1+i))).0
+      br="0000:$rc:$(printf '%02x' $((1+i))).0"
+    fi
+    dst=$D/sys/devices/pci0000:$rc/$br
+    mkdir -p "$dst"
+    echo "${CUR_W:-16}" > "$rp/current_link_width"; echo 16 > "$rp/max_link_width"; echo "16.0 GT/s PCIe" > "$rp/current_link_speed"
+    mv "$D/sys/bus/pci/devices/$ad" "$dst/$ad"
+    ln -s "../../../devices/pci0000:$rc/$br/$ad" "$D/sys/bus/pci/devices/$ad"
+  done
 fi
 [ -z "${EXTRA_B60:-}" ] || dev 0000:20:00.0 0x8086 0xe211 0x030000 xe 16 16
 if [ -n "${RENDER:-}" ]; then   # render nodes in reverse PCI order (as card numbers often are), files for /dev/dri
@@ -47,6 +66,12 @@ X
 : > "$D/oneapi/dnnl/2026.2.0/lib/libdnnl.so"; : > "$D/oneapi/dnnl/2026.2.0/include/oneapi/dnnl/dnnl.hpp"
 printf '#!/bin/sh\nexit 0\n' > "$D/bin/dpkg-deb"
 for t in cmake ninja git g++; do printf '#!/bin/sh\nexit 0\n' > "$D/bin/$t"; done
+# hermetic lspci: never falls back to the real host's PCI tree (reads FAKE_LSPCI_FILE when set, else empty)
+cat > "$D/bin/lspci" <<'X'
+#!/bin/sh
+if [ -n "${FAKE_LSPCI_FILE:-}" ] && [ -f "$FAKE_LSPCI_FILE" ]; then cat "$FAKE_LSPCI_FILE"; fi
+exit 0
+X
 # sudo: logged; only "tee FILE" into this fake machine is carried out (the clock files), anything else is refused
 cat > "$D/bin/sudo" <<X
 #!/bin/sh
@@ -113,6 +138,18 @@ case $repo in
     printf '{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"num_hidden_layers":2}}' > "$dir/config.json"
     echo '{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}' > "$dir/model.safetensors.index.json"
     for i in 1 2; do head -c 4096 /dev/zero | tr '\0' "$i" > "$dir/model-0000$i-of-00002.safetensors"; done ;;
+  */Qwen3.8-Flash-Next-W4A16-AutoRound)
+    mode=; [ -n "${FAKE_HF_BAD:-}" ] && [ -e "$FAKE_HF_BAD" ] && mode=$(cat "$FAKE_HF_BAD")
+    printf '{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp","text_config":{"num_hidden_layers":2,"hidden_size":2560},"quantization_config":{"quant_method":"auto-round","bits":4,"group_size":128,"sym":true}}' > "$dir/config.json"
+    echo '{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}' > "$dir/model.safetensors.index.json"
+    for i in 1 2; do head -c 4096 /dev/zero | tr '\0' "$i" > "$dir/model-0000$i-of-00002.safetensors"; done
+    mkdir -p "$dir/.cache/huggingface"; echo meta > "$dir/.cache/huggingface/x"
+    [ "$mode" != bad ] || echo changed >> "$dir/model-00001-of-00002.safetensors" ;;
+  *Qwen3.8-Flash-Next-DFlash2)
+    mode=; [ -n "${FAKE_HF_BAD:-}" ] && [ -e "$FAKE_HF_BAD" ] && mode=$(cat "$FAKE_HF_BAD")
+    printf '{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":2560}' > "$dir/config.json"
+    head -c 20000000 /dev/zero > "$dir/model.safetensors"
+    [ "$mode" != bad ] || echo changed >> "$dir/model.safetensors" ;;
   *Dflash2)
     printf '{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}' > "$dir/config.json"
     head -c 20000000 /dev/zero > "$dir/model.safetensors" ;;
@@ -163,11 +200,23 @@ while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-d
 exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "${c}c-\$$n-\$PORT" --key-file "\$K" --served "\$served"
 X
 done
+cat > "$S/serve-qwen38.sh" <<X
+#!/usr/bin/env bash
+served=\${SERVED_NAME:-qwen38-flash-next-w4a16-intel}
+echo "serve-qwen38 CARDS=\${CARDS:-} P2P=\${XEN_P2P_MODE:-} SLOTS=\${XEN_SLOTS:-} PLE=\${XEN_PLE_RESIDENT:-} PORT=\$PORT HOST=\$HOST MODEL=\$MODEL DRAFTER=\${DRAFTER:-} OK=\${XEN_OTHER_SERVER_OK:-} HOT=\${XEN_HOT_RANK:-} SERVE_ENV=\${SERVE_ENV:-} NEO_DIR=\${NEO_DIR:-} args=\$*" >> "\$FAKE_CALLS"
+[ ! -e "\${FAKE_CRASH:-/nonexistent}" ] || { echo "fake crash at start" >&2; exit 3; }
+while [ \$# -gt 0 ]; do case \$1 in --api-key-file) K=\$2; shift ;; --kv-spill-dir) mkdir -p "\$2" ;; esac; shift; done
+exec python3 -I "$HERE/fake-backend.py" --port "\$PORT" --host "\$HOST" --name "q38-\${CARDS:-0}-\$PORT" --key-file "\$K" --served "\$served"
+X
 chmod +x "$D"/bin/*
-# the checksum list of the fake pre-baked model (what the shipped scripts/data/qwen4-35b-a3b-bline-int4.sha256 is for the real one)
+# the checksum list of the fake pre-baked models + Qwen3.8 checkpoint/drafter
 T=$(mktemp -d); ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int4 --local-dir "$T/m" && cd "$T/m" &&
   find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int4.sha256" )
 ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int8 --local-dir "$T/m8" && cd "$T/m8" &&
-  find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int8.sha256" ); rm -rf "$T"
+  find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int8.sha256" )
+( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --local-dir "$T/q38" && cd "$T/q38" &&
+  sha256sum model-0000*.safetensors > "$D/data/qwen38-model.sha256" )
+( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download incoai/Qwen3.8-Flash-Next-DFlash2 --local-dir "$T/q38d" && cd "$T/q38d" &&
+  sha256sum model.safetensors > "$D/data/qwen38-drafter.sha256" ); rm -rf "$T"
 chmod +x "$S"/*.sh "$D"/bin/* "$D"/oneapi/compiler/2026.2.0/bin/icpx
 echo "$D"

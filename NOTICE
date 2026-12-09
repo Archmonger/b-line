@@ -57,3 +57,9 @@ K / V round trip follows vLLM's rule (_store_qat_row), and tests/test_qwen4_host
 non-finite test vectors (vLLM, https://github.com/vllm-project/vllm). The DFlash 2 feature taps follow SGLang's
 capture for Qwen4 (SGLang, https://github.com/sgl-project/sglang). Numerics are checked against Hugging Face
 transformers (https://github.com/huggingface/transformers) with tools/qwen4_ref/qwen4_ref.py.
+
+Qwen3.8-Flash-Next. The model is Qwen's. The public W4A16 checkpoint the installer downloads is Intel's
+(Intel/Qwen3.8-Flash-Next-W4A16-AutoRound, Intel AutoRound), under the Qwen community licence (qwen-community-1.0) of the original
+model. Speculative decoding for it uses the DFlash 2 drafter by Inco AI (incoai/Qwen3.8-Flash-Next-DFlash2, Apache-2.0). Neither is
+shipped or re-hosted in this repository: the installer downloads them from Hugging Face to your disk and checks the files against
+pinned sha256 lists. B-Line's own int4 checkpoint (nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4) is a separate download.
