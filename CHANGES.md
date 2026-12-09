@@ -18,6 +18,25 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## rc6 (Dec 2026, Eastern): opt-in fast preset, install fixes, 32 GB and chipset-slot fixes, troubleshooting page
+
+With the preset off (the default) rc6 gives the same answers as rc5 on the cards (smoke: greedy items and the thinking-budget cases identical). Nothing below is on unless said.
+
+New:
+
+- Opt-in "fast" preset: `"preset": "fast"` on a chat request, or `XEN_PRESET_DEFAULT=fast` / `--preset-default fast` for the server. It halves the thinking budget in force and puts a short voice text in front. Never on a tool turn, never over a request's own system or developer message (unless the request sends `"preset_with_system": true`). Off by default. Measured numbers and the math loss are in `docs/fast-preset.md`. The voice text is the `/caveman` skill of Julius Brussee (Apache-2.0; NOTICE).
+- `docs/troubleshooting.md`, linked from the README and `docs/install.md`.
+- Community results for issue #6 (B60 24 GB, 2x B70) and issue #11 (2x B65, 32 GB desktop) in the cookbook, credited to the testers.
+
+Fixes:
+
+- `install-deps.sh` keeps a newer installed GPU runtime instead of pinning it down to the lock; fetching locked packages is bounded (`XEN_DEPS_FETCH_BUDGET`, default 120 s) and then names Intel's apt route; `--allow-downgrade` (`XEN_DEPS_DOWNGRADE=1`) replaces it on purpose (ufaf0052, #6).
+- `install.sh`: the optional ASPM and clock steps say what they need when the write is refused (ufaf0052, #6). The low-RAM choice now comes before the RAM check, and a failing RAM check in `--dry-run` is a warning (dzbodula, #11).
+- `check-pcie-topo.py`: a chipset-attached card gets no peer recommendation, with what to try instead (deriknel, #12). Docs explain the x1 reading in `lspci`.
+- Host-staged two-card mode (`XEN_P2P_MODE=host` with `XEN_PF_SEL_OWNER_TP2=1`): the selection flag lines were built for four cards only, so the first long prompt on two cards threw. Fixed, host-tested, not yet run on two cards (deriknel, #12).
+- A peer mailbox that cannot be made resident now names the two cards and their link and says what to try (deriknel, #12).
+- Server start-up names a missing drafter folder, a missing `config.json`, or a config with no block drafter (deriknel, PR #13).
+
 ## rc5 (9 Dec 2026, Eastern): web chat page, model picker, safe updates, low-RAM and kernel guards
 
 On the cards rc5 gives the same answers as rc4 (card smoke: 20 of 20 greedy answers identical, thinking-budget cases identical).
