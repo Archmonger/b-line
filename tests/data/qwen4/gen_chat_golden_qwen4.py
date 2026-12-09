@@ -126,6 +126,9 @@ cases = [
     ("alias-case", [U("x")], None, {"reasoning_effort": " HIGH "}),
     ("tools", [U("Weather in Paris?")], [WEATHER, SEARCH], {}),
     ("tools-off", [U("Weather in Paris?")], [WEATHER], {"reasoning_effort": "off"}),
+    # tool_choice "none" renders the request without its tools (issue #10): this is that prompt, from the checkpoint template
+    ("tools-omitted", [U("Weather in Paris?")], None, {}),
+    ("tools-omitted-off", [U("Weather in Paris?")], None, {"enable_thinking": False}),
     ("history-reasoning", [U("2+2?"), A("4", reasoning="  simple sum \n"), U("3+3?")], None, {}),
     ("history-no-reasoning-off", [U("2+2?"), A("4"), U("3+3?")], None, {"reasoning_effort": "off"}),
     ("preserve-false", [U("q1"), A("a1", reasoning="r1"), U("q2"), A("a2", reasoning="r2")], None, {"preserve_thinking": False}),

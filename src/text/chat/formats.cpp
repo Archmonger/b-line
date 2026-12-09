@@ -218,6 +218,9 @@ class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
   bool native_spans() const override { return tpl_ == ChatTemplate::qwen4; }
+  // tool_choice "none": the prompt is rendered without the tools (as Flint's). With them rendered the model still wrote a call,
+  // the parser dropped it and the client got an empty reply with finish_reason stop (reported in nxtlvlyt/b-line issue #10).
+  bool exclude_tools_on_none() const override { return true; }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;

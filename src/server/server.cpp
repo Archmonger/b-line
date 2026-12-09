@@ -2202,6 +2202,14 @@ struct Server::Impl final : core::EventSink {
     return on;
   }
 
+  // Safety net: tool-call markup was seen and dropped (tool_choice none, no tools, a malformed call) and nothing was left to
+  // return (no content, no reasoning, no call): the client gets an empty reply with finish_reason stop. Warn in the log;
+  // the response is unchanged. (nxtlvlyt/b-line issue #10)
+  void warn_empty_after_dropped_call(const Gen& g, const Choice& ch) const {
+    if (!ch.content.empty() || !ch.calls.empty() || !ch.reasoning.empty() || !ch.parser->tool_markup()) return;
+    std::fprintf(stderr, "server: %s warning: the model wrote tool-call markup that was dropped and the reply is empty (finish=%s, %d tokens); "
+                 "tool_choice none or a malformed call\n", g.rid.c_str(), ch.finish ? ch.finish : "?", ch.completion_tokens);
+  }
   void log_tool_parse_miss(const Gen& g, size_t idx, const Choice& ch) const {
     const std::string& raw = ch.raw;
     const int calls = ch.parser->tool_calls();
@@ -2455,6 +2463,7 @@ struct Server::Impl final : core::EventSink {
         for (const auto& d : deltas)
           if (d.kind == text::Delta::reasoning) ch.reasoning += d.text;
       if (finishing && !g.forced && ch.parser) chat_fmt->finish_content(ch.content, ch.parser->tool_markup());
+      if (finishing && !g.forced && ch.parser) warn_empty_after_dropped_call(g, ch);
       if (finishing && !g.parallel_calls && ch.calls.size() > 1) ch.calls.resize(1);
     } else if (c) {
       if (g.stream) {
@@ -2501,6 +2510,7 @@ struct Server::Impl final : core::EventSink {
             for (const auto& d : deltas)
               if (d.kind == text::Delta::reasoning) ch.reasoning += d.text;
           if (finishing && !g.forced && ch.parser) chat_fmt->finish_content(ch.content, ch.parser->tool_markup());
+          if (finishing && !g.forced && ch.parser) warn_empty_after_dropped_call(g, ch);
           if (finishing && !g.parallel_calls && ch.calls.size() > 1) ch.calls.resize(1);
         } else {
           ch.text += out_text;

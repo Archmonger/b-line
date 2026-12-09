@@ -4458,6 +4458,51 @@ void test_chat_special_markup() {
     expect(without.calls == 0 && without.finish == "stop" && without.reasoning.find("<function=get_weather>") != std::string::npos,
            "server: with no tools a call inside the thinking block stays reasoning (" + std::to_string(without.calls) + " calls)");
   });
+  // issue #10 (nxtlvlyt/b-line, reported by jds1-ai): tool_choice "none" renders no tools; "auto" renders them; a call the model
+  // writes anyway that leaves nothing to return is logged as a warning (the response is unchanged)
+  {
+    const std::string call = "</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+    auto last_prompt = [&](RecEngine &rec) {
+      std::string prompt;
+      std::lock_guard<std::mutex> lk(rec.mu);
+      if (!rec.got.empty())
+        for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+      return prompt;
+    };
+    for (const char *fmt : {"qwen4", "qwen38"}) {
+      serve(fmt, call, [&](Running &r, RecEngine &rec) {
+        const Out none = ask(r, "{" + msgs + "," + tools + ",\"tool_choice\":\"none\",\"max_tokens\":64}");
+        const std::string pn = last_prompt(rec);
+        expect(pn.find("<tools>") == std::string::npos && pn.find("get_weather") == std::string::npos && none.calls == 0,
+               std::string("server: ") + fmt + " tool_choice none renders no tools block (prompt has no <tools>)");
+        const Out au = ask(r, "{" + msgs + "," + tools + ",\"tool_choice\":\"auto\",\"max_tokens\":64}");
+        const std::string pa = last_prompt(rec);
+        expect(pa.find("<tools>") != std::string::npos && pa.find("get_weather") != std::string::npos && au.calls == 1,
+               std::string("server: ") + fmt + " tool_choice auto still renders the tools and returns the call");
+      });
+    }
+    // the safety net: stderr captured around a request whose only output is a dropped call
+    serve("qwen4", call, [&](Running &r, RecEngine &) {
+      char path[] = "/tmp/xen-warn-XXXXXX";
+      const int fd = mkstemp(path);
+      std::fflush(stderr);
+      const int saved = dup(2);
+      dup2(fd, 2);
+      const Out o = ask(r, "{" + msgs + ",\"max_tokens\":300}");  // no tools in the request: the call is dropped
+      std::fflush(stderr);
+      dup2(saved, 2);
+      close(saved);
+      std::string log;
+      {
+        std::ifstream in(path);
+        log.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      }
+      close(fd);
+      std::remove(path);
+      expect(o.calls == 0 && o.finish == "stop" && o.content.empty() && log.find("tool-call markup that was dropped and the reply is empty") != std::string::npos,
+             "server: a dropped call that leaves the reply empty logs a warning, the response unchanged (finish " + o.finish + ", log: " + log.substr(0, 200) + ")");
+    });
+  }
   serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
     const Out o = ask(r, "{" + msgs + ",\"reasoning_effort\":\"off\",\"max_tokens\":64}");
     std::string prompt;
