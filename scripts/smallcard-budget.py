@@ -77,7 +77,7 @@ def speed(b, card_bw_gbs, pcie_gbs, hit):
     return dict(base_ms=base_ms, miss_mb=miss_bytes / 1e6, miss_ms=miss_ms, tok_s=1000 / (base_ms + miss_ms))
 
 
-# Drafted decode, calibrated on the one measured capped run (c321: 1 B70 capped to 16 GiB, 7,170 hot of 10,240 = 70 %, the CPU path
+# Drafted decode, calibrated on the one measured capped run (1 B70 capped to 16 GiB, 7,170 hot of 10,240 = 70 %, the CPU path
 # on): plain 112 tok/s = 7.1 ms of compute + ~1.8 ms of cold-expert time per token; the full card drafted 329 tok/s at 3.59
 # accepted per step = 10.9 ms per step. A drafted step verifies a block of 8 rows, so the cold experts it needs are the UNION of the
 # rows' experts (the drafts are close in topic, so less than 8x: 8 * rows^0.7 per layer, our assumption), not 8.

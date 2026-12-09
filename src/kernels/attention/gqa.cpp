@@ -38,7 +38,7 @@ constexpr int kDfaShortChainRows = 5, kDfaShortChainPos = 4096;
 constexpr int kDfaTreeRows = 12;
 // B-Line: OFF unless XEN_ATTN_DEC_FA=1 (upstream turns it on by default). The body sums in another order than the segment
 // kernels, so a step it takes differs from them in the last bits; B-Line keeps every default decode step on the segment
-// kernels until the card A/B (RESULT.md, c355) says the body pays on Qwen3.8 / Qwen4.
+// kernels until a card A/B shows the body pays on Qwen3.8 / Qwen4.
 bool g_dec_fa_on = [] { const char *v = std::getenv("XEN_ATTN_DEC_FA"); return v != nullptr && v[0] == '1'; }();
 
 
