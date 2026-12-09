@@ -29,6 +29,11 @@ xenithium_test(thinking-budget-host TIMEOUT 120 LIBS xenithium_serve)  # --think
 target_sources(xenithium-test-thinking-budget-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)  # the gate drives the server's own command line (server_cli::parse)
 xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # the per-effort thinking budget table, reasoning.effort alias, own thinking_token_budget, --thinking-budget-table
 target_sources(xenithium-test-thinking-effort-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+
+# --max-body-bytes / XEN_MAX_BODY_BYTES: -1 is the "no limit" sentinel, 0 and below -1 are refused, the flag wins
+# over the env.
+xenithium_test(max-body-host TIMEOUT 120 LIBS xenithium_serve)
+target_sources(xenithium-test-max-body-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call: the lane planner, its refusals, and a toy hybrid model run merged vs solo bit for bit
 xenithium_test(pf-exact-host LIBS xenithium_util)  # the exact two-card prompt-read switches' host decisions (pf_exact.hpp: env parse, what applies, lane counts / cuts as before when off, MoE calls, gates); the bits: probe model --pf-exact-gate
 xenithium_test(pf-dfctx-host LIBS xenithium_util)  # the DFlash context pass switches' host decisions (pf_exact.hpp PfDfCtx: XEN_PF_DFLASH_CTX parse, what applies, which passes are kept, the ring rule and a ring simulation); the bits: probe model --pf-dfctx-gate

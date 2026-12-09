@@ -4553,6 +4553,25 @@ void test_server(const std::string &tokdir) {
     r3.th.join();
     be.stop();
   }
+  {  // --max-body-bytes: a cap below the request's Content-Length is 413 before the body is read; -1 (SIZE_MAX) reads it
+    const std::string big = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + std::string(256, 'x') + "\"}],\"max_tokens\":4}";
+    core::StubConfig sc2 = sc;
+    core::StubEngine stub2(sc2);
+    Running capped;
+    start_server(capped, stub2, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.limits.max_body_bytes = 64;
+    });
+    int st = 0;
+    post(capped.base + "/v1/chat/completions", big, &st);
+    expect(st == 413, "server: a body over --max-body-bytes is 413 before it is read (" + std::to_string(st) + ")");
+    core::StubEngine stub3(sc2);
+    Running open;
+    start_server(open, stub3, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.limits.max_body_bytes = static_cast<size_t>(-1);
+    });
+    const auto v2 = post(open.base + "/v1/chat/completions", big, &st);
+    expect(st == 200 && v2.get_array("choices"), "server: no body limit reads the same request (" + std::to_string(st) + ")");
+  }
 }
 
 // The warm-up runs scratch waves through the step loop before serving, then

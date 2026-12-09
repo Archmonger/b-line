@@ -32,7 +32,9 @@ struct Request {
 
 struct Limits {
   size_t max_header_bytes = 64 * 1024;
+  // static_cast<size_t>(-1) = no limit (--max-body-bytes -1): a reverse proxy caps instead.
   size_t max_body_bytes = 64ull * 1024 * 1024;
+  bool body_limited() const { return max_body_bytes != static_cast<size_t>(-1); }
 };
 
 class RequestParser {
