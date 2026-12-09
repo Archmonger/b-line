@@ -1214,12 +1214,16 @@ pre.snippet-body {
     return b;
   }
 
+  function shQuote(v) {
+    return "'" + String(v).replace(/'/g, "'\\''") + "'";
+  }
+
   function snippetCurl(base, keyPath, model) {
     return "# The key is read from the file by the shell itself: $(cat ...) is expanded inside\n" +
       "# the shell, so no helper process carries it and nothing here prints the key.\n" +
       "# <API_KEY_FROM_FILE> = the path in key_file_path below.\n" +
       "curl " + base + "/chat/completions \\\n" +
-      "  -H \"Authorization: Bearer $(cat " + keyPath + ")\" \\\n" +
+      "  -H \"Authorization: Bearer $(cat " + shQuote(keyPath) + ")\" \\\n" +
       "  -H \"Content-Type: application/json\" \\\n" +
       "  -d '{\"model\":\"" + model + "\"," +
       "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]," +
@@ -1234,11 +1238,11 @@ pre.snippet-body {
       "\n" +
       "client = OpenAI(\n" +
       "    base_url=\"" + base + "\",\n" +
-      "    api_key=open(\"" + keyPath + "\", encoding=\"utf-8\").read().strip(),\n" +
+      "    api_key=open(" + JSON.stringify(String(keyPath)) + ", encoding=\"utf-8\").read().strip(),\n" +
       ")\n" +
       "\n" +
       "stream = client.chat.completions.create(\n" +
-      "    model=\"" + model + "\",\n" +
+      "    model=" + JSON.stringify(String(model)) + ",\n" +
       "    messages=[{\"role\": \"user\", \"content\": \"Hello\"}],\n" +
       "    stream=True,\n" +
       "    stream_options={\"include_usage\": True},\n" +

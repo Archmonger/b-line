@@ -56,7 +56,7 @@ __all__ = [
 # --- section 2.4: GET /ui static shell headers (exact strings from the spec) ---
 CSP = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
 )
 UI_SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -366,6 +366,18 @@ def scrape_copy_metrics(host, port, timeout=1.5):
                 pass
 
 
+def _finite(v):
+    """Return v as a float only when it is a finite number, else None (keeps
+    NaN / Infinity out of the JSON payload)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return f
+
+
 def _as_int(v):
     """Render a parsed numeric value as int when it is integral (the section
     2.4 schema shows counters as integers); non-integral floats pass through
@@ -417,7 +429,7 @@ def build_status_payload(mode, api_base, key_file_path, copies, waiting,
             "waiting": _as_int(m.get("vllm:num_requests_waiting")),
             "slots": _as_int(m.get("xenithium:request_slots")),
             "decode_tps": tps,
-            "kv_used_perc": m.get("vllm:kv_cache_usage_perc"),
+            "kv_used_perc": _finite(m.get("vllm:kv_cache_usage_perc")),
             "kv_used_tokens": _as_int(m.get("xenithium:kv_used_tokens")),
             "kv_pool_tokens": _as_int(m.get("xenithium:kv_pool_tokens")),
             "prefix_hit_rate": hit_rate,

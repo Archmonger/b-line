@@ -501,7 +501,7 @@ def sec_lib(work):
     # --- security headers and constants ---
     check(S, "CSP exact string",
           LIB.CSP == "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                     "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+                     "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
     check(S, "UI_SECURITY_HEADERS exact",
           LIB.UI_SECURITY_HEADERS == {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                       "Content-Security-Policy": LIB.CSP})

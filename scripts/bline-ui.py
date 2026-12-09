@@ -91,7 +91,8 @@ def main():
     key = None
     if args.key_file:
         try:
-            key = open(args.key_file).read().strip()
+            with open(args.key_file, encoding="utf-8") as fh:
+                key = fh.read().strip()
         except OSError as e:
             raise SystemExit("bline-ui: cannot read the key file: %s" % e.strerror)
         if not key:
