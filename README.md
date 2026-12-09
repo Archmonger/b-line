@@ -37,6 +37,7 @@ Qwen4 also runs on one 12 GB or 16 GB Arc card (B580, Pro B50) by keeping most e
   Day-2: `scripts/bline-ctl.sh update` upgrades transactionally (stages the new engine first, smoke-tests it, rolls
   code, engine binaries and the running stack back on any failure); `check-settings` / `reset-settings` handle the
   saved settings. See docs/install.md, "Updating B-Line" and "Resetting saved settings".
+- [docs/troubleshooting.md](docs/troubleshooting.md): slow with many users, slow first token, x1 in `lspci`, chipset slots, kernel, containers, RAM, installer problems.
 - [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits (the manual path).
 - [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
   acceptance, numbers with it on and off, its licence (Apache-2.0) and download.

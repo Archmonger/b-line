@@ -77,6 +77,8 @@ Disk: about 60 GB for the pre-baked model (45 GB download, spare room for the re
 deleted afterwards). RAM: each server copy holds a 21 GB table in RAM and wants 8 GiB spare, so a box with 256 GB fits 11
 copies; if RAM allows fewer copies than cards, the installer says so and leaves the last cards unused.
 
+If something goes wrong, see [troubleshooting.md](troubleshooting.md).
+
 ## Flags
 
 | Flag | |
