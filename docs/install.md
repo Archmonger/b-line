@@ -69,7 +69,7 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI, runs the CPU tests. Log in `~/.local/share/bline/logs/build.log`. | 10-20 minutes |
 | 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `autoround-gpu-public-q4-g128` or `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `ca440bc` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
 | 5 | bake | Skipped with the pre-baked model. Otherwise `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk (`--bits 8`: `BITS=8`, about 2 minutes, about 107 GB). It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
-| 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh`, waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
+| 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh` (with one copy it also starts the web dashboard there, unless `--no-ui`), waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
 | 7 | router + smoke test | With more than one copy, starts the router. Asks one question through it, checks that a request without the key is refused, prints the URL, the key file path and how to stop and start. | |
 
 Disk: about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter. With
@@ -286,15 +286,35 @@ port and sends requests to the copies:
 
 With one copy there is no router: the server itself listens on your port with `--api-key-file`.
 
+## Web UI
+
+The install starts a built-in localhost web chat and status page at `/ui`: `scripts/ui/index.html`, one self-contained
+document (Chat, Status, Setup and Models tabs; no external resources of any kind; it talks only to this machine).
+
+- With several copies the router serves it on your port: `http://127.0.0.1:8000/ui`.
+- With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) serves it on its own port: your
+  `--port + 1` by default, `--ui-port N` to change (1024-65000, never the copy's own port). Loopback only.
+- `--no-ui` starts no dashboard at all; with several copies the router then runs without its own `/ui` too.
+- The API key is typed once per browser tab and lives only in that tab's `sessionStorage` ("bline_api_key"); the page
+  sends it as `Authorization: Bearer` on its API calls and nowhere else: never in a URL, never in a log, never in the
+  page source. Closing the tab forgets it; the theme choice is the only thing kept. The key file itself is never served.
+- `GET /ui` needs no key (the static shell). `GET /ui/api/status` needs the key and reports each copy (decode rate,
+  requests waiting), the cards' sensors, and the key file's path, never its content.
+- `/ui` and `/ui/api/status` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a strict
+  content-security policy (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`).
+
 ## Start, stop, status
 
 ```bash
 scripts/bline-ctl.sh status        # each copy and the router: healthy / down
 scripts/bline-ctl.sh stop
 scripts/bline-ctl.sh start
-scripts/bline-ctl.sh logs [copy1|router|supervisor]
+scripts/bline-ctl.sh logs [copy1|router|ui|supervisor]
 scripts/bline-ctl.sh unit          # prints an optional systemd --user unit
 ```
+
+`logs ui` follows the dashboard of a single copy (`scripts/bline-ui.py`, `logs/ui.log`); with several copies the router
+serves `/ui` itself and its request lines go to `logs/router.log`.
 
 `stop` sends SIGTERM and waits `BLINE_STOP_WAIT` seconds (default 30) before SIGKILL; with `BLINE_STOP_KILL=0` it never
 sends SIGKILL, names what still runs and exits 1.
@@ -369,6 +389,9 @@ Arc Pro B70 / B65 / B60), distributions without `dpkg-deb`, and any layout of mo
 restart of a killed copy, a new layout on a rerun, card numbers matched by PCI address, stale pid files, uninstall,
 `--pci`, busy cards and other programs with and without `--share-host`, card numbers never guessed with `--pci` /
 `--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI, and
-`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag; 1-card and 2-card Arc Pro B60 / B65 runs and memlock checks) and
-`python3 -I tests/install/test-router.py` (the router against fake backends).
+`--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag; 1-card and 2-card Arc Pro B60 / B65 runs and memlock checks,
+and the web UI: `/ui` up in 1-copy and 3-copy runs, `--no-ui` skips `bline-ui.py`, `--uninstall` stops it, the key never in `/ui`,
+`/ui/api/status` or a log) and
+`python3 -I tests/install/test-router.py` (the router against fake backends, its `/ui` routes and their auth) and
+`python3 -I tests/install/test-ui.py` (the UI library, the single-copy server and the page, offline).
 They run on any Linux host: no GPU, no downloads, no sudo.

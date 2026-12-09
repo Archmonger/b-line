@@ -254,7 +254,9 @@ the container, no oneAPI on the host). Testers have also reported native runs on
 [Replications](#replications)), though that native path is reported-working only with exact install details unknown.
 
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
-small router. Every step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
+small router. A built-in localhost web chat and status page is served at `/ui` (the router's port with several copies,
+`--port + 1` with one copy; `--no-ui` skips it; the key is typed once per browser tab and kept only in that tab). Every
+step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
 manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New:** run end to end once on real cards (two
 of our B70s, 5 Dec 2026; results in [docs/install.md](docs/install.md)), otherwise tested with fakes. If a step fails, the
 cookbook is the proven route, and an issue with the installer's output helps.

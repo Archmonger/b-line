@@ -239,6 +239,70 @@ try:
     alive = sum(1 for _, pr in b3 if pr.poll() is None)
     check("a copy dies with the whole request: 502, not resent (the other copies live)", st == 502 and alive == 2, (st, alive))
 
+    # --- sub-8: the /ui shell and /ui/api/status served by the router (spec section 2.4) ---
+    # The shell is static and holds no secrets, so GET /ui needs no key; /ui/api/status names the key's
+    # PATH and never its content, so it sits behind the same Bearer check as /v1/.
+    def ui_get(port, path, key=None, method="GET"):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request(method, path, headers=({"Authorization": "Bearer " + key} if key else {}))
+        r = c.getresponse(); body = r.read(); c.close()
+        return r.status, dict(r.getheaders()), body
+
+    _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(HERE, "..", "..", "scripts", "bline_ui_lib.py"))
+    _ui = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_ui)
+    SEC = dict(_ui.UI_SECURITY_HEADERS)          # the exact strings the spec pins, read from the lib itself
+
+    b8 = backend("ui8")
+    rp8, _ = router([b8[0]], errfile=os.path.join(work, "router8.err"))
+    # 1 the shell: no key, 200, text/html, the security headers, and never the key itself
+    st, hd, body = ui_get(rp8, "/ui")
+    check("GET /ui without a key: 200 text/html", st == 200 and hd.get("Content-Type") == "text/html; charset=utf-8", (st, hd.get("Content-Type")))
+    check("GET /ui carries the section 2.4 security headers", all(hd.get(k) == v for k, v in SEC.items()), {k: hd.get(k) for k in SEC})
+    check("GET /ui body is the installed shell and holds no key", b"<html" in body.lower() and KEY.encode() not in body, (len(body), KEY.encode() in body))
+    st2, _, body2 = ui_get(rp8, "/ui/")
+    check("GET /ui/ answers the same shell as /ui", st2 == 200 and body2 == body, st2)
+    st3, hd3, body3 = ui_get(rp8, "/ui", method="HEAD")
+    check("HEAD /ui: 200, Content-Length kept, no body", st3 == 200 and body3 == b"" and int(hd3.get("Content-Length") or 0) == len(body), (st3, hd3.get("Content-Length"), len(body)))
+    # 2 /ui/api/status is behind the key, and its payload leaks the path only
+    st, hd, body = ui_get(rp8, "/ui/api/status")
+    check("GET /ui/api/status without a key: 401 + WWW-Authenticate: Bearer",
+          st == 401 and hd.get("WWW-Authenticate") == "Bearer" and json.loads(body)["error"]["type"] == "authentication_error",
+          (st, hd.get("WWW-Authenticate")))
+    st, _, _ = ui_get(rp8, "/ui/api/status", key="bline-wrong-key-0123456789")
+    check("GET /ui/api/status with the wrong key: 401", st == 401, st)
+    st, hd, body = ui_get(rp8, "/ui/api/status", key=KEY)
+    check("GET /ui/api/status with the key: 200 JSON + security headers",
+          st == 200 and hd.get("Content-Type") == "application/json" and all(hd.get(k) == v for k, v in SEC.items()),
+          (st, hd.get("Content-Type")))
+    pay = json.loads(body)
+    check("status payload: schema_version 1, mode router, this copy up",
+          pay.get("schema_version") == 1 and pay.get("mode") == "router"
+          and len(pay.get("copies", [])) == 1 and pay["copies"][0].get("up") is True, pay)
+    check("status payload names the key's PATH only, never its content",
+          pay.get("key_file_path") == keyfile and KEY.encode() not in body,
+          (pay.get("key_file_path"), KEY.encode() in body))
+    check("status payload api_base_url points at this router", pay.get("api_base_url") == "http://127.0.0.1:%d/v1" % rp8, pay.get("api_base_url"))
+    # 3 the key never reaches the router's log (detail stays boolean so a failure cannot print it)
+    time.sleep(0.2)
+    log8 = open(os.path.join(work, "router8.err")).read()
+    check("router log for the /ui routes holds no key material",
+          KEY not in log8 and "Bearer" not in log8 and "Authorization" not in log8,
+          {"key_in_log": KEY in log8, "bearer_in_log": "Bearer" in log8, "lines": len(log8.splitlines())})
+    check("router log shows the /ui routes were served",
+          all(s in log8 for s in ("/ui 200", "/ui/api/status 401", "/ui/api/status 200")),
+          {s: s in log8 for s in ("/ui 200", "/ui/api/status 401", "/ui/api/status 200")})
+    # 4 --no-ui turns both routes off (they fall through to the router's 404)
+    rp8b, _ = router([b8[0]], ["--no-ui"], errfile=os.path.join(work, "router8b.err"))
+    st, _, _ = ui_get(rp8b, "/ui")
+    st2, _, _ = ui_get(rp8b, "/ui/api/status", key=KEY)
+    check("--no-ui: /ui and /ui/api/status are gone (404)", st == 404 and st2 == 404, (st, st2))
+    # 5 a missing shell degrades to 404; the status route does not read the shell, so it still works
+    rp8c, _ = router([b8[0]], ["--ui-path", os.path.join(work, "no-such-index.html")], errfile=os.path.join(work, "router8c.err"))
+    st, _, body = ui_get(rp8c, "/ui")
+    st2, _, _ = ui_get(rp8c, "/ui/api/status", key=KEY)
+    check("--ui-path missing: /ui is 404 NotFoundError, /ui/api/status still 200",
+          st == 404 and json.loads(body)["error"]["type"] == "NotFoundError" and st2 == 200, (st, st2))
+
     # key file empty -> refuses to start
     open(os.path.join(work, "empty"), "w").write("\n")
     try:

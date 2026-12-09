@@ -9,7 +9,9 @@
 #   scripts/bline-ctl.sh stop             stop the supervisor, the router and all copies
 #   scripts/bline-ctl.sh restart
 #   scripts/bline-ctl.sh status           what runs, and whether each answers /health
-#   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, supervisor; default all)
+#   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
+#   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
+#                                         works even before install.sh has written a layout
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
 #   scripts/bline-ctl.sh supervise        the supervisor loop itself (start runs this in the background)
 #
@@ -26,14 +28,15 @@ RUN=$BLINE_HOME/run
 LOGS=$BLINE_HOME/logs
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl: run it as the user that installed B-Line, not as root" >&2; exit 2; fi
 cmd=${1:-status}
-# stop works from the pid files alone (also after the layout is gone); everything else needs the layout
-[ -f "$LAYOUT" ] || [ "$cmd" = stop ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
+# stop works from the pid files alone (also after the layout is gone); models works from this script's own
+# location (also before install.sh has written a layout); everything else needs the layout
+[ -f "$LAYOUT" ] || [ "$cmd" = stop ] || [ "$cmd" = models ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
 
 # layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
-# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards)
+# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards, ui_port, no_ui)
 # and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
 REPO= SCRIPTS= MODEL_KIND_L=qwen4 MODEL= DRAFTER= SERVED_NAME_L= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L=
-HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L= SMALL_L=
+HOST_L=127.0.0.1 COPY_HOST= PORT_L= UI_PORT= NO_UI_L=0 SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L= SMALL_L=
 COPIES=()
 ROUTER_PORT=
 while IFS= read -r line; do
@@ -45,11 +48,15 @@ while IFS= read -r line; do
     xen_oneapi=*) ONEAPI_L=${line#xen_oneapi=} ;; xen_dnnl_root=*) DNNL_L=${line#xen_dnnl_root=} ;;
     port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;; share_host=*) SHARE_L=${line#share_host=} ;;
     p2p_mode=*) P2P_MODE_L=${line#p2p_mode=} ;; slots=*) SLOTS_L=${line#slots=} ;; ple_resident=*) PLE_RES_L=${line#ple_resident=} ;; smallcard=*) SMALL_L=${line#smallcard=} ;;
+    ui_port=*) UI_PORT=${line#ui_port=} ;; no_ui=*) NO_UI_L=${line#no_ui=} ;;
     "copy "*) COPIES+=("${line#copy }") ;;
     "router "*) ROUTER_PORT=${line#router } ;;
   esac
 done < <(cat "$LAYOUT" 2>/dev/null)
 [ -n "$SCRIPTS" ] || SCRIPTS=$REPO/scripts
+# no layout (models before install.sh): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
+[ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
@@ -134,15 +141,26 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
 }
 
 start_router() {
-  local backends=() c rargs=()
+  local backends=() c rargs=() extra=(--key-file-display "$KEYFILE" --api-base "http://$(reach "$HOST_L"):$ROUTER_PORT/v1")
   for c in "${COPIES[@]}"; do read -r _ _ p _ <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
   [ -z "$SLOTS_L" ] || rargs+=(--max-inflight "$SLOTS_L")
+  if [ "$NO_UI_L" = 1 ]; then extra+=(--no-ui); fi
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:router"
-    setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" \
+    setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" "${extra[@]}" \
       "${rargs[@]}" "${backends[@]}" >> "$LOGS/router.log" 2>&1 < /dev/null &
     echo $! > "$RUN/router.pid" )
   log "started router (port $ROUTER_PORT)"
+}
+
+start_ui() {  # the dashboard of a single copy (no router): scripts/bline-ui.py, loopback only, one key entry per tab
+  ( cd "$REPO"
+    export BLINE_TAG="$BLINE_HOME:ui"
+    setsid python3 -I "$REPO/scripts/bline-ui.py" --listen "127.0.0.1:$UI_PORT" \
+      --backend "http://$(reach "$COPY_HOST"):$PORT_L" --key-file "$KEYFILE" \
+      --api-base "http://$(reach "$HOST_L"):$PORT_L/v1" >> "$LOGS/ui.log" 2>&1 < /dev/null &
+    echo $! > "$RUN/ui.pid" )
+  log "started ui (port $UI_PORT)"
 }
 
 supervise() {
@@ -181,6 +199,7 @@ supervise() {
       last=$now
     done
     if [ -n "$ROUTER_PORT" ] && ! alive router; then start_router; fi
+    if [ -n "$UI_PORT" ] && [ -z "$ROUTER_PORT" ] && ! alive ui; then start_ui; fi
     sleep "$tick"
   done
 }
@@ -234,6 +253,11 @@ case $cmd in
     if [ -n "$ROUTER_PORT" ]; then
       st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
       printf '%-8s port %-7s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
+      [ "$st" = healthy ] || rc=1
+    fi
+    if [ -n "$UI_PORT" ]; then
+      st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
+      printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
       [ "$st" = healthy ] || rc=1
     fi
     exit $rc

@@ -8,7 +8,8 @@
 #   scripts/install.sh [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
 #                      [--copies-of 1|2|4] [--p2p auto|peer|host|topo] [--unsafe-cross-rc] [--slots N] [--no-drafter]
 #                      [--model-dir PATH]... [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve]
-#                      [--small-cards] [--force] [--from-source] [--uninstall [--purge-models]]
+#                      [--small-cards] [--force] [--from-source] [--no-ui] [--ui-port N]
+#                      [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
 # skipped). It calls the scripts in scripts/b70/ (nothing is duplicated here):
@@ -96,8 +97,8 @@ Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mo
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
 MODEL_KIND=qwen4
-SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0
-CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1
+SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0 NO_UI=0
+CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT=
 P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2
@@ -127,6 +128,10 @@ Flags:
                         and PATH/qwen38-flash-next-dflash2)
   --port N              the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
   --host ADDR           IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
+  --ui-port N           the web dashboard's port when there is ONE copy (default: your --port + 1). It listens on 127.0.0.1
+                        only; enter the key from the key file once and the tab keeps it. With several copies the router
+                        serves the dashboard itself, on --port: http://<host>:<port>/ui
+  --no-ui               start no web dashboard (with several copies the router then runs without its own /ui too)
   --share-host          other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
                         them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
   --no-serve            stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
@@ -164,6 +169,8 @@ while [ $# -gt 0 ]; do
     --port) PORT=${2:?--port N}; shift ;;
     --host) HOST=${2:?--host ADDR}; shift ;;
     --low-ram) LOW_RAM_REQ=${2:?--low-ram auto|on|off}; shift ;;
+    --no-ui) NO_UI=1 ;;
+    --ui-port) UI_PORT=${2:?--ui-port N}; shift ;;
     --uninstall) UNINSTALL=1 ;; --purge-models) PURGE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown flag $1 (see --help)" >&2; exit 2 ;;
@@ -194,6 +201,7 @@ else
   fi
 fi
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
+[ -z "$UI_PORT" ] || { [[ $UI_PORT =~ ^[0-9]+$ ]] && [ "$UI_PORT" -ge 1024 ] && [ "$UI_PORT" -le 65000 ] || { echo "install.sh: --ui-port must be 1024-65000" >&2; exit 2; }; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
 [[ $HOST =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $HOST == localhost ]] || { echo "install.sh: --host takes an IPv4 address (127.0.0.1, 0.0.0.0, or one of this machine's)" >&2; exit 2; }
 # --pci: full lower-case addresses (0000:c3:00.0), in the order given, each once
@@ -1113,7 +1121,17 @@ fi
 say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")$([ "$MODEL_KIND" = qwen38 ] && echo " (Qwen3.8-Flash-Next, TP$COPIES_OF, $SLOTS slots, XEN_P2P_MODE=$P2P_EFF)")"
 layout_summary
 [ "$MODEL_KIND" = qwen38 ] || [ "$BITS" = 8 ] || [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
+# the web UI (scripts/bline-ui.py): only a single copy gets one of its own; with several copies the router serves /ui on --port
+UI_ON=0
+if [ $NO_UI = 1 ]; then UI_PORT=
+elif [ "$NCOP" = 1 ]; then
+  [ -n "$UI_PORT" ] || UI_PORT=$((PORT+1))
+  [ "$UI_PORT" != "$PORT" ] || die "install.sh: --ui-port must not be the copy's own port ($PORT): pick another, or skip the dashboard with --no-ui."
+  UI_ON=1
+fi
 if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
+if [ "$UI_ON" = 1 ]; then port_list="$port_list, $UI_PORT (web UI)"; fi
+if [ "$NCOP" != 1 ] && [ -n "$UI_PORT" ]; then warn "--ui-port is only used with a single copy: with a router the dashboard is served on --port ($PORT) itself"; UI_PORT=; fi
 pbusy=
 if ! sup_running; then
   p=$PORT; last=$((PORT+ (NCOP>1 ? NCOP : 0)))
@@ -1121,6 +1139,9 @@ if ! sup_running; then
     if port_busy "$p"; then [ $NOSERVE = 1 ] && pbusy="$pbusy $p" || die "port $p is already in use. Pick another with --port."; fi
     p=$((p+1))
   done
+  if [ "$UI_ON" = 1 ] && port_busy "$UI_PORT"; then
+    [ $NOSERVE = 1 ] && pbusy="$pbusy $UI_PORT (ui)" || die "port $UI_PORT (the web UI) is already in use. Pick another with --ui-port, or skip the dashboard with --no-ui."
+  fi
 fi
 if [ -n "$pbusy" ]; then soft "port(s)$pbusy already in use. Pick another with --port."; else ok "ports free: $port_list"; fi
 mark_done checks
@@ -1563,6 +1584,9 @@ if [ $NOSERVE = 1 ]; then
   say "  next       the same command without --no-serve: finished steps are skipped, it starts the copies (step 6) and"
   say "             the router and smoke test (step 7). The cards and ports must be free then."
   say "  layout     $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies) on card(s) $(IFS=,; echo "${CARD_ADDR[*]:0:$USE_CARDS}"), port(s) $port_list"
+  if [ "$UI_ON" = 1 ]; then say "  web ui     http://127.0.0.1:$UI_PORT/ui when it runs (scripts/bline-ui.py; --no-ui skips it)"
+  elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  web ui     http://127.0.0.1:$ROUTER_PORT/ui when it runs (the router serves it; --no-ui skips it)"
+  fi
   exit 0
 fi
 
@@ -1705,7 +1729,9 @@ write_layout() {
     [ -z "$SMALL_CLASS" ] || echo "smallcard=$SMALL_CLASS"
     # copy NAME LEVEL_ZERO_NUMBERS PORT RENDER_NODES (bline-ctl does not start a copy while another program has its cards open)
     for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]} $(nodes_of "${LAY_CARDS[$i]}")"; done
-    [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; } > "$BLINE_HOME/layout.new"
+    # ui_port= only for a single copy (bline-ctl starts scripts/bline-ui.py on it); no_ui=1 only recorded for a router (it gets --no-ui)
+    [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; [ -z "$UI_PORT" ] || echo "ui_port=$UI_PORT"
+    [ $NO_UI = 0 ] || [ "${#LAY_NAME[@]}" = 1 ] || echo "no_ui=1"; } > "$BLINE_HOME/layout.new"
 }
 CTL=$REPO/scripts/bline-ctl.sh
 if [ "$MODEL_KIND" = qwen38 ]; then envfile=$REPO/models/$Q38_ENV_ID.env
@@ -1731,6 +1757,7 @@ if [ $DRY = 1 ]; then
   if [ $SHARE = 1 ]; then info "(--share-host: every copy gets XEN_OTHER_SERVER_OK=1 and is not started while another program has its cards open)"
   elif [ "$NCOP" != 1 ]; then info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"; fi
   [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY$([ "$MODEL_KIND" = qwen38 ] && echo " --max-inflight $SLOTS") $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
+  [ -z "$UI_PORT" ] || info "web ui: python3 -I scripts/bline-ui.py --listen 127.0.0.1:$UI_PORT --backend http://$(reach "$COPYH"):$PORT --key-file KEY --api-base http://$(reach "$HOST"):$PORT/v1"
 else
   # the serve scripts rewrite models/<id>.env at every start: keep your own copy of it once
   if [ -e "$envfile" ] && ! is_added file "$envfile" && ! is_added envbak "$envfile"; then
@@ -1809,10 +1836,13 @@ say ""
 say "${B}$([ $DRY = 1 ] && echo "Dry run finished: nothing was changed. This is what the real run would end with." || echo Done.)${Z}"
 say "  URL        $BASE/v1   (model name: $SERVED_NAME; OpenAI API)"
 say "  API key    in the file $KEYFILE   (send it as: Authorization: Bearer <the file's content>)"
+if [ "$UI_ON" = 1 ]; then say "  Web UI  http://127.0.0.1:$UI_PORT/ui (enter the key from $KEYFILE once; kept in this tab only)"
+elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  Web UI  http://127.0.0.1:$ROUTER_PORT/ui (enter the key from $KEYFILE once; kept in this tab only)"
+fi
 say "  stop       $CTL stop"
 say "  start      $CTL start"
 say "  status     $CTL status"
-say "  logs       $CTL logs [copy1|router|supervisor]"
+say "  logs       $CTL logs [copy1|router${UI_PORT:+|ui}|supervisor]"
 [ "$HOST" = 127.0.0.1 ] || say "  note       listening on $HOST: reachable from the network; the key is required for every /v1 call."
 say "  uninstall  scripts/install.sh --uninstall   (keeps the model files unless --purge-models)"
 if [ "$MODEL_KIND" = qwen38 ]; then
