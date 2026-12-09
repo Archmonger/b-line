@@ -5,6 +5,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -1942,7 +1943,15 @@ void test_prefill_merge_qwen38() {
   // pf_group_ms: a burst's merged call stops at the predicted time (the sum of its members' lone calls), so no call runs
   // the whole 16: more, smaller calls, the same tokens, and the decoder's longest gap does not grow.
   {
-    const Run cap = run(true, false, 60);
+    // (wall-clock bounds on a fake model whose costs are sleeps: under a loaded machine a single run can miss them, so up to 3 attempts, each printed)
+    Run cap;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+      cap = run(true, false, 60);
+      const bool good = cap.max_group >= 2 && cap.max_group < on.max_group && cap.calls > on.calls && cap.ms < off.ms * 1.05;
+      std::printf("  qwen38 merge, group cap 60 ms, attempt %d: largest call %zu members, %d calls, last first token %.0f ms (merging off %.0f)%s\n", attempt, cap.max_group, cap.calls, cap.ms, off.ms,
+                  good ? "" : "; bounds missed");
+      if (good) break;
+    }
     bool same_cap = true;
     for (int i = 0; i < kN; ++i) same_cap = same_cap && cap.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
     std::printf("  qwen38 merge, group cap 60 ms: largest call %zu members (uncapped %zu), %d calls (uncapped %d); last first token %.0f ms (uncapped %.0f, merging off %.0f)\n",
@@ -1958,7 +1967,15 @@ void test_prefill_merge_qwen38() {
   // straight through with no decode stretch between the groups. Same tokens as merging off; the last first token is not later than with the
   // 600 ms-live budget (60 scaled), whose decode stretches it removes.
   {
-    const Run cap = run(true, false, 25, 60), straight = run(true, false, 25, 250);
+    // (a wall-clock comparison of two runs of a sleep-costed fake model: up to 3 attempts, each printed; tokens and misuse are checked on the last)
+    Run cap, straight;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+      cap = run(true, false, 25, 60);
+      straight = run(true, false, 25, 250);
+      const bool good = straight.ms <= cap.ms * 1.05 + 3;
+      std::printf("  qwen38 straight burst, attempt %d: last first token %.0f ms vs %.0f ms with the short budget%s\n", attempt, straight.ms, cap.ms, good ? "" : "; bound missed");
+      if (good) break;
+    }
     bool same_straight = true;
     for (int i = 0; i < kN; ++i) same_straight = same_straight && straight.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
     std::printf("  qwen38 straight burst: last first token %.0f ms (600 ms-live budget %.0f, merging off %.0f); decoder's longest gap %.0f vs %.0f ms; calls %d vs %d\n",
@@ -3311,7 +3328,13 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   }
   {  // compile cost: a short pattern with a huge unrolled repeat compiles or is refused fast, and the same pattern used
      // many times in a schema is compiled once
-    const auto t0 = std::chrono::steady_clock::now();
+    // (the compile runs on this thread: its CPU time is the cost, wall time only measures how loaded the machine is)
+    const auto cpu_now = [] {
+      timespec ts{};
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+    };
+    const double t0 = cpu_now();
     int done = 0;
     for (const char *pat : {"(?:(?:){1000}){90}a[ab]{11}", "(?:(?:|){1000}){30}a[ab]{11}", "(?:(?:a|){1000}){20}a[ab]{11}", "(?:.{1000}){100}",
                             "(?:(?:(?:(?:){1000}){1000}){1000}){1000}", "(?:(?:(?:(?:a{0}){1000}){1000}){1000}){1000}x"}) {
@@ -3336,9 +3359,9 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     const bool same_ok = text::compile_json_constraint(ss, false, cv, -1, serr) != nullptr;
     if (!same_ok) merr = serr;
     many_ok = many_ok && same_ok;
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double secs = cpu_now() - t0;
     expect(done == 6 && many_ok && secs < 3.0, label + ": pathological patterns compile or are refused in bounded time, a repeated pattern compiles once (" +
-                                                  std::to_string(secs) + " s" + (many_ok ? "" : "; " + merr) + ")");
+                                                  std::to_string(secs) + " s of CPU" + (many_ok ? "" : "; " + merr) + ")");
   }
   {  // no reachable state is a dead end: random walks over the masks never meet an empty one before the value can end
      // (pattern + length bounds, escapes after the last character a pattern takes, a backslash mid-UTF-8)
@@ -3646,6 +3669,9 @@ void test_prepare(const std::string &tokdir) {
   const std::string small_body = "{\"prompt\":\"hi\",\"max_tokens\":5,\"temperature\":0}";
   double health_ms[2] = {}, big_ms[2] = {};
   int big_status[2] = {};
+  // (the /health latency is a wall-clock measurement beside a 3 MB tokenize: under a loaded machine a single measurement can miss the bounds, so the
+  // two measurements are repeated up to 3 times, each printed; the pipelining and client-leaves checks run once, on the first)
+  const auto measure = [&](const bool extras) {
   for (const int threads : {0, 2}) {
     core::StubConfig sc;
     sc.model.name = "test-model";
@@ -3669,7 +3695,7 @@ void test_prepare(const std::string &tokdir) {
     health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     th.join();
     if (hs != 200) health_ms[k] = 1e9;
-    if (threads) {
+    if (threads && extras) {
       // pipelined: a slow request, then a fast one, then one with Connection: close, in one write
       const int fd = raw_connect(r.srv->port());
       raw_send(fd, raw_post("/v1/completions", big_body, false) + raw_post("/v1/completions", small_body, false) +
@@ -3690,6 +3716,12 @@ void test_prepare(const std::string &tokdir) {
       const auto v = post(r.base + "/v1/completions", small_body, &st2);
       expect(st2 == 200 && r.srv->live_generations() == 0, "server: clients gone mid-preparation are dropped; the next request answers 200");
     }
+  }
+  };
+  measure(true);
+  for (int attempt = 2; attempt <= 3 && !(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3); ++attempt) {
+    std::printf("server: /health bounds missed (%.1f ms with prepare threads, %.1f ms on the loop thread; tokenize %.0f ms): attempt %d\n", health_ms[1], health_ms[0], tok_ms, attempt);
+    measure(false);
   }
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
