@@ -1230,6 +1230,51 @@ void test_reopen(const std::string &dir) {
   remove_tree(dir + "-b");
 }
 
+void test_index_persist(const std::string &path) {
+  sp::KvSpillIndex idx;
+  sp::KvSpillIndex::Entry e1;
+  e1.hist = {10, 20, 30, 40};
+  e1.pos = 4;
+  e1.tier = 0;
+  e1.kv_key = 2;
+  e1.kv_tokens = 4;
+  e1.snap_key = 1;
+  e1.bytes = 1234;
+  idx.add(e1);
+
+  sp::KvSpillIndex::Entry e2 = e1;
+  e2.hist = {10, 20, 99, 100};
+  e2.kv_key = 4;
+  e2.snap_key = 3;
+  e2.bytes = 5678;
+  idx.add(e2);
+
+  expect(idx.save_index(path, 248320), "persist: save_index succeeds");
+
+  sp::KvSpillIndex loaded;
+  expect(!loaded.load_index(path, 999999) && loaded.size() == 0, "persist: wrong model_tag is rejected");
+  expect(loaded.load_index(path, 248320) && loaded.size() == 2 && loaded.bytes() == 1234 + 5678,
+         "persist: load_index restores entries and bytes");
+  expect(loaded.match({10, 20, 30, 40, 50}, 0, 2) >= 0, "persist: restored entry matches prefix");
+
+  loaded.prune([](const sp::KvSpillIndex::Entry &e) { return e.snap_key == 1; });
+  expect(loaded.size() == 1 && loaded.bytes() == 1234, "persist: prune drops evicted entries and updates bytes");
+
+  // Flip a byte in the saved index file to verify CRC protection.
+  const int fd = ::open(path.c_str(), O_RDWR);
+  expect(fd >= 0, "persist: open for corruption check");
+  if (fd >= 0) {
+    uint8_t b = 0;
+    if (::pread(fd, &b, 1, 20) == 1) {
+      b ^= 0xff;
+      (void)::pwrite(fd, &b, 1, 20);
+    }
+    ::close(fd);
+  }
+  expect(!loaded.load_index(path, 248320) && loaded.size() == 0, "persist: corrupted index fails CRC check");
+  ::unlink(path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1251,6 +1296,7 @@ int main() {
     test_pairs(base + "/pr");
     test_reopen(base + "/o");
     test_index_trim();
+    test_index_persist(base + "/index.bin");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;
