@@ -543,8 +543,8 @@ layout_summary() {
       info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
     fi
   elif [ "$N_SMALL" -gt 0 ]; then
-    if [ "$SMALL_CLASS" = 12 ]; then info "speed: ESTIMATE ONLY, not measured on a native 12 GB card: about 50-90 tok/s for one user (the experts left in host RAM are read over PCIe; docs/SMALLCARD.md)"
-    else info "speed: ESTIMATE ONLY, not measured on a native 16 GB card: about 35-48 tok/s for one user (plain decode, no drafter; docs/SMALLCARD.md)"; fi
+    if [ "$SMALL_CLASS" = 12 ]; then info "speed (measured on a 32 GB B70 capped to 12 GB, with the drafter; not measured on a native 12 GB card): 101-140 tok/s for one user depending on the text, 137 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"
+    else info "speed (measured on a 32 GB B70 capped to 16 GB, with the drafter; not measured on a native 16 GB card): 152-270 tok/s for one user depending on the text, 210 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"; fi
     info "one user per copy; a long chat is limited to $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072) tokens"
   elif [ "$N_B60" = "$USE_CARDS" ]; then
     if [ -z "$ROUTER_PORT" ]; then

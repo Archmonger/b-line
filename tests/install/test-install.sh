@@ -854,7 +854,7 @@ CARD_DEV_ID=0xe20b machine sc12 1
 inst --dry-run --port $BP
 chk "1x B580 without --small-cards: not used, says how to turn it on, stops (no supported card)" bash -c "[ $RC != 0 ] && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q -- '--small-cards' <<<\"\$1\" && grep -q 'no Arc Pro B70 / B65 / B60 card found' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --small-cards --port $BP
-chk "1x B580 --small-cards dry-run: accepted as Arc B580 (12 GB), experimental warning, 12 GB preset, no files written" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q 'EXPERIMENTAL' <<<\"\$1\" && grep -q 'the 12 GB preset' <<<\"\$1\" && grep -q 'ESTIMATE ONLY, not measured on a native 12 GB card' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "1x B580 --small-cards dry-run: accepted as Arc B580 (12 GB), experimental warning, 12 GB preset, no files written" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q 'EXPERIMENTAL' <<<\"\$1\" && grep -q 'the 12 GB preset' <<<\"\$1\" && grep -q 'not measured on a native 12 GB card' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 chk "1x B580 --small-cards dry-run: the plan runs serve-smallcard.sh with SMALL=12, not serve-1card.sh" bash -c "grep -q 'SMALL=12 PORT=$BP .*serve-smallcard.sh --api-key-file KEY' <<<\"\$1\" && ! grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --small-cards --bits 8 --port $BP
 chk "--small-cards --bits 8: refused plainly" bash -c "[ $RC != 0 ] && grep -q '4-bit model only' <<<\"\$1\"" _ "$OUT"

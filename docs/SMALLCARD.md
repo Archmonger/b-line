@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on 12 GB and 16 GB Arc cards (experimental)
 
-Status: **built and host-tested, never run on a GPU.** Every speed below is an estimate from arithmetic, not a measurement.
+Status: **measured on a 32 GB Arc Pro B70 capped to each class's memory (`XEN_VRAM_CAP_GIB`), with the DFlash 2 drafter on; not yet run on a native 12 GB or 16 GB card.** The measured figures are in "Measured" below; the older arithmetic tables further down are the estimates they replace where they differ.
 The switches are off by default; nothing changes for a 24 GB or 32 GB card.
 
 The idea, and the proof that it can work, are Xe Serve's (Apache-2.0, `github.com/SergiioB/xe-serve`, `--moe-cache-slots`,
@@ -9,6 +9,20 @@ in VRAM and the rest in host RAM, and test it on a 32 GB card by capping the VRA
 numbers (Pro B50 39-44 tok/s plain; B580 98-123 tok/s with their MTP head; B70 caps of 15.0 / 11.2 / 9.2 GiB). We did not copy
 their code. B-Line already had the parts (hot / cold expert split, live expert exchange, the MoE CPU path, KV lending); this
 branch (`bline-smallcard`) adds the cap, two presets, an installer path and the arithmetic.
+
+## Measured (capped B70, drafter on)
+
+One user, normal answers, one Qwen4 4-bit copy on one card, the preset of its class, the drafter on (`--drafter-feat-tap 1`), against
+the same card uncapped:
+
+| class | decode tok/s, one user (by kind of text) | benchmark mix | uncapped card (same build) | peak VRAM | tokens per step | answer quality (97.1 % test set) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 16 GB (capped to 15.8 GiB) | 152-270 | 210 | 335 | 15.6 GiB | 3.25 | 97.1 %, same as the uncapped card |
+| 12 GB (capped to 11.8 GiB) | 101-140 | 137 | 335 | 11.6 GiB | 3.28 | 97.1 %, same as the uncapped card |
+
+A capped B70 is a budget test, not a native small card: it has the B70's 608 GB/s memory and 32 cores, a real B580 or Pro B50 has less of both, so
+native speeds will be lower. The peak VRAM stayed under each cap. Treat the figures as what the budget and the drafter allow, and
+report a native card's numbers in an issue.
 
 ## What B-Line already does for a card that is too small for all experts
 
@@ -68,7 +82,7 @@ experts (31 %): it fits the budget but is the stretch case and is untested.
 
 Left out on purpose: vision (0.9 GiB) and the MTP layer (0.42 GiB), each worth 250-600 hot experts. **The DFlash 2 drafter is on**
 (`XEN_DRAFTER=1`, 0.37 GiB weights + about 0.15 GiB graphs = about 330 hot experts; `scripts/smallcard-budget.py --drafter`): the
-first capped run (c321, 16 GiB cap) had it off and accepted 1.01-1.11 tokens per step at 112 tok/s, against 3.59 and 329 tok/s on the
+first capped run (16 GiB cap) had it off and accepted 1.01-1.11 tokens per step at 112 tok/s, against 3.59 and 329 tok/s on the
 whole card. The tables above are the no-drafter budget; subtract the drafter's row for the presets (16 GB class: 6,319 hot, 62 %).
 
 ### Host RAM
@@ -189,14 +203,12 @@ Build and run: `scripts/build-host.sh` then `ctest -L host` (CMake registers `sm
 
 ## Gaps against Xe Serve (what is not done)
 
-1. **No measurement.** Nothing here has run on a GPU. The first capped run decides whether the budget numbers hold.
+1. **No native card.** The figures above are from a capped 32 GB B70. No native 12 GB or 16 GB card has run this yet.
 2. **Prompt reading** is chunk-major with a cold-expert stage; Xe Serve's layer-major super-chunks cut host-to-device traffic by
    31 % and the time by 22 % at 8.5K. Worth a follow-up once step 4 shows the real cost.
 3. **No disk tier.** Xe Serve reads experts that do not fit host RAM straight from NVMe (`--moe-host-gb`, O_DIRECT) so 16 GB RAM
    PCs work. B-Line needs the host RAM (about 45 GiB with the engram table resident, a 32 GB host with `XEN_PLE_RESIDENT=0`).
-4. **Drafter** now on (DFlash 2, `XEN_DRAFTER_MODEL`, `--drafter-feat-tap 1` in the launcher), not yet measured on a capped card: the
-   estimate is 160 tok/s (120-200) on the 16 GiB cap, 125 on the 11.8 cap, from the measured 112 tok/s plain run and the step time of
-   the full card; a drafted step verifies 8 rows, so it needs the union of their cold experts. `NODRAFT=1` turns it off. The MTP layer
+4. **Drafter** is on (DFlash 2, `XEN_DRAFTER_MODEL`, `--drafter-feat-tap 1` in the launcher); measured on the capped card: 210 tok/s (16 GiB cap) and 137 tok/s (11.8 cap) on the benchmark mix, against the earlier estimate of 160 and 125; a drafted step verifies 8 rows, so it needs the union of their cold experts. `NODRAFT=1` turns it off. The MTP layer
    (`XEN_MTP`, 0.42 GiB) is still untried.
 5. **10 GB (B570)** fits the budget at 32K context but has no preset of its own; the installer takes it with the 12 GB preset and a
    warning.

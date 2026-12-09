@@ -18,6 +18,25 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## rc4 (9 Dec 2026): picks from upstream Xenithium v0.1.0, tool-call fixes, small cards
+
+Picked from Niluthon's Xenithium `v0.1.0` (tag `b088533`) with `git cherry-pick -x`, original author and message kept; the
+upstream commit is named in each message. Not picked: the web console and Docker, upstream's own Qwen4 port, 128-row steps,
+the settings catalog (every catalog hunk was dropped or redone as an environment variable or flag).
+
+- Decode kernels sized to the card's thread slots, with the launch profile they need (`--launch-profile auto|b70|b65|b60|b50`, `XEN_LAUNCH_PROFILE`) and the Arc Pro B50 card row: `7bbed59`, `57c7a69`, `9e15572`, `59eb354`, `5dc4621`.
+  Same bits on a B70 by construction (a B70's profile is pinned by a compile-time check); the gain is on cards with fewer cores' slots, not on a B70.
+- Chat parser: `854dd06`, a tool call inside the thinking block ends the reasoning when the request has tools.
+- Robustness: row reader without readahead, retried reads and slow-gather logs (`2499685`), `--ple-dir` (`e7e98c5`, `eb54fe3`), SSE keep-alive comments while a
+  stream is silent (`ca048f1`, `--sse-keepalive-ms`, default 5000, `0` = off; comment lines only), deep-lookup crash fix (`6925105`).
+- Off by default here (upstream has them on): the decode attention on the fa body for long chains and wide trees (`f5b7491`, `6a6109e`; B-Line `XEN_ATTN_DEC_FA=1`,
+  re-implemented gates and test from `1587462` / `d5a3230`), deep lookup for copying requests (`4023042`; B-Line `XEN_LOOKUP_DEEP=1`).
+- Qwen4 prefill attention on integer XMX (`5f0152f` ... `422129d`, 11 commits), off by default: `XEN_QSA_PF_XMX=1|2|3`. On our two-card test mode 2 read 3-5 % slower
+  at 6K and 32K and its greedy text differs from the default (it is not bit-identical), so it stays off.
+- Ours: `tool_choice: "none"` renders no tools on Qwen4 and Qwen3.8 and the server logs a warning when a dropped call leaves the reply empty (reported in nxtlvlyt/b-line issue #10);
+  a `toolcall-set` host test; the Qwen4 and Qwen3.8 chat goldens run against upstream's checkpoint-encoder goldens (differences listed in the release notes);
+  12 GB / 16 GB small-card presets with the DFlash 2 drafter, `scripts/install.sh --small-cards`, `XEN_VRAM_CAP_GIB` ([docs/SMALLCARD.md](docs/SMALLCARD.md)).
+
 ## Rebase onto upstream Xenithium `ab8e45b8` (3 Dec 2026) and Qwen4 wiring
 
 Rebased the B-Line port onto Niluthon's Xenithium upstream `master` (`ab8e45b8`, 3 December 2026; 40 newer upstream

@@ -17,6 +17,19 @@ Template for a new entry:
 - Replaces: <the earlier number, or "nothing">
 ```
 
+## 2026-12-09: rc4, picks from upstream Xenithium v0.1.0, tool-call fixes, 12/16 GB cards
+
+- What changed: 25 commits from Niluthon's Xenithium v0.1.0 (list in [CHANGES.md](CHANGES.md)); `tool_choice: "none"` leaves the
+  tools out of the Qwen4 and Qwen3.8 prompt (reported in nxtlvlyt/b-line issue #10); a tool call written inside the thinking
+  block is returned when the request has tools; the 12 GB / 16 GB small-card presets with the DFlash 2 drafter.
+- Measured on: 4 x Arc Pro B70 (Qwen3.8) and 2 x B70 (Qwen4), 9 Dec 2026, rc3 and rc4 binaries back to back, one bench binary.
+- Result: Qwen3.8 4 cards, rc4 against rc3 within 2 % at 1, 4 and 16 users (normal and pure writing); Qwen4 2 cards, greedy answers
+  identical to rc3 on 8 of 8 short and 2 of 2 long prompts; tool calls and the `"none"` check pass on both models; the GPU gates
+  (test_gqa 502 checks, test_qsa 157) pass. Small cards, measured on a B70 capped to the class's memory: 16 GB class 152-270 tok/s,
+  12 GB class 101-140 tok/s for one user, answer quality 97.1 % (equal to the uncapped card).
+- Raw logs: not published.
+- Replaces: nothing. The rc3 Qwen3.8 one-user figures (247 / 310 tok/s) are confirmed, not replaced.
+
 ## 2026-12-06: rebased onto upstream Xenithium `ab8e45b8` + tester and stability fixes (#4, #5)
 
 - What changed: rebased B-Line's Qwen4-35B-A3B port onto Niluthon's Xenithium upstream `master` (`ab8e45b8`, 3 Dec
