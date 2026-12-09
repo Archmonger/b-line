@@ -156,6 +156,7 @@ from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
   message (`<|im_end|>`, `<think>`, ...) stays text and can no longer become a control token. Also for Jinja templates
   that add system turns after the effort turn. `xenithium-render-tokens --flat` shows the old behaviour.
 - `--effort-raise 0|1` / `XEN_EFFORT_RAISE` (default 0): `high` and an unset effort render as `xhigh`.
+- Opt-in "fast" preset (`"preset": "fast"` in a chat request, or `--preset-default fast` / `XEN_PRESET_DEFAULT`, default off): half the thinking budget plus a short-voice system prefix; never on tool turns or with the request's own system prompt unless `preset_with_system`. Voice text from github.com/JuliusBrussee/caveman (Apache-2.0, NOTICE). See `docs/fast-preset.md`; gate `fast-preset-host`.
 - Bake: `rtn`, `check-layout`, `synth` and `assemble --act-bits 16 --natives optional` take the expert shape and layer
   count from the source config; `assemble` copies `tokenizer-compat/`.
 - PLE table: `XEN_PLE_RESIDENT=1` copies the int8-row table into host RAM at load (`RowReader::make_resident`).

@@ -21,6 +21,13 @@ implementation https://github.com/liranringel/ddtree (MIT licensed). No code fro
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
 
+Caveman voice — the text the "fast" preset puts in front of a reply (include/xenithium/server/fast_voice.hpp,
+tests/data/fast_preset_voice.txt).
+The text is the body of the /caveman skill (skills/caveman/SKILL.md, front matter removed, otherwise unchanged) from
+https://github.com/JuliusBrussee/caveman, Copyright 2026 Julius Brussee, licensed under the Apache License, Version 2.0
+(see LICENSE and NOTICE in that repository). It is shipped here under that licence; the idea and the words are Julius
+Brussee's.
+
 Modifications (Apache License 2.0, section 4(b)).
 This branch is an unofficial, modified copy of Xenithium by Niluthon (https://github.com/Niluthon/Xenithium), based on
 upstream commit ab8e45b8573b8d1155edec48ec83b89f03974639 (3 December 2026). The modifications add Qwen4-35B-A3B

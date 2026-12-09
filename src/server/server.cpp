@@ -1487,11 +1487,22 @@ struct Server::Impl final : core::EventSink {
     bool& parallel_calls = p.parallel_calls;
     int& forced = p.forced;  // tool_choice 1 = a named function, 2 = required: the answer is the call(s) as JSON
     std::string& forced_name = p.forced_name;
+    Value fast_msgs;  // the messages with the fast preset's voice (messages points at it when fast_on)
+    bool fast_on = false;
     Value& tools_val = p.tools_val;  // the parser keeps a pointer to the schemas: moved into the Gen
     if (chat) {
       if (!chat_fmt) return send_error({400, "this model has no chat format; use /v1/completions"});
       const Value* messages = r.get("messages");
       if (!messages) return send_error({400, "messages is required", "BadRequestError", "messages"});
+      {  // the opt-in "fast" preset (fast_preset.hpp): the voice in front of the messages; the budget is halved below
+        bool want = false, asked = false;
+        std::string perr;
+        if (!request_preset(r, cfg.preset_default_fast, want, asked, perr)) return send_error({400, perr, "BadRequestError", "preset"});
+        if (fast_preset_applies(r, want, asked) && fast_preset_messages(*messages, fast_msgs)) {
+          fast_on = true;
+          messages = &fast_msgs;
+        }
+      }
       // request-level fields override chat_template_kwargs unless null / "auto" (except
       // enable_thinking, where an explicit chat_template_kwargs.enable_thinking wins over the
       // top-level boolean); a top-level reasoning_effort also sets enable_thinking = (effort != "none")
@@ -1745,6 +1756,8 @@ struct Server::Impl final : core::EventSink {
     // the request's reasoning-token budget (per-effort table; a request's own thinking_token_budget wins)
     if (chat && (cfg.thinking.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
       sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking);
+    if (fast_on && !(r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number()))
+      sp.thinking_budget = fast_preset_budget(sp.thinking_budget == -2 ? cfg.engine_thinking_budget : sp.thinking_budget, sp.thinking_budget);  // the fast preset: half the thinking budget (an own budget is kept)
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
