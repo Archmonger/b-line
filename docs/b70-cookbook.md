@@ -527,6 +527,15 @@ A tester's own numbers, from nxtlvlyt/b-line issue #12 (shared with their OK; th
 
 For a 32 GB host, see "Low-RAM hosts" in [install.md](install.md) (the same tester's settings).
 
+#### 2 x Arc Pro B65 on a 32 GB desktop (issue #11)
+
+A tester's own numbers from nxtlvlyt/b-line [issue #11](https://github.com/nxtlvlyt/b-line/issues/11) (dzbodula; shared with their OK). We did not repeat them.
+
+- **Host:** 2 x Arc Pro B65 (32 GB each) with a **180 W** power cap per card, in CPU slots at PCIe Gen5 x8 / x8; Ryzen 9 9950X, ASUS ProArt X870E-Creator, **32 GB** DDR5-6000 with a desktop session and browsers running; Ubuntu 26.04.1, kernel 7.0.0-44; runtime 26.44.40734.8 via `get-neo-26.44.sh`, Level Zero loader 1.34.0, icpx 2026.2.0. Built from `main` at `cef0952`; pre-baked int4 model `52ea655`, DFlash2 drafter `cb9d9b2`.
+- **Serving:** `serve-2card.sh` defaults (TP2, DFlash2, 16 slots, prompt-read switches, vision on) with the two low-RAM settings, `XEN_PLE_RESIDENT=0` and `XEN_PREFIX_CACHE_GIB=3` (the default 8 GiB of pinned prefix cache pushed about 0.5 GB of the desktop into swap; at 3 GiB there was none and no speed change). Load to serving about 15 s; all 10,240 experts hot; KV pool 3,406,016 tokens.
+- **Speed (`xenithium-bench run --suite standard`, 0 failed requests):** 373 tok/s for one user on the benchmark mix (code 358, math 523, prose 263); concurrency: 1 user 354 tok/s each, 4 users 188 each (677 total), 16 users 64.2 each, **931 tok/s total**. About 297 W for both cards. Prompt read about 7,300 to 7,900 tok/s from 2K to 128K tokens (128K first token 16.2 s).
+- **Quality:** 34/34.
+
 #### Arc Pro B60 (24 GB preset) and 2 x B70 on an x16 desktop (issue #6)
 
 A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvlyt/b-line/issues/6) (jds1-ai; shared with their OK; their labels). Their measurements and report were produced with AI assistance (Claude Code). We did not repeat them.
