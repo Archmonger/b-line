@@ -241,5 +241,21 @@ sizes, not RadixArk's file (that repository publishes no licence). The `dflash` 
   `XEN_W8_ONE_CARD=1` and the `qwen4-35b-a3b-w8` preset (vision off by default, as measured) instead of refusing it,
   and prints one speed note. Before this, both refused. The 4-bit paths are unchanged (the installer's dry-run output
   for 1-8 cards is byte-identical to before).
+  Safe updates (8 Dec 2026): `scripts/bline-ctl.sh update` - a transactional day-2 upgrade
+  (`git pull --ff-only`, or a release tarball whose sha256 is verified before extraction): it snapshots code, layout,
+  settings and engine binaries first, stages the new engine before stopping anything, swaps it in, runs the live smoke
+  test (one answered question plus a refused keyless request) and on any failure rolls code, engine binaries, layout
+  and the running stack back; exit codes 0/1/2/3/4 (docs/install.md, "Updating B-Line"); `--check`, `--dry-run`,
+  `--no-restart`, `--keep-backups`; a second update is refused with the running PID. Backups live under
+  `~/.local/share/bline/backups/`; the snapshot of the last successful update is never pruned.
+  `check-settings` (run quietly by `start`/`status`, never blocking) warns when a saved setting names a key this
+  version does not know or a model file's preset changed since it was saved; a commit bump alone is an info, never a
+  warning; `reset-settings` backs up first (sha256 manifest, `--restore` verifies and snapshots) and resets
+  `copies.env` and the preset-backed model files only - custom files, weights, the key and the layout are never
+  touched. `install.sh` writes `settings.meta` (so a fresh install starts clean) and `--uninstall` removes
+  `settings.meta` and `backups/`. New files: `scripts/bline_update_lib.py`, `scripts/bline_settings.py`,
+  `scripts/bline-update.py`; host-only tests: `tests/install/test-update-core.py`, `test-settings.py`,
+  `test-update-e2e.py` (fakes; the e2e also checks the API key never reaches an output, a log or a backup). No engine
+  code changed.
 - `proof/`: the one-card measurement with raw stream logs, a recompute script and the client that ran it.
 - `UPDATES.md`: dated log of later results.

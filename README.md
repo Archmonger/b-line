@@ -26,6 +26,9 @@ included here, no licence published yet). Qwen4-35B-A3B is Qwen's (Apache-2.0). 
 2 x Arc Pro B70 with Intel compute-runtime 26.44.
 
 - [docs/install.md](docs/install.md): `scripts/install.sh`, one command from a fresh box to a served model (1-8 cards).
+  Day-2: `scripts/bline-ctl.sh update` upgrades transactionally (stages the new engine first, smoke-tests it, rolls
+  code, engine binaries and the running stack back on any failure); `check-settings` / `reset-settings` handle the
+  saved settings. See docs/install.md, "Updating B-Line" and "Resetting saved settings".
 - [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits (the manual path).
 - [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
   acceptance, numbers with it on and off, its licence status and download.

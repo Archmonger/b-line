@@ -94,6 +94,13 @@ The presets' slots and prefill chunk: 16 slots on two and four cards (8 on Flint
 card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 2,048 on Qwen3.8-27B and Nanbeige. As for the
 model's file, your own `models/<id>.tp<N>.env` replaces the preset of the same name and is the only one written.
 
+The B-Line copies keep their own saved settings (`~/.local/share/bline/copies.env`, and the `models/<id>*.env` files
+the serve scripts rewrite at start). `scripts/bline-ctl.sh check-settings` warns when a saved setting names a key this
+version does not know, or a model file's preset changed since it was saved; `scripts/bline-ctl.sh reset-settings`
+backs those files up (sha256 manifest, restore with `--restore`) and resets `copies.env` and the preset-backed model
+files only. A custom file with no preset is never touched. Neither check is needed for the per-model files above,
+which `scripts/start-server.sh` reads at every start. See `docs/install.md`, "Resetting saved settings".
+
 - The setup key picks the file: `XEN_Q38_TP` for qwen38, `XEN_TP` for qwen35 / llama / flint. Its value comes from the
   environment, then the settings file, then the model's file, else `2`.
 - The model's file holds what all setups share: the "Model & network" settings (`XEN_MODEL`, `XEN_SERVED_NAME`,

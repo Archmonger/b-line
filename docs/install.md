@@ -232,6 +232,9 @@ scripts/bline-ctl.sh stop
 scripts/bline-ctl.sh start
 scripts/bline-ctl.sh logs [copy1|router|supervisor]
 scripts/bline-ctl.sh unit          # prints an optional systemd --user unit
+scripts/bline-ctl.sh update        # the transactional day-2 upgrade (below)
+scripts/bline-ctl.sh check-settings  # warn about saved settings that conflict (below)
+scripts/bline-ctl.sh reset-settings  # back up and reset the saved settings (below)
 ```
 
 `stop` sends SIGTERM and waits `BLINE_STOP_WAIT` seconds (default 30) before SIGKILL; with `BLINE_STOP_KILL=0` it never
@@ -259,10 +262,94 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
 
+## Updating B-Line (day-2 upgrades)
+
+`scripts/bline-ctl.sh update` upgrades an installed B-Line transactionally: either the stack runs
+the new version with a verified chat answer, or it runs the old version exactly as before.
+
+```bash
+scripts/bline-ctl.sh update                     # git: fetch, fast-forward, stage, swap, smoke test
+scripts/bline-ctl.sh update --check             # what would happen; changes nothing
+scripts/bline-ctl.sh update --dry-run           # the whole plan; changes nothing
+scripts/bline-ctl.sh update --yes               # no confirmation prompt (needed without a terminal)
+scripts/bline-ctl.sh update --from-tarball REL.tar --tarball-sha256=HEX
+scripts/bline-ctl.sh update --no-restart        # swap code + engine; do not touch the running servers
+scripts/bline-ctl.sh update --keep-backups 5    # keep the 5 newest backups (default 3)
+```
+
+The order is fixed: arguments, lock, free-disk check, repo-clean check, snapshot, apply, stage the
+new engine, swap, smoke test. A second `update` while one runs is refused with the running PID; a
+leftover lock file whose holder died is reclaimed. The snapshot
+(`~/.local/share/bline/backups/update-<UTC stamp>/`) holds the code, the layout, your settings and
+the engine binaries before anything changes; `backups/last-successful-update` names the snapshot a
+successful update ended with, and pruning never removes it. The tarball path verifies the sha256
+before extracting (required for a URL), refuses members with `..`, absolute paths, symlinks,
+hardlinks or device nodes, and swaps `scripts/` and `models/presets/` atomically.
+
+What the smoke test does: waits for every copy's (and the router's) `/health`, asks one question
+with the key from the key file (read into memory, never printed, never a command-line argument),
+checks the answer is not empty, and checks a keyless `/v1/models` is refused with 401.
+
+**Exit codes.**
+
+| code | meaning |
+|---|---|
+| 0 | updated and smoke-verified, or already up to date, or `--check` / `--dry-run` / `--no-restart` |
+| 1 | the update failed and rolled back cleanly (the old stack is healthy, or nothing was running) |
+| 2 | a preflight refusal (bad arguments, another update running, too little disk, uncommitted changes, a diverged history): nothing changed |
+| 3 | the update failed and rolled back, but the old stack did not come back healthy: the printed backup path and the manual steps |
+| 4 | the rollback itself hit errors: the printed backup path and the manual steps |
+
+**Rollback guarantees.** A failure while staging the engine never touches the running servers (the
+old code is rolled back and the staged copy removed; the same holds for `--no-restart`). A failure
+after the swap (a crash, a failed health wait, a failed smoke test) stops the new stack, restores
+code, engine binaries, layout and settings from the snapshot, starts the old stack again and
+verifies `/health`. `--no-restart` swaps code and engine binaries but leaves the running servers
+alone; run `scripts/bline-ctl.sh restart` to activate it.
+
+**Manual recovery** (exit 3 or 4): `scripts/bline-ctl.sh stop`, copy back what
+`backups/update-<stamp>/meta.json` lists (the folder holds the old code, layout, settings and
+engine binaries), then `scripts/bline-ctl.sh start`. The API key is never printed, logged or
+snapshotted; it stays in `~/.local/share/bline/api-key`.
+
+## Resetting saved settings
+
+`start` and `status` run a quiet check (`check-settings --quiet-ok`): it never blocks and never
+changes the exit status; when there is something to say, it says it.
+`scripts/bline-ctl.sh check-settings` shows the same report on demand (`--json` for machines).
+
+It warns (never errors) when:
+
+- a `XEN_*` key in `~/.local/share/bline/copies.env` or in a `models/*.env` file is not one this
+  version knows (the key and the file are named);
+- a model settings file exists whose preset changed since the settings were saved, or whose preset
+  hash was never recorded. A file with no preset of its own is custom: never touched, never warned.
+
+A plain commit difference with nothing conflicting is an info, not a warning, and a missing
+`settings.meta` (a first run after an upgrade) warns about nothing: it only says what it would do.
+
+`scripts/bline-ctl.sh reset-settings` fixes what the warnings name. It backs everything up first
+(`~/.local/share/bline/backups/settings-<UTC stamp>/`, with a sha256 manifest and an operations
+log, complete before any mutation), then resets `copies.env` (a commented template, mode 600) and
+the preset-backed `models/<id>*.env` files only. Custom model files, weights, the API key and the
+layout are never touched.
+
+```bash
+scripts/bline-ctl.sh reset-settings --dry-run   # what would be reset; changes nothing
+scripts/bline-ctl.sh reset-settings --yes       # back up, then reset (no confirmation prompt)
+scripts/bline-ctl.sh reset-settings --target copies   # only copies.env
+scripts/bline-ctl.sh reset-settings --restore ~/.local/share/bline/backups/settings-<stamp>
+```
+
+Without `--yes` it asks for confirmation; without a terminal that is a refusal (exit 2, re-run with
+`--yes`). `--restore` verifies the backup's sha256s before copying anything back, snapshots the
+current state first (so a wrong restore is undoable), and verifies every file after the copy.
+
 ## What it writes, what needs root
 
 Under `~/.local/share/bline` (`BLINE_HOME`, mode 700): `state`, `added.list`, `paths.conf`, `layout`, `api-key` (mode
-600, random, never printed), `copies.env`, `run/` (pid files), `logs/`, `spill/copyN/`, `experts/` (with several copies),
+600, random, never printed), `copies.env`, `settings.meta` (the commit and the preset hashes the settings checks compare
+against), `backups/` (the snapshots updates and settings resets keep), `run/` (pid files), `logs/`, `spill/copyN/`, `experts/` (with several copies),
 `clocks.saved` and `aspm.saved` (if you let it set the clocks). Outside it: `~/neo-26.44.40734.8`, `~/ze-loader-1.34.0`
 and its `.src` folder (if built), the repo's `build/`, the model folders, `models/qwen4-35b-a3b.env` in the repo (an own
 copy of yours is kept as `models/qwen4-35b-a3b.env.before-bline` first).
@@ -283,7 +370,7 @@ repository and the PPA.
 
 `scripts/install.sh --uninstall` stops the servers and removes only what `added.list` says the installer created (driver
 and loader folders, the build folder, models it downloaded or baked, also half-done ones, only with `--purge-models`, the
-repo's `models/*.env` it wrote, state, key, logs), puts back your own `models/qwen4-35b-a3b.env` (or `-w8.env`), and puts the card clocks
+repo's `models/*.env` it wrote, state, key, logs, `settings.meta`, `backups/`), puts back your own `models/qwen4-35b-a3b.env` (or `-w8.env`), and puts the card clocks
 and the PCIe power policy back. It does not remove apt packages and never touches model files you supplied with
 `--model-dir`. A `BLINE_HOME` without B-Line state is left alone. If a server does not stop (`BLINE_STOP_KILL=0`), it
 stops there and removes nothing, so `bline-ctl.sh` can still find and stop it. Try it with `--uninstall --dry-run` first.
@@ -301,4 +388,9 @@ restart of a killed copy, a new layout on a rerun, card numbers matched by PCI a
 `--share-host`, `--no-serve`, `--model-dir` folders never written, a server that does not stop, a conda oneAPI, and
 `--bits 8`: 1-card and 1+2-card layouts, the RAM check, download checks, fallback, disk, the served name, `--bits 4` the same as no flag) and
 `python3 -I tests/install/test-router.py` (the router against fake backends).
+The update machinery has its own host-only suites, all against fakes (a local bare git remote, a real `bline-ctl.sh`
+supervisor over fake serve scripts, failure hooks for every rollback trigger): `tests/install/test-update-core.py`
+(the primitives), `tests/install/test-settings.py` (staleness, reset, restore) and
+`tests/install/test-update-e2e.py` (the end-to-end update, rollback, preflight, lock and prune scenarios, including
+the check that the API key never reaches an output, a log or a backup).
 They run on any Linux host: no GPU, no downloads, no sudo.
