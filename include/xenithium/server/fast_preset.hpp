@@ -14,6 +14,7 @@
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <string>
 
 #include "xenithium/server/fast_voice.hpp"
@@ -46,14 +47,34 @@ inline bool request_preset(const json::Value &r, bool server_default_fast, bool 
   return false;
 }
 
+// The voice as the c379 DK arm sent it: the shipped text with the whitespace at both ends cut (the text file ends in a
+// newline; DK read it with .strip()). The chat template does not strip system content, so the newline changes the tokens.
+inline std::string fast_preset_voice() {
+  std::string v = fast_preset_voice_text();
+  size_t a = 0, b = v.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(v[a]))) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(v[b - 1]))) --b;
+  return v.substr(a, b - a);
+}
+
+// Every shape of a tool turn: tools / functions (non-empty list), any tool_choice / function_call the request sends
+// (other than null), a tool or function role message, assistant tool_calls / function_call, a tool_call_id, and
+// content parts of a tool type (tool_use, tool_result, ...).
 inline bool preset_is_tool_turn(const json::Value &r) {
-  if (const json::Value *t = r.get("tools"); t && t->is_array() && !t->arr.empty()) return true;
+  for (const char *k : {"tools", "functions"})
+    if (const json::Value *t = r.get(k); t && ((t->is_array() && !t->arr.empty()) || t->is_object())) return true;
+  for (const char *k : {"tool_choice", "function_call"})
+    if (const json::Value *t = r.get(k); t && !t->is_null()) return true;
   if (const json::Value *m = r.get("messages"); m && m->is_array())
     for (const json::Value &msg : m->arr) {
       if (!msg.is_object()) continue;
       if (const std::string *role = msg.get_string("role"); role && (*role == "tool" || *role == "function")) return true;
       if (const json::Value *tc = msg.get("tool_calls"); tc && tc->is_array() && !tc->arr.empty()) return true;
-      if (const json::Value *fc = msg.get("function_call"); fc && fc->is_object()) return true;
+      if (const json::Value *fc = msg.get("function_call"); fc && !fc->is_null()) return true;
+      if (const json::Value *id = msg.get("tool_call_id"); id && !id->is_null()) return true;
+      if (const json::Value *c = msg.get("content"); c && c->is_array())
+        for (const json::Value &part : c->arr)
+          if (const std::string *ty = part.is_object() ? part.get_string("type") : nullptr; ty && ty->find("tool") != std::string::npos) return true;
     }
   return false;
 }
@@ -80,7 +101,7 @@ inline bool fast_preset_applies(const json::Value &r, bool want, bool asked) {
 // system / developer message (preset_with_system). out = a copy; the request is not touched.
 inline bool fast_preset_messages(const json::Value &messages, json::Value &out) {
   if (!messages.is_array()) return false;
-  const std::string voice = fast_preset_voice_text();
+  const std::string voice = fast_preset_voice();
   out = json::Value::array();
   bool done = false;
   const bool starts_with_system = !messages.arr.empty() && messages.arr[0].is_object() && messages.arr[0].get_string("role") &&

@@ -4,6 +4,7 @@
 // (--preset-default / XEN_PRESET_DEFAULT). Every expectation is a rule of server/fast_preset.hpp.
 // The voice text is from github.com/JuliusBrussee/caveman (Apache-2.0); see NOTICE.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -54,7 +55,7 @@ int parse_line(const std::vector<const char *> &args, xenithium::serve::Options 
 
 int main() {
   std::printf("== fast-preset gate ==\n");
-  const std::string voice = sv::fast_preset_voice_text();
+  const std::string voice = sv::fast_preset_voice();
 
   // the shipped text
   expect(voice.find("Respond terse like smart caveman") != std::string::npos, "voice: the caveman text");
@@ -63,7 +64,13 @@ int main() {
     std::stringstream ss;
     ss << f.rdbuf();
     expect(f.good() || f.eof(), "voice: tests/data/fast_preset_voice.txt opens");
-    expect(ss.str() == voice, "voice: the embedded text equals tests/data/fast_preset_voice.txt byte for byte");
+    expect(ss.str() == sv::fast_preset_voice_text(), "voice: the embedded text equals tests/data/fast_preset_voice.txt byte for byte");
+    std::string want = ss.str();  // what the c379 DK arm sent: the file read and .strip()ed
+    while (!want.empty() && std::isspace(static_cast<unsigned char>(want.back()))) want.pop_back();
+    size_t a = 0;
+    while (a < want.size() && std::isspace(static_cast<unsigned char>(want[a]))) ++a;
+    expect(!ss.str().empty() && ss.str().back() == '\n' && voice == want.substr(a) && voice.back() != '\n',
+           "voice: the system message is the file stripped at both ends (c379 DK's exact text, no trailing newline)");
   }
   {
     std::ifstream n(std::string(XENITHIUM_SOURCE_DIR) + "/NOTICE");
@@ -96,6 +103,20 @@ int main() {
   expect(run(R"({"preset":"fast","messages":[{"role":"user","content":"x"},{"role":"assistant","content":null,"tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"r"}]})").state == 0,
          "a tool result / assistant tool call in the history: untouched");
   expect(run(R"({"messages":[{"role":"user","content":"x"},{"role":"tool","content":"r"}]})", true).state == 0, "server default fast, tool message: untouched");
+
+  // more tool shapes (c383: the live check saw random tool-call ids and the host gate did not cover every shape)
+  const std::string um = R"("messages":[{"role":"user","content":"hi"}])";
+  expect(run(R"({"preset":"fast","tool_choice":"auto",)" + um + "}").state == 0, "tool_choice alone: untouched");
+  expect(run(R"({"preset":"fast","tool_choice":{"type":"function","function":{"name":"f"}},)" + um + "}").state == 0, "tool_choice object: untouched");
+  expect(run(R"({"preset":"fast","functions":[{"name":"f"}],)" + um + "}").state == 0, "legacy functions: untouched");
+  expect(run(R"({"preset":"fast","function_call":"auto",)" + um + "}").state == 0, "legacy function_call: untouched");
+  expect(run(R"({"preset":"fast","tool_choice":null,)" + um + "}").state == 1, "tool_choice null is not a tool turn");
+  expect(run(R"({"preset":"fast","messages":[{"role":"user","content":"x"},{"role":"function","name":"f","content":"r"}]})").state == 0, "function-role message: untouched");
+  expect(run(R"({"preset":"fast","messages":[{"role":"user","content":"x"},{"role":"assistant","function_call":{"name":"f","arguments":"{}"}}]})").state == 0, "assistant function_call: untouched");
+  expect(run(R"({"preset":"fast","messages":[{"role":"user","content":"x"},{"role":"user","tool_call_id":"c1","content":"r"}]})").state == 0, "tool_call_id: untouched");
+  expect(run(R"({"preset":"fast","messages":[{"role":"user","content":[{"type":"tool_result","content":"r"}]}]})").state == 0, "tool_result content part: untouched");
+  expect(run(R"({"preset":"fast","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]})").state == 1, "a text content part is not a tool turn");
+  expect(run(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}]})", true).state == 0, "server default fast + tools: untouched");
 
   // the request's own system prompt
   expect(run(R"({"preset":"fast","messages":[{"role":"system","content":"Be nice."},{"role":"user","content":"hi"}]})").state == 0, "own system prompt: untouched");
