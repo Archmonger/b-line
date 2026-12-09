@@ -16,6 +16,10 @@ Exit codes:
   3  checked cards span multiple PCIe root complexes (cross-RC: recommend XEN_P2P_MODE=host or moving cards)
   4  topology unknown for at least one checked card (recommend XEN_P2P_MODE=host unless verified)
   2  bad arguments
+
+Link warnings (never change the exit code): a x16 card (B70, B65) whose slot runs at x8 or narrower (a bifurcated x8/x8
+slot, a riser, a chipset slot) or that hangs off the chipset, which explains slow tensor parallel across cards and
+slow loads. `--warn-only` prints just those warnings (nothing when all is well) and always exits 0; start-server.sh uses it.
 """
 import argparse
 import json
@@ -28,7 +32,8 @@ import sys
 BDF_RE = re.compile(r"^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 SHORT_BDF_RE = re.compile(r"^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 RC_RE = re.compile(r"^pci[0-9a-f]{4,8}:[0-9a-f]{2}$")
-TARGET_DEVS = {"e223": "Arc Pro B70", "e222": "Arc Pro B65"}
+TARGET_DEVS = {"e223": "Arc Pro B70", "e222": "Arc Pro B65", "e211": "Arc Pro B60"}
+X16_DEVS = {"e223", "e222"}  # x16 cards: a slot narrower than x16 costs them; the B60 (e211) is an x8 card
 
 
 def norm_bdf(raw):
@@ -192,6 +197,48 @@ def get_lspci_text(lspci_file, lspci_cmd):
         return ""
 
 
+def read_int(path):
+    t = read_text(path)
+    return int(t) if t.isdigit() else None
+
+
+def link_findings(bdf, rec, sysfs_root):
+    """The slot link of one card and what is wrong with it.
+
+    The slot link is the one at the host's root port (bridges[0]): the card reports its own internal link behind its own
+    PCIe switch (often x1 2.5 GT/s), which says nothing about the slot. A card lowers its link when idle, so the width
+    that counts is the root port's maximum (what the slot is wired or bifurcated for), not its width at this moment.
+    """
+    dev_dir = os.path.join(sysfs_root, "bus", "pci", "devices")
+    dev = read_text(os.path.join(dev_dir, bdf, "device")).lower().removeprefix("0x")
+    out = {"slot_width": None, "slot_max_width": None, "bridges": 0, "chipset": False, "warnings": []}
+    if not rec or rec.get("source") != "sysfs" or not rec.get("bridges"):
+        return out
+    rp = rec["bridges"][0]
+    cur = read_int(os.path.join(dev_dir, rp, "current_link_width"))
+    mx = read_int(os.path.join(dev_dir, rp, "max_link_width"))
+    out["slot_width"], out["slot_max_width"], out["bridges"] = cur, mx, len(rec["bridges"])
+    width = mx if mx is not None else cur
+    # chipset: an Intel PCH root port (bus 00, device 1b-1f), or more bridges between the root port and the card than the
+    # card's own two (root port + the card's internal switch pair = 3): an extra switch such as an AMD chipset's
+    m = re.match(r"^[0-9a-f]{4,8}:([0-9a-f]{2}):([0-9a-f]{2})\.[0-7]$", rp)
+    pch = bool(m) and m.group(1) == "00" and 0x1B <= int(m.group(2), 16) <= 0x1F and \
+        read_text(os.path.join(dev_dir, rp, "vendor")).lower() == "0x8086"
+    deep = len(rec["bridges"]) >= 4
+    out["chipset"] = pch or deep
+    if out["chipset"]:
+        why = "an Intel chipset (PCH) root port" if pch else f"{len(rec['bridges'])} bridges between its root port and the card (an extra switch, usually the chipset)"
+        out["warnings"].append(f"{bdf}: the card hangs off the chipset or an extra switch ({why}). Its traffic shares the chipset's link to the CPU "
+                               "(usually x4) with every other device on it: loads and tensor-parallel traffic between cards are slow. Use a slot wired to the CPU.")
+    if dev in X16_DEVS and width is not None and width < 16:
+        out["warnings"].append(f"{bdf}: the slot is x{width}, a x16 card (Arc Pro {TARGET_DEVS[dev][-3:]}) gets half or less of its bandwidth "
+                               f"({'a bifurcated x8/x8 slot, a riser, or a chipset slot' if width >= 8 else 'a narrow slot'}). One card is fine; tensor-parallel across cards and model loads "
+                               "run slower. Put the cards in x16 slots on separate CPU root ports if the board allows.")
+    elif dev not in X16_DEVS and width is not None and width < 8:
+        out["warnings"].append(f"{bdf}: the slot is x{width}; loads and multi-card traffic are slow.")
+    return out
+
+
 def classify_link(a, b):
     if not a or not b:
         return "unknown"
@@ -221,6 +268,7 @@ def main():
     ap.add_argument("--lspci-cmd", default=os.environ.get("BLINE_LSPCI_CMD", ""), help="override command for lspci -Dtv")
     ap.add_argument("--no-lspci", action="store_true", help="do not fall back to lspci -Dtv")
     ap.add_argument("--json", action="store_true", help="print JSON summary")
+    ap.add_argument("--warn-only", action="store_true", help="print only the link warnings (nothing when all is well); exit 0")
     args = ap.parse_args()
 
     if args.pci:
@@ -278,6 +326,16 @@ def main():
                 "source": "none",
             })
 
+    links = {c: link_findings(c, info.get(c), args.sysfs) for c in cards}
+    link_warnings = [w for c in cards for w in links[c]["warnings"]]
+    for row in card_rows:
+        lk = links[row["bdf"]]
+        row["slot_width"], row["slot_max_width"], row["chipset"] = lk["slot_width"], lk["slot_max_width"], lk["chipset"]
+    if args.warn_only:
+        for w in link_warnings:
+            print("warning: PCIe link: " + w)
+        return 0
+
     pairs = []
     shared_switch_pairs = 0
     same_rc_pairs = 0
@@ -329,6 +387,7 @@ def main():
         "status": status,
         "recommended_p2p_mode": rec_p2p,
         "same_rc_quad": same_rc_quad,
+        "link_warnings": link_warnings,
         "counts": {
             "cards": len(cards),
             "root_complexes": len(by_rc),
@@ -348,7 +407,10 @@ def main():
             return 0
         for r in card_rows:
             rp = f"  root-port {r['root_port']}" if r["root_port"] else ""
-            print(f"  {r['bdf']}  root-complex {r['root_complex']}{rp}  (via {r['source']})")
+            sw = f"  slot x{r['slot_max_width'] or r['slot_width']}" if (r.get("slot_max_width") or r.get("slot_width")) else ""
+            print(f"  {r['bdf']}  root-complex {r['root_complex']}{rp}{sw}  (via {r['source']})")
+        for w in link_warnings:
+            print("warning: PCIe link: " + w)
         print(f"summary: status={status}  root_complexes={len(by_rc)}  recommended XEN_P2P_MODE={rec_p2p}")
         if status == "cross-root-complex":
             print("warning: cards span multiple PCIe root complexes; direct P2P can trigger EPYC Data Fabric sync floods / PCIe CTO resets.")

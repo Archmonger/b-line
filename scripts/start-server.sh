@@ -96,6 +96,12 @@ if [[ "${XEN_UNCOMPRESSED:-}" == all && "${XEN_UNCOMPRESSED_ALL_OLD_KERNEL:-}" !
   fi
   unset _kr
 fi
+# PCIe link check (warning only): a x16 card in a x8 or narrower slot, or a card behind the chipset, explains slow
+# tensor parallel (docs/qwen38.md "PCIe link check"). Reads sysfs, touches nothing, never stops the start.
+# XEN_TOPO_CHECK=0 turns it off.
+if [[ "${XEN_TOPO_CHECK:-1}" != 0 ]] && command -v python3 >/dev/null 2>&1 && [[ -f "$(dirname "$0")/b70/check-pcie-topo.py" ]]; then
+  timeout 10 python3 -I "$(dirname "$0")/b70/check-pcie-topo.py" --warn-only --no-lspci 2>/dev/null | sed 's/^/start-server: /' >&2 || true
+fi
 # XEN_P2P_MODE / XEN_SPIN_BACKOFF (docs/transport.md, docs/server-env.md): refuse bad values up front
 case "${XEN_P2P_MODE:-}" in
   ""|peer|host|topo) ;;
