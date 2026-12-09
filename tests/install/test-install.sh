@@ -874,6 +874,25 @@ chk "1x Arc A770 (Alchemist): named as not supported, never used, even with --sm
 EXTRA_B60=1 CARD_DEV_ID=0xe20b machine scmix 1
 inst --dry-run --small-cards --port $BP
 chk "a B580 beside a 24 GB B60 (--small-cards): refused, the mix named" bash -c "[ $RC != 0 ] && grep -q '10-16 GB cards and 24-32 GB cards are both selected' <<<\"\$1\"" _ "$OUT"
+echo "== kernel < 7.2 guard for XEN_UNCOMPRESSED=all (bodogfoo, issue #15)"
+machine kguard 1
+KERNEL=7.0.0-34-generic XEN_UNCOMPRESSED=all inst --dry-run --port $BP
+chk "installer: kernel 7.0 + XEN_UNCOMPRESSED=all: warns about UR_RESULT_ERROR_DEVICE_LOST" bash -c "grep -q 'XEN_UNCOMPRESSED=all is set and the kernel is 7.0.0-34-generic' <<<\"\$1\" && grep -q 'UR_RESULT_ERROR_DEVICE_LOST' <<<\"\$1\"" _ "$OUT"
+KERNEL=7.0.0-34-generic inst --dry-run --port $BP
+chk "installer: kernel 7.0 without XEN_UNCOMPRESSED: no warning" bash -c "! grep -q 'XEN_UNCOMPRESSED' <<<\"\$1\"" _ "$OUT"
+KERNEL=7.3.7 XEN_UNCOMPRESSED=all inst --dry-run --port $BP
+chk "installer: kernel 7.3 + XEN_UNCOMPRESSED=all: no warning" bash -c "! grep -q 'XEN_UNCOMPRESSED' <<<\"\$1\"" _ "$OUT"
+KERNEL=7.0.0-34-generic XEN_UNCOMPRESSED=all XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 inst --dry-run --port $BP
+chk "installer: override XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1: no warning" bash -c "! grep -q 'XEN_UNCOMPRESSED' <<<\"\$1\"" _ "$OUT"
+ss() { env -i PATH="$PATH" HOME="$D/home" SERVE_DRY_RUN=1 XEN_MODEL=/tmp "$@" bash "$REPO/scripts/start-server.sh" 2>&1; }
+SO=$(ss XEN_UNCOMPRESSED=all BLINE_KERNEL=7.0.0-34-generic)
+chk "start-server.sh: kernel 7.0 + all: warns and falls back to peer" bash -c "grep -q 'WARNING: XEN_UNCOMPRESSED=all on kernel 7.0.0-34-generic' <<<\"\$1\" && grep -q 'using peer instead' <<<\"\$1\"" _ "$SO"
+SO=$(ss XEN_UNCOMPRESSED=all BLINE_KERNEL=7.2.15-1)
+chk "start-server.sh: kernel 7.2 + all: no warning" bash -c "! grep -q 'WARNING' <<<\"\$1\"" _ "$SO"
+SO=$(ss XEN_UNCOMPRESSED=all XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 BLINE_KERNEL=7.0.0-34-generic)
+chk "start-server.sh: override keeps all on kernel 7.0 (no warning)" bash -c "! grep -q 'WARNING' <<<\"\$1\"" _ "$SO"
+SO=$(ss XEN_UNCOMPRESSED=peer BLINE_KERNEL=7.0.0-34-generic)
+chk "start-server.sh: peer (the default) on kernel 7.0: no warning" bash -c "! grep -q 'WARNING' <<<\"\$1\"" _ "$SO"
 echo
 echo "$PASS passed, $FAIL failed"
 [ $FAIL = 0 ]

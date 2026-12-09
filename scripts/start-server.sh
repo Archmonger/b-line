@@ -86,6 +86,16 @@ case "${XEN_UNCOMPRESSED:-}" in
   ""|peer|all|none) ;;
   *) echo "start-server: XEN_UNCOMPRESSED=${XEN_UNCOMPRESSED}: use peer (the default, also when empty), all or none" >&2; exit 1 ;;
 esac
+# XEN_UNCOMPRESSED=all on Linux < 7.2 ends in UR_RESULT_ERROR_DEVICE_LOST (bodogfoo's measurement on 7.0.0-34, issue #15):
+# warn and use the default (peer) instead; XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 keeps `all` (the engine has the same guard)
+if [[ "${XEN_UNCOMPRESSED:-}" == all && "${XEN_UNCOMPRESSED_ALL_OLD_KERNEL:-}" != 1 ]]; then
+  _kr=${BLINE_KERNEL:-$(uname -r)}
+  if [[ "$_kr" =~ ^([0-9]+)\.([0-9]+) ]] && (( BASH_REMATCH[1] < 7 || (BASH_REMATCH[1] == 7 && BASH_REMATCH[2] < 2) )); then
+    echo "start-server: WARNING: XEN_UNCOMPRESSED=all on kernel $_kr (older than 7.2) causes UR_RESULT_ERROR_DEVICE_LOST on these cards; using peer instead. Set XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 to keep all." >&2
+    export XEN_UNCOMPRESSED=peer
+  fi
+  unset _kr
+fi
 # XEN_P2P_MODE / XEN_SPIN_BACKOFF (docs/transport.md, docs/server-env.md): refuse bad values up front
 case "${XEN_P2P_MODE:-}" in
   ""|peer|host|topo) ;;

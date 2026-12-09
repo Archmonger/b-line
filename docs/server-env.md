@@ -22,7 +22,7 @@ the script are appended to the server's command line, so a flag passed by hand w
   containers that map no card do not, nor this project's own (label `org.xenithium`). `XEN_OTHER_CONTAINERS_OK=1`
   skips that check (`scripts/container-check.sh`). The launcher's own check (`r`) still counts every running Docker
   container except this project's; with other containers running, start with `scripts/start-server.sh` instead.
-- `XEN_UNCOMPRESSED` other than `peer`, `all`, `none` or empty is refused before launch.
+- `XEN_UNCOMPRESSED` other than `peer`, `all`, `none` or empty is refused before launch. `all` on a Linux kernel older than 7.2 ends in `UR_RESULT_ERROR_DEVICE_LOST` (bodogfoo, issue #15): `start-server.sh` and the engine warn and use `peer` instead; `XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1` keeps `all`.
 - `XEN_P2P_MODE` other than `peer`, `host`, `topo` or empty, `XEN_SPIN_BACKOFF` other than an integer `0..1000000` or empty, `XEN_PF_DFLASH_CTX` other than `0..3` or empty, `XEN_PF_LANES_MAX` other than `0..4` or empty, `XEN_PF_COALESCE_MS` other than an integer `0..2000` or empty, `XEN_PF_COALESCE_MIN` other than an integer `2..16` or empty, `XEN_PLE_RESIDENT` other than `0`, `off`, `1`, `on` or empty, and `XEN_P2P_TOPO_RC` / `XEN_HOST_SMALL_MAIL` / `XEN_HOST_PLE_OVERLAP` / `XEN_HOST_FLAG_WAIT` / `XEN_HOST_BATCH_COPY` / `XEN_VERIFY_FETCH` / `XEN_STEP_TIMERS` / `XEN_PLE_MLOCK` / `XEN_QWEN38_PF_FUSED_OWNER` other than `0`, `1` or empty, are refused before launch.
 - `MODELS_DIR=<folder>` is what `scripts/download-model.sh` downloads into: it wins over an exported
   `XEN_MODELS_DIR` and over the `~/models` default. The helper reads no settings file, so a folder set in

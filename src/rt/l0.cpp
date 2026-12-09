@@ -4,6 +4,7 @@
 #include <level_zero/zes_api.h>
 
 #include "xenithium/rt/card.hpp"
+#include "xenithium/rt/kernel_guard.hpp"
 
 #include <mutex>
 
@@ -13,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+
+#include <sys/utsname.h>
 
 namespace xenithium::l0 {
 namespace {
@@ -213,6 +216,17 @@ Uncompressed uncompressed_policy() {
     const std::string s = v ? v : "";
     if (s.empty() || s == "peer") return Uncompressed::Peer;
     if (s != "all" && s != "none") throw std::invalid_argument("XEN_UNCOMPRESSED=" + s + ": peer (the default), all or none");
+    if (s == "all") {
+      // bodogfoo's guard (issue #15, ced688b): `all` on Linux < 7.2 ends in UR_RESULT_ERROR_DEVICE_LOST
+      struct utsname u {};
+      if (::uname(&u) == 0 && !uncompressed_all_allowed(u.release, std::getenv("XEN_UNCOMPRESSED_ALL_OLD_KERNEL"))) {
+        std::fprintf(stderr,
+                     "l0: warning: XEN_UNCOMPRESSED=all on kernel %s (older than 7.2) causes UR_RESULT_ERROR_DEVICE_LOST; using peer instead "
+                     "(XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 keeps all)\n",
+                     u.release);
+        return Uncompressed::Peer;
+      }
+    }
     std::fprintf(stderr, "l0: XEN_UNCOMPRESSED=%s: %s\n", s.c_str(),
                  s == "all" ? "every device allocation asks for uncompressed memory"
                             : "no allocation asks for uncompressed memory, the peer mailboxes included");

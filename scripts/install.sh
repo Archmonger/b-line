@@ -654,6 +654,10 @@ KERNEL=${BLINE_KERNEL:-$(uname -r)}
 kmaj=${KERNEL%%.*}; krest=${KERNEL#*.}; kmin=${krest%%[^0-9]*}
 if [ "$kmaj" -ge 7 ] 2>/dev/null; then ok "kernel $KERNEL"
 else die "kernel $KERNEL is too old: Arc Pro B70 / B65 / B60 need the xe driver of Linux 7.0 or newer (Ubuntu 26.04 ships 7.0). Update the kernel and run again."; fi
+# bodogfoo's finding (issue #15): XEN_UNCOMPRESSED=all on Linux < 7.2 ends in UR_RESULT_ERROR_DEVICE_LOST
+if [ "${XEN_UNCOMPRESSED:-}" = all ] && [ "${XEN_UNCOMPRESSED_ALL_OLD_KERNEL:-}" != 1 ] && [ "$kmaj" = 7 ] && [ "${kmin:-0}" -lt 2 ] 2>/dev/null; then
+  warn "XEN_UNCOMPRESSED=all is set and the kernel is $KERNEL (older than 7.2): that ends in UR_RESULT_ERROR_DEVICE_LOST. The server falls back to the default (peer) and says so; unset it, or set XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 to keep it."
+fi
 # cards
 detect_cards
 NC=${#CARD_ADDR[@]}
