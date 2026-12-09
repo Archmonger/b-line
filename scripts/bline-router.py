@@ -26,7 +26,8 @@
 # GET /router/status (key needed): the copies' state as JSON.
 # GET /ui and /ui/ (no key): the dashboard shell from --ui-path, with the UI security headers.
 # GET /ui/api/status (key needed): the section 2.4 status JSON, built by bline_ui_lib.py.
-# --no-ui turns both off; without scripts/bline_ui_lib.py next to this script they do not exist.
+# GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
+# --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
 import argparse
 import hashlib
 import hmac
@@ -48,6 +49,7 @@ DROP_RESP = HOP | {"content-length", "date", "server"}  # send_response() writes
 MAX_BODY = 256 * 1024 * 1024
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(HERE)   # the repo root: the model picker CLI and its catalog live under <repo>/scripts
 
 
 def load_ui_lib():
@@ -266,6 +268,18 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_models(self, t0):
+            # The picker's verdicts for this machine. build_models_payload whitelists what is safe to serve
+            # (no absolute path beyond the $MODELS_DIR basename, no key, no key file path); when the picker
+            # is not installed the 503 says so, and only the exception type is logged, never its message.
+            try:
+                payload = UI.build_models_payload(REPO_DIR, args.sysfs)
+            except Exception as e:
+                sys.stderr.write("bline-router: /ui/api/models failed: %s\n" % type(e).__name__)
+                return self._err(503, "the model picker is not available on this machine", "server_error")
+            self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_HEAD(self): self._handle()
@@ -296,13 +310,13 @@ def make_handler(pool, key, args, tracker=None):
                 return self._log(200 if up else 503, None, t0)
             if self.command == "OPTIONS" and not path.startswith("/v1/"):
                 return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
-            if path in ("/ui", "/ui/", "/ui/api/status") and ui_on and self.command in ("GET", "HEAD"):
-                if path == "/ui/api/status":
-                    if not self._authorized():   # the payload names the key's path, never its content
-                        self._err(401, "invalid or missing API key", "authentication_error",
+            if path in ("/ui", "/ui/", "/ui/api/status", "/ui/api/models") and ui_on and self.command in ("GET", "HEAD"):
+                if path == "/ui/api/status" or path == "/ui/api/models":
+                    if not self._authorized():   # both JSON payloads stay behind the key (status names the
+                        self._err(401, "invalid or missing API key", "authentication_error",   # key's path, models none)
                                   {"WWW-Authenticate": "Bearer"})
                         return self._log(401, None, t0)
-                    return self._serve_status(t0)
+                    return (self._serve_status if path == "/ui/api/status" else self._serve_models)(t0)
                 return self._serve_ui(t0)        # before the key check: the shell itself holds no secrets
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
@@ -466,7 +480,7 @@ def main():
                     help="key file path shown by /ui/api/status (the path only, never its content); default --key-file")
     ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
     ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and /ui/api/status")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file
