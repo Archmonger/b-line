@@ -1,0 +1,1427 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<title>B-Line &middot; Local Chat &amp; Status</title>
+
+<!-- Self-contained: markup, styles and behaviour all live in this one document. There are
+     no external resource references of any kind; it talks only to the local B-Line
+     endpoint on loopback. -->
+
+<script>
+/* Part 1 - theme bootstrap. Runs before first paint so there is no flash.
+   The ONLY persisted preference is the theme; the API key is never persisted here. */
+(function () {
+  "use strict";
+  var t = null;
+  try { t = localStorage.getItem("bline_theme"); } catch (err) { t = null; }
+  if (t !== "light" && t !== "dark") {
+    t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
+  }
+  document.documentElement.setAttribute("data-theme", t);
+})();
+</script>
+
+<style>
+/* ============================ Part 1 - shell, themes ============================ */
+/* Dark is the default palette; the OS preference flips it to light; an explicit
+   data-theme attribute (set by the toggle) always wins over the media query. */
+:root {
+  --bg: #0d1117;
+  --panel: #161b22;
+  --panel-2: #1b2230;
+  --line: #2b3441;
+  --line-soft: #212936;
+  --text: #e8edf4;
+  --dim: #9db0c2;
+  --faint: #6e8093;
+  --accent: #4c9ff5;
+  --accent-ink: #07101d;
+  --ok: #3fb950;
+  --warn: #e3a008;
+  --bad: #f2585b;
+  --bar-bg: #232b37;
+  --bar-fill: #3d7dfc;
+  --chip: #1f2733;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .45);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --radius: 10px;
+  --pad: 14px;
+  --gap: 12px;
+  --tap: 40px;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg: #f4f6f9;
+    --panel: #ffffff;
+    --panel-2: #eef1f6;
+    --line: #d3dae3;
+    --line-soft: #e2e7ee;
+    --text: #16202b;
+    --dim: #5a6b7c;
+    --faint: #8496a8;
+    --accent: #155fd6;
+    --accent-ink: #ffffff;
+    --ok: #1a7f37;
+    --warn: #9a6700;
+    --bad: #c62828;
+    --bar-bg: #dfe4ec;
+    --bar-fill: #155fd6;
+    --chip: #e8ecf3;
+    --shadow: 0 1px 2px rgba(16, 32, 43, .12);
+  }
+}
+[data-theme="light"] {
+  --bg: #f4f6f9;
+  --panel: #ffffff;
+  --panel-2: #eef1f6;
+  --line: #d3dae3;
+  --line-soft: #e2e7ee;
+  --text: #16202b;
+  --dim: #5a6b7c;
+  --faint: #8496a8;
+  --accent: #155fd6;
+  --accent-ink: #ffffff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --bad: #c62828;
+  --bar-bg: #dfe4ec;
+  --bar-fill: #155fd6;
+  --chip: #e8ecf3;
+  --shadow: 0 1px 2px rgba(16, 32, 43, .12);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.5;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---- header ---- */
+.app-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap);
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.brand { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.brand-name { font-weight: 700; letter-spacing: .2px; font-size: 17px; }
+.brand-sub { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.header-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.health { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--dim); }
+.health-dot {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--faint);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--panel) 70%, transparent);
+  flex: none;
+}
+.health-dot.ok { background: var(--ok); }
+.health-dot.bad { background: var(--bad); }
+.health-dot.warn { background: var(--warn); }
+
+/* ---- buttons ---- */
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 13px;
+  min-height: var(--tap);
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+button.ghost { background: transparent; }
+button.tiny { min-height: 28px; padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+button.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+
+/* ---- layout ---- */
+main { flex: 1 1 auto; width: 100%; max-width: 1080px; margin: 0 auto; padding: 16px; }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--pad);
+  box-shadow: var(--shadow);
+}
+h2 { font-size: 15px; margin: 0 0 10px; letter-spacing: .3px; text-transform: uppercase; color: var(--dim); }
+h3 { font-size: 14px; margin: 0 0 6px; }
+p { margin: 0 0 10px; }
+.muted { color: var(--dim); }
+.faint { color: var(--faint); }
+code, pre, .mono { font-family: var(--mono); }
+code { background: var(--chip); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+[hidden] { display: none !important; }
+
+/* ---- auth gate ---- */
+.gate { max-width: 520px; margin: 40px auto; }
+.gate h2 { text-transform: none; font-size: 19px; color: var(--text); }
+.gate .field { display: flex; gap: 8px; align-items: stretch; }
+input[type="password"], input[type="text"], select, textarea {
+  font: inherit;
+  font-size: 16px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 11px;
+  width: 100%;
+  min-height: var(--tap);
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.gate-note { font-size: 13px; color: var(--dim); }
+.msg-line { font-size: 13.5px; min-height: 20px; margin-top: 10px; }
+.msg-line.bad { color: var(--bad); }
+.msg-line.ok { color: var(--ok); }
+.msg-line.warn { color: var(--warn); }
+
+/* ---- tabs ---- */
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+.tabs button { background: transparent; }
+.tabs button[aria-selected="true"] {
+  background: var(--panel);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ---- chat ---- */
+.chat-wrap { display: flex; flex-direction: column; gap: var(--gap); }
+.chat-log { display: flex; flex-direction: column; gap: 10px; min-height: 120px; }
+.msg { border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 11px 13px; background: var(--panel); }
+.msg.user { background: var(--panel-2); }
+.msg-role { font-size: 11.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); margin-bottom: 5px; }
+.msg-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14.5px; }
+.msg-tools { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+details.reasoning {
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  background: color-mix(in srgb, var(--panel-2) 60%, transparent);
+}
+details.reasoning > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--dim);
+  font-family: var(--mono);
+}
+details.reasoning .reason-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--dim);
+  margin: 8px 0 2px;
+  max-height: 320px;
+  overflow: auto;
+}
+.turn-stats { font-size: 12px; color: var(--faint); font-family: var(--mono); }
+.composer { display: flex; flex-direction: column; gap: 8px; }
+.composer textarea { min-height: 76px; resize: vertical; }
+.composer-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.composer-row textarea { flex: 1 1 260px; }
+.opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
+.opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
+.opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.caret { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .caret { animation: none; } }
+
+/* ---- status dashboard ---- */
+.card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--gap); }
+.stat { display: flex; flex-direction: column; gap: 4px; }
+.stat .k { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); }
+.stat .v { font-size: 21px; font-weight: 650; font-family: var(--mono); }
+.stat .u { font-size: 12px; color: var(--dim); }
+.copy-card { display: flex; flex-direction: column; gap: 8px; }
+.copy-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.badge {
+  font-size: 11px; font-family: var(--mono); text-transform: uppercase; letter-spacing: .5px;
+  border-radius: 999px; padding: 2px 9px; border: 1px solid var(--line); color: var(--dim); background: var(--chip);
+}
+.badge.up { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.badge.down { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+.kvbar { height: 8px; border-radius: 999px; background: var(--bar-bg); overflow: hidden; }
+.kvbar > span { display: block; height: 100%; background: var(--bar-fill); border-radius: 999px; transition: width .3s ease; }
+.kvbar > span.hot { background: var(--warn); }
+.kvbar > span.full { background: var(--bad); }
+.kv-text { font-size: 11.5px; color: var(--faint); font-family: var(--mono); }
+.err-line { font-size: 12.5px; color: var(--bad); font-family: var(--mono); overflow-wrap: anywhere; }
+.section-space { margin-top: 18px; }
+table.models { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+table.models th, table.models td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); }
+table.models th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; }
+
+/* ---- client setup ---- */
+.setup-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.setup-meta .k { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); }
+.setup-meta .v { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+.snippet { margin-top: 14px; }
+.snippet-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.snippet-head h3 { flex: 1 1 auto; }
+pre.snippet-body {
+  margin: 0;
+  padding: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+/* ---- footer ---- */
+.app-footer {
+  padding: 14px 16px 20px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--faint);
+  border-top: 1px solid var(--line-soft);
+}
+
+/* ---- responsive: stacked header, larger tap targets ---- */
+@media (max-width: 768px) {
+  :root { --pad: 12px; --gap: 10px; --tap: 44px; }
+  .app-header { flex-direction: column; align-items: stretch; gap: 8px; }
+  .brand { justify-content: center; }
+  .header-right { margin-left: 0; justify-content: center; }
+  main { padding: 12px; }
+  .tabs { justify-content: flex-start; overflow-x: auto; }
+  .tabs button { flex: 1 0 auto; min-height: 44px; }
+  button { min-height: 44px; }
+  /* button.tiny / .opts select outrank the bare `button` rule above, so they
+     need their own >=44px override or touch targets stay 28-32px on phones. */
+  button.tiny { min-height: 44px; padding: 9px 11px; }
+  select, input[type="text"], input[type="password"] { min-height: 44px; }
+  .opts select { min-height: 44px; padding: 8px 10px; }
+  .opts .chk { min-height: 44px; }
+  .composer-row { flex-direction: column; align-items: stretch; }
+  .composer-row textarea { flex: 1 1 auto; }
+  .composer-row button { width: 100%; }
+  .card-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .msg-body { font-size: 15px; }
+  /* long snippet lines wrap on phones instead of hiding past the edge
+     (class selector so it outranks the base pre.snippet-body {white-space:pre}) */
+  pre.snippet-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+</style>
+</head>
+
+<body>
+<header class="app-header">
+  <div class="brand">
+    <span class="brand-name">B-Line</span>
+    <span class="brand-sub">local chat &amp; status</span>
+  </div>
+  <div class="header-right">
+    <span class="health" id="health-wrap" role="status" aria-live="polite">
+      <span class="health-dot" id="health-dot" aria-hidden="true"></span>
+      <span id="health-text">checking</span>
+    </span>
+    <button type="button" id="theme-toggle" class="ghost" aria-label="Toggle dark or light theme">Theme</button>
+    <button type="button" id="lock-btn" class="danger" hidden>Lock</button>
+  </div>
+</header>
+
+<main>
+  <!-- ============ Auth gate ============ -->
+  <section class="gate card" id="auth-gate" aria-labelledby="auth-title">
+    <h2 id="auth-title">Enter the B-Line API key</h2>
+    <p class="gate-note">
+      The key lives in the file the installer printed (see <span class="mono">key_file_path</span> on the
+      Setup tab once you are in). It is kept in <span class="mono">this browser tab only</span> and is sent
+      only to this local endpoint &mdash; never to any other host, never written to disk by this page.
+    </p>
+    <div class="field">
+      <input type="password" id="key-input" autocomplete="off" spellcheck="false"
+             autocapitalize="off" autocorrect="off" aria-label="API key" placeholder="paste the key">
+      <button type="button" id="connect-btn" class="primary">Connect</button>
+    </div>
+    <p class="msg-line" id="gate-msg" role="status" aria-live="polite"></p>
+  </section>
+
+  <!-- ============ App (hidden until the key verifies) ============ -->
+  <section id="app" hidden>
+    <nav class="tabs" role="tablist" aria-label="B-Line sections">
+      <button type="button" role="tab" id="tab-chat" aria-controls="panel-chat" aria-selected="true">Chat</button>
+      <button type="button" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="false">Status</button>
+      <button type="button" role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
+      <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false">Models</button>
+    </nav>
+
+    <!-- Chat panel -->
+    <section class="chat-wrap" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
+      <div class="chat-log" id="chat-log" aria-live="polite"></div>
+      <div class="composer card">
+        <div class="opts">
+          <label for="model-select">Model</label>
+          <select id="model-select" aria-label="Model"></select>
+          <label for="effort-select">Reasoning</label>
+          <select id="effort-select" aria-label="Reasoning effort">
+            <option value="minimal">minimal</option>
+            <option value="low">low</option>
+            <option value="medium" selected>medium</option>
+            <option value="high">high</option>
+          </select>
+          <span class="chk"><input type="checkbox" id="thinking-chk" checked> <label for="thinking-chk">Thinking</label></span>
+        </div>
+        <div class="composer-row">
+          <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip;" aria-label="Prompt"></textarea>
+          <button type="button" id="send-btn" class="primary">Send</button>
+          <button type="button" id="stop-btn" disabled>Stop</button>
+        </div>
+        <p class="msg-line" id="chat-msg" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <!-- Status panel -->
+    <section id="panel-status" role="tabpanel" aria-labelledby="tab-status" tabindex="0" hidden>
+      <div class="card">
+        <h2>Summary</h2>
+        <div class="card-grid" id="summary-cards"></div>
+        <p class="msg-line" id="status-msg" role="status" aria-live="polite"></p>
+      </div>
+      <div class="section-space card">
+        <h2>Copies</h2>
+        <div class="card-grid" id="copy-cards"></div>
+      </div>
+      <div class="section-space card">
+        <h2>GPU hardware</h2>
+        <div class="card-grid" id="gpu-cards"></div>
+      </div>
+    </section>
+
+    <!-- Setup panel -->
+    <section id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" tabindex="0" hidden>
+      <div class="card">
+        <h2>Client setup</h2>
+        <p class="muted">
+          Endpoints and the key <em>file path</em> only. The key itself is read from the file by your own
+          shell or Python process &mdash; it is never pasted into these snippets, never stored by this page,
+          and never sent anywhere except this local endpoint.
+        </p>
+        <div class="setup-meta" id="setup-meta"></div>
+        <div id="setup-snippets"></div>
+      </div>
+    </section>
+
+    <!-- Models panel -->
+    <section id="panel-models" role="tabpanel" aria-labelledby="tab-models" tabindex="0" hidden>
+      <div class="card">
+        <h2>Models served</h2>
+        <div id="model-list-wrap"><p class="muted">Not loaded yet.</p></div>
+      </div>
+    </section>
+  </section>
+</main>
+
+<footer class="app-footer">B-Line, built on Niluthon's Xenithium · Local only · No telemetry</footer>
+
+<script>
+/* =====================================================================================
+   B-Line single-file UI - Parts 2, 3 and 4.
+   Zero external URLs, zero <script src>, zero stylesheet links, zero eval,
+   zero document.write, zero innerHTML (all DOM built with createElement + textContent).
+
+   Security invariants (see item 2 §2.4 of the task):
+     * the API key is held ONLY in sessionStorage("bline_api_key") for this tab;
+     * the only persisted preference is localStorage("bline_theme");
+     * model / reasoning text is rendered with textContent only;
+     * Client Setup snippets carry the key FILE PATH (key_file_path) and the placeholder
+       <API_KEY_FROM_FILE> - never the key content, and never the browser storage.
+   ===================================================================================== */
+(function () {
+  "use strict";
+
+  /* ------------------------------ endpoints & constants ------------------------------ */
+  var END_MODELS = "/v1/models";
+  var END_CHAT = "/v1/chat/completions";
+  var END_STATUS = "/ui/api/status";
+  var END_HEALTH = "/health";
+  var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
+  var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
+  var PLACEHOLDER_KEY_PATH = "<API_KEY_FROM_FILE>";
+  var PLACEHOLDER_BASE = "<API_BASE_URL>";
+
+  /* ------------------------------------ DOM helpers ---------------------------------- */
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) { n.className = cls; }
+    if (text !== undefined && text !== null) { n.textContent = String(text); }
+    return n;
+  }
+  function clearNode(node) { while (node && node.firstChild) { node.removeChild(node.firstChild); } }
+  function setHidden(node, hidden) {
+    if (!node) { return; }
+    if (hidden) { node.setAttribute("hidden", ""); } else { node.removeAttribute("hidden"); }
+  }
+  function setText(node, text) { if (node) { node.textContent = (text === null || text === undefined) ? "" : String(text); } }
+  function setMsg(node, text, kind) {
+    if (!node) { return; }
+    node.textContent = text || "";
+    node.className = "msg-line" + (kind ? " " + kind : "");
+  }
+  function num(v, digits) {
+    if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) { return "n/a"; }
+    return v.toFixed(digits === undefined ? 1 : digits);
+  }
+  function intStr(v) {
+    if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) { return "n/a"; }
+    return String(Math.round(v));
+  }
+  function pct(v) {
+    if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) { return "n/a"; }
+    return (v * 100).toFixed(1) + "%";
+  }
+
+  /* --------------------------------- key storage ------------------------------------
+     sessionStorage("bline_api_key") is the only place the key lives in the browser.
+     It is never mirrored into a variable that outlives a request, never logged, and
+     never written to the Setup snippets. */
+  function readKey() {
+    try { return sessionStorage.getItem("bline_api_key") || ""; } catch (err) { return ""; }
+  }
+  function storeKey(k) {
+    try { sessionStorage.setItem("bline_api_key", k); return true; } catch (err) { return false; }
+  }
+  function wipeKey() {
+    try { sessionStorage.removeItem("bline_api_key"); } catch (err) { /* storage blocked */ }
+  }
+  function bearer(k) {
+    return { "Authorization": "Bearer " + (k === undefined ? readKey() : k) };
+  }
+
+  /* ------------------------------------- state -------------------------------------- */
+  var state = {
+    authed: false,
+    models: [],
+    model: "",
+    history: [],
+    status: null,
+    statusOk: false,
+    pollTimer: null,
+    healthTimer: null,
+    healthOk: null,
+    inflight: null,     /* AbortController for the running stream */
+    streaming: false
+  };
+
+  /* ================================ Part 2: auth gate ================================ */
+  function setHealth(ok, label) {
+    state.healthOk = ok;
+    var dot = $("health-dot");
+    var txt = $("health-text");
+    if (dot) {
+      dot.className = "health-dot" + (ok === true ? " ok" : (ok === false ? " bad" : ""));
+    }
+    setText(txt, label || (ok === true ? "endpoint up" : (ok === false ? "endpoint unreachable" : "checking")));
+  }
+
+  function checkHealth() {
+    /* /health needs no key on either the router or bline-ui. */
+    fetch(END_HEALTH, { method: "GET", cache: "no-store" }).then(function (resp) {
+      setHealth(resp.ok, resp.ok ? "endpoint up" : "no healthy copy");
+    }).catch(function () {
+      setHealth(false, "endpoint unreachable");
+    });
+  }
+
+  function populateModels(list) {
+    state.models = Array.isArray(list) ? list : [];
+    var sel = $("model-select");
+    clearNode(sel);
+    var i, id;
+    for (i = 0; i < state.models.length; i += 1) {
+      id = modelIdOf(state.models[i]);
+      if (!id) { continue; }
+      sel.appendChild(el("option", null, id));
+    }
+    if (state.models.length === 0) {
+      sel.appendChild(el("option", null, "(no models reported)"));
+      state.model = "";
+    } else {
+      if (!state.model || indexOfId(state.model) < 0) { state.model = modelIdOf(state.models[0]); }
+      sel.value = state.model;
+    }
+    renderModelTable();
+  }
+
+  function modelIdOf(m) {
+    if (typeof m === "string") { return m; }
+    if (m && typeof m.id === "string") { return m.id; }
+    return "";
+  }
+  function indexOfId(id) {
+    var i;
+    for (i = 0; i < state.models.length; i += 1) {
+      if (modelIdOf(state.models[i]) === id) { return i; }
+    }
+    return -1;
+  }
+
+  function renderModelTable() {
+    var wrap = $("model-list-wrap");
+    if (!wrap) { return; }
+    clearNode(wrap);
+    if (state.models.length === 0) {
+      wrap.appendChild(el("p", "muted", "No models returned by " + END_MODELS + "."));
+      return;
+    }
+    var table = el("table", "models");
+    var thead = el("thead");
+    var hrow = el("tr");
+    hrow.appendChild(el("th", null, "Model id"));
+    hrow.appendChild(el("th", null, "Owned by"));
+    hrow.appendChild(el("th", null, "Created"));
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+    var tbody = el("tbody");
+    var i, m, tr;
+    for (i = 0; i < state.models.length; i += 1) {
+      m = state.models[i];
+      tr = el("tr");
+      tr.appendChild(el("td", "mono", modelIdOf(m) || "?"));
+      tr.appendChild(el("td", null, (m && m.owned_by) ? String(m.owned_by) : "-"));
+      tr.appendChild(el("td", null, (m && m.created) ? String(m.created) : "-"));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+
+  /* Verify the typed key with GET /v1/models, then open the app. */
+  function verifyAndUnlock(key) {
+    var btn = $("connect-btn");
+    if (btn) { btn.disabled = true; }
+    setMsg($("gate-msg"), "Checking the key against " + END_MODELS + " ...", null);
+
+    fetch(END_MODELS, { method: "GET", headers: bearer(key), cache: "no-store" }).then(function (resp) {
+      if (resp.status === 401 || resp.status === 403) {
+        setHealth(true, "reachable, key rejected");
+        setMsg($("gate-msg"), "That key was rejected (HTTP " + resp.status + "). Re-enter the key from the " +
+          "file the installer printed - do not add quotes or spaces.", "bad");
+        if (btn) { btn.disabled = false; }
+        return null;
+      }
+      if (!resp.ok) {
+        setHealth(false, "endpoint error");
+        setMsg($("gate-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_MODELS + ".", "bad");
+        if (btn) { btn.disabled = false; }
+        return null;
+      }
+      return resp.json().then(function (data) {
+        var list = (data && Array.isArray(data.data)) ? data.data : [];
+        storeKey(key);
+        state.authed = true;
+        populateModels(list);
+        enterApp();
+        setHealth(true, "endpoint up");
+        startPolling();
+        checkStatusOnce();
+      });
+    }).catch(function () {
+      setHealth(false, "endpoint unreachable");
+      setMsg($("gate-msg"), "Cannot reach this B-Line endpoint. Start the router (multi-copy) or bline-ui.py " +
+        "(single-copy) and reload.", "bad");
+      if (btn) { btn.disabled = false; }
+    });
+  }
+
+  function enterApp() {
+    setHidden($("auth-gate"), true);
+    setHidden($("app"), false);
+    setHidden($("lock-btn"), false);
+    /* verifyAndUnlock() disables the button while checking; never leave it
+       stuck disabled, or a later lock/unlock cycle cannot be submitted. */
+    var btn = $("connect-btn");
+    if (btn) { btn.disabled = false; }
+    var input = $("key-input");
+    if (input) { input.value = ""; }
+    if (state.history.length === 0) {
+      renderSystemMsg("Connected. Model: " + (state.model || "none") + ". Streams come from the local endpoint.");
+    }
+  }
+
+  function lockDown() {
+    stopStream(true);
+    stopPolling();
+    wipeKey();
+    state.authed = false;
+    state.models = [];
+    state.model = "";
+    state.history = [];
+    state.status = null;
+    state.statusOk = false;
+    clearNode($("chat-log"));
+    populateModels([]);
+    clearNode($("summary-cards"));
+    clearNode($("copy-cards"));
+    clearNode($("gpu-cards"));
+    clearNode($("setup-meta"));
+    clearNode($("setup-snippets"));
+    setHidden($("app"), true);
+    setHidden($("lock-btn"), true);
+    setHidden($("auth-gate"), false);
+    /* a disabled connect button swallows the click, so the gate would be
+       unusable after Lock without a page reload */
+    var btn = $("connect-btn");
+    if (btn) { btn.disabled = false; }
+    setMsg($("gate-msg"), "Locked. The key was removed from this tab.", null);
+    checkHealth();
+  }
+
+  /* ========================= Part 3: streaming chat + reasoning ===================== */
+  /* SSE framing algorithm (the Python auditor duplicates exactly this):
+       1. decode each chunk with TextDecoder and append the text to a string buffer, after
+          normalising SSE line terminators (CR LF, and a lone CR, both become LF) so the
+          framing scan has exactly one rule;
+       2. while the buffer contains "\n\n": the event is everything before it, and the
+          buffer becomes everything after it;
+       3. inside one event, split on "\n", drop a trailing "\r", drop lines that start
+          with ":" (keep-alive comments), and collect the value after "data:" minus one
+          optional leading space; join the collected values with "\n";
+       4. a joined value of "[DONE]" ends the stream; anything else is JSON.parse-d and
+          read at choices[0].delta.reasoning / .reasoning_content / .content plus usage.
+     Nothing here ever touches innerHTML, eval or document.write. */
+  function normalizeEol(text) {
+    /* CR LF and a lone CR both become LF so the event scan has one rule. A raw CR cannot
+       occur inside a JSON string literal (it would be escaped there), so this is safe. */
+    return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  }
+
+  function sseDrain(buf, chunkText) {
+    var out = [];
+    var s = normalizeEol(buf + chunkText);
+    var i;
+    while ((i = s.indexOf("\n\n")) !== -1) {
+      out.push(s.slice(0, i));
+      s = s.slice(i + 2);
+    }
+    return { events: out, rest: s };
+  }
+
+  function sseDataOf(block) {
+    var lines = block.split("\n");
+    var data = [];
+    var i, line;
+    for (i = 0; i < lines.length; i += 1) {
+      line = lines[i];
+      if (line.charAt(line.length - 1) === "\r") { line = line.slice(0, -1); }
+      if (line === "") { continue; }
+      if (line.charAt(0) === ":") { continue; }              /* SSE comment / keep-alive */
+      if (line.indexOf("data:") === 0) {
+        var v = line.slice(5);
+        if (v.charAt(0) === " ") { v = v.slice(1); }
+        data.push(v);
+      }
+    }
+    return data.join("\n");
+  }
+
+  /* Read one SSE payload of a chat stream. Returns a small record of what it carried. */
+  function applySSEPayload(payload) {
+    var rec = { done: false, reasoning: "", content: "", usage: null, finish: "", error: "" };
+    if (payload === "") { return rec; }
+    if (payload === "[DONE]") { rec.done = true; return rec; }
+    var obj;
+    try { obj = JSON.parse(payload); } catch (err) { rec.error = "malformed-json"; return rec; }
+    var choices = (obj && Array.isArray(obj.choices)) ? obj.choices : [];
+    var c0 = choices.length ? choices[0] : null;
+    var delta = (c0 && c0.delta) ? c0.delta : {};
+    if (typeof delta.reasoning === "string") { rec.reasoning = delta.reasoning; }
+    else if (typeof delta.reasoning_content === "string") { rec.reasoning = delta.reasoning_content; }
+    if (typeof delta.content === "string") { rec.content = delta.content; }
+    if (c0 && typeof c0.finish_reason === "string") { rec.finish = c0.finish_reason; }
+    if (obj && obj.usage && typeof obj.usage === "object") { rec.usage = obj.usage; }
+    return rec;
+  }
+
+  /* Build the assistant message DOM: collapsible reasoning + body + tools + stats. */
+  function beginAssistantTurn() {
+    var art = el("article", "msg assistant");
+    var det = el("details", "reasoning");
+    det.setAttribute("hidden", "");
+    var sum = el("summary", null, "Thinking... (0s)");
+    det.appendChild(sum);
+    var reason = el("div", "reason-body");
+    det.appendChild(reason);
+
+    var body = el("div", "msg-body");
+    var textNode = document.createTextNode("");
+    var caret = el("span", "caret");
+    body.appendChild(textNode);
+    body.appendChild(caret);
+
+    var tools = el("div", "msg-tools");
+    tools.setAttribute("hidden", "");
+    var stats = el("span", "turn-stats");
+    tools.appendChild(stats);
+
+    art.appendChild(det);
+    art.appendChild(body);
+    art.appendChild(tools);
+    $("chat-log").appendChild(art);
+
+    return {
+      root: art, details: det, summary: sum, reason: reason, body: body,
+      textNode: textNode, caret: caret,
+      tools: tools, stats: stats,
+      reasoning: "", content: "", usage: null, finish: "",
+      t0: (performance && performance.now ? performance.now() : Date.now()),
+      tFirst: 0
+    };
+  }
+
+  function turnSeconds(turn) {
+    var now = (performance && performance.now ? performance.now() : Date.now());
+    return Math.max(0, (now - turn.t0) / 1000);
+  }
+
+  function appendReasoning(turn, text) {
+    if (!text) { return; }
+    if (turn.reasoning === "") {
+      setHidden(turn.details, false);
+    }
+    turn.reasoning += text;
+    turn.reason.textContent = turn.reasoning;
+    setText(turn.summary, "Thinking... (" + Math.floor(turnSeconds(turn)) + "s)");
+  }
+
+  function appendContent(turn, text) {
+    if (!text) { return; }
+    if (turn.content === "" && !turn.tFirst) { turn.tFirst = turnSeconds(turn); }
+    turn.content += text;
+    /* A single text node whose nodeValue is replaced wholesale: model output is never
+       parsed as markup, and no previous chunk can survive or duplicate. */
+    turn.textNode.nodeValue = turn.content;
+  }
+
+  function finishAssistantTurn(turn, aborted, errorMsg) {
+    if (turn.caret && turn.caret.parentNode) { turn.caret.parentNode.removeChild(turn.caret); }
+    setText(turn.summary, "Thought for " + num(turnSeconds(turn), 1) + "s");
+    setHidden(turn.details, false);
+    setHidden(turn.tools, false);
+
+    var secs = Math.max(turnSeconds(turn), 1e-6);
+    var gen = (turn.usage && typeof turn.usage.completion_tokens === "number")
+      ? turn.usage.completion_tokens : null;
+    var prompt = (turn.usage && typeof turn.usage.prompt_tokens === "number")
+      ? turn.usage.prompt_tokens : null;
+    var tps = gen !== null ? (gen / secs) : null;
+    var bits = [];
+    bits.push("prompt " + (prompt !== null ? prompt : "n/a"));
+    bits.push("completion " + (gen !== null ? gen : turn.content.length));
+    bits.push(num(tps, 1) + " tok/s");
+    bits.push(num(secs, 1) + "s");
+    if (turn.finish) { bits.push("finish: " + turn.finish); }
+    if (aborted) { bits.push("stopped by user"); }
+    turn.stats.textContent = bits.join(" \u00b7 ");
+
+    if (errorMsg) {
+      var err = el("div", "err-line", errorMsg);
+      turn.tools.parentNode.insertBefore(err, turn.tools.nextSibling);
+    }
+    if (turn.reasoning) {
+      turn.tools.appendChild(copyButton(function () { return turn.reasoning; }, "Copy thinking"));
+    }
+    turn.tools.appendChild(copyButton(function () { return turn.content; }, "Copy reply"));
+  }
+
+  function renderSystemMsg(text) {
+    var art = el("article", "msg system");
+    art.appendChild(el("div", "msg-role", "system"));
+    art.appendChild(el("div", "msg-body", text));
+    $("chat-log").appendChild(art);
+  }
+
+  function renderUserMsg(text) {
+    var art = el("article", "msg user");
+    art.appendChild(el("div", "msg-role", "you"));
+    art.appendChild(el("div", "msg-body", text));
+    var tools = el("div", "msg-tools");
+    tools.appendChild(copyButton(function () { return text; }, "Copy"));
+    art.appendChild(tools);
+    $("chat-log").appendChild(art);
+  }
+
+  /* Clipboard with a fallback for non-secure contexts (loopback http). */
+  function copyText(text, btn) {
+    function feedback(okFlag) {
+      if (!btn) { return; }
+      btn.textContent = okFlag ? "Copied" : "Copy failed";
+      setTimeout(function () { btn.textContent = btn.getAttribute("data-label") || "Copy"; }, 1600);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { feedback(true); },
+        function () { feedback(legacyCopy(text)); });
+    } else {
+      feedback(legacyCopy(text));
+    }
+  }
+  function legacyCopy(text) {
+    var ta = el("textarea", "copy-helper");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+  function copyButton(getText, label) {
+    var b = el("button", "tiny ghost", label || "Copy");
+    b.type = "button";
+    b.setAttribute("data-label", label || "Copy");
+    b.addEventListener("click", function () { copyText(String(getText()), b); });
+    return b;
+  }
+
+  /* Map the UI controls onto the request fields. */
+  function buildChatBody(model, messages) {
+    var body = {
+      model: model,
+      messages: messages,
+      stream: true,
+      stream_options: { include_usage: true }
+    };
+    var effort = $("effort-select") ? $("effort-select").value : "medium";
+    var thinking = $("thinking-chk") ? $("thinking-chk").checked : true;
+    body.enable_thinking = thinking;
+    body.reasoning_effort = thinking ? effort : "minimal";
+    return body;
+  }
+
+  function setBusy(busy) {
+    state.streaming = busy;
+    var send = $("send-btn"), stop = $("stop-btn");
+    if (send) { send.disabled = busy; }
+    if (stop) { stop.disabled = !busy; }
+  }
+
+  function stopStream(silent) {
+    if (state.inflight) {
+      try { state.inflight.abort(); } catch (err) { /* already settled */ }
+    }
+    if (!silent) { setMsg($("chat-msg"), "Stopping the stream ...", null); }
+  }
+
+  function sendChat() {
+    if (state.streaming) { return; }
+    var input = $("prompt-input");
+    var text = input ? input.value.trim() : "";
+    if (!text) { setMsg($("chat-msg"), "Type something first.", "warn"); return; }
+    if (!state.model) { setMsg($("chat-msg"), "No model selected - the endpoint returned no models.", "warn"); return; }
+
+    setMsg($("chat-msg"), "", null);
+    renderUserMsg(text);
+    state.history.push({ role: "user", content: text });
+    if (input) { input.value = ""; }
+
+    var turn = beginAssistantTurn();
+    var ctrl = new AbortController();
+    state.inflight = ctrl;
+    setBusy(true);
+
+    fetch(END_CHAT, {
+      method: "POST",
+      headers: bearer(),
+      body: JSON.stringify(buildChatBody(state.model, state.history.slice(-MAX_HISTORY))),
+      signal: ctrl.signal,
+      cache: "no-store"
+    }).then(function (resp) {
+      if (!resp.ok) {
+        return resp.text().then(function (t) {
+          var m = httpErrorText(resp.status, t);
+          finishAssistantTurn(turn, false, m);
+          if (resp.status === 401) {
+            setMsg($("chat-msg"), "The key was rejected mid-session (401). Lock and re-enter it.", "bad");
+          } else {
+            setMsg($("chat-msg"), m, "bad");
+          }
+          return null;
+        });
+      }
+      if (!resp.body || !resp.body.getReader) {
+        finishAssistantTurn(turn, false, "This browser gave no readable stream body.");
+        return null;
+      }
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder("utf-8");
+      var buf = "";
+
+      function pump() {
+        return reader.read().then(function (r) {
+          if (r.done) { return true; }
+          var drained = sseDrain(buf, decoder.decode(r.value, { stream: true }));
+          buf = drained.rest;
+          var i, rec;
+          for (i = 0; i < drained.events.length; i += 1) {
+            rec = applySSEPayload(sseDataOf(drained.events[i]));
+            if (rec.error) { continue; }
+            if (rec.usage) { turn.usage = rec.usage; }
+            if (rec.finish) { turn.finish = rec.finish; }
+            appendReasoning(turn, rec.reasoning);
+            appendContent(turn, rec.content);
+          }
+          return false;
+        });
+      }
+
+      function loop() {
+        return pump().then(function (finished) {
+          if (finished) { return; }
+          return loop();
+        });
+      }
+
+      return loop().then(function () {
+        try { decoder.decode(new Uint8Array(0), { stream: false }); } catch (err) { /* flush */ }
+        if (buf !== "") {                        /* trailing event without a blank line */
+          var rec = applySSEPayload(sseDataOf(buf));
+          appendReasoning(turn, rec.reasoning);
+          appendContent(turn, rec.content);
+          if (rec.usage) { turn.usage = rec.usage; }
+          buf = "";
+        }
+        finishAssistantTurn(turn, false, "");
+        state.history.push({ role: "assistant", content: turn.content });
+      });
+    }).catch(function (err) {
+      if (err && (err.name === "AbortError")) {
+        finishAssistantTurn(turn, true, "");
+      } else {
+        finishAssistantTurn(turn, false, "Stream failed: " + (err && err.message ? err.message : String(err)));
+      }
+    }).then(function () {
+      state.inflight = null;
+      setBusy(false);
+    });
+  }
+
+  function httpErrorText(status, bodyText) {
+    var detail = "";
+    if (bodyText) {
+      try {
+        var j = JSON.parse(bodyText);
+        if (j && j.error && j.error.message) { detail = String(j.error.message); }
+      } catch (err) { detail = String(bodyText).slice(0, 200); }
+    }
+    if (status === 401) { return "401 unauthorized - the key is wrong or was rotated."; }
+    if (status === 403) { return "403 forbidden - this key may not use the endpoint."; }
+    if (status === 429) { return "429 all copies are at capacity - try again in a moment."; }
+    if (status === 503) { return "503 no healthy copy right now - check the Status tab."; }
+    return "HTTP " + status + (detail ? " - " + detail : "");
+  }
+
+  /* ===================== Part 4: status dashboard + client setup ==================== */
+  function startPolling() {
+    if (state.pollTimer) { return; }
+    state.pollTimer = setTimeout(pollTick, POLL_MS);
+  }
+  function stopPolling() {
+    if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
+  }
+  function pollTick() {
+    state.pollTimer = null;
+    if (!state.authed) { return; }
+    if (document.hidden) { return; }        /* §2.6: never poll while the tab is hidden */
+    checkStatusOnce(function () {
+      if (state.authed && !document.hidden) { state.pollTimer = setTimeout(pollTick, POLL_MS); }
+    });
+  }
+
+  function checkStatusOnce(done) {
+    fetch(END_STATUS, { headers: bearer(), cache: "no-store" }).then(function (resp) {
+      if (resp.status === 401) {
+        state.statusOk = false;
+        setMsg($("status-msg"), "401 on " + END_STATUS + " - lock and re-enter the key.", "bad");
+        if (done) { done(); }
+        return null;
+      }
+      if (!resp.ok) {
+        state.statusOk = false;
+        setMsg($("status-msg"), "Status endpoint returned HTTP " + resp.status +
+          " (this endpoint lands in a later subtask).", "warn");
+        if (done) { done(); }
+        return null;
+      }
+      return resp.json().then(function (payload) {
+        state.status = payload;
+        state.statusOk = true;
+        setMsg($("status-msg"), "Live \u00b7 polled every 2 s \u00b7 schema v" +
+          ((payload && payload.schema_version) !== undefined ? payload.schema_version : "?"), null);
+        renderStatus(payload);
+        renderSetupPanel(payload);
+        if (done) { done(); }
+      });
+    }).catch(function () {
+      state.statusOk = false;
+      setMsg($("status-msg"), "Cannot reach " + END_STATUS + " - the UI is being served without the " +
+        "status endpoint, or the endpoint went down.", "warn");
+      if (done) { done(); }
+    });
+  }
+
+  function statCard(key, value, unit) {
+    var c = el("div", "card stat");
+    c.appendChild(el("div", "k", key));
+    c.appendChild(el("div", "v", value));
+    if (unit) { c.appendChild(el("div", "u", unit)); }
+    return c;
+  }
+
+  function renderStatus(payload) {
+    var p = (payload && typeof payload === "object") ? payload : {};
+    var copies = Array.isArray(p.copies) ? p.copies : [];
+    var upCount = 0, i;
+    for (i = 0; i < copies.length; i += 1) { if (copies[i] && copies[i].up === true) { upCount += 1; } }
+
+    var sum = $("summary-cards");
+    clearNode(sum);
+    sum.appendChild(statCard("Mode", p.mode ? String(p.mode) : "unknown", ""));
+    sum.appendChild(statCard("Healthy copies", upCount + " / " + copies.length, ""));
+    sum.appendChild(statCard("Total decode", num(p.total_decode_tps, 1), "tok/s"));
+    sum.appendChild(statCard("Waiting queue", intStr(p.waiting), "requests"));
+
+    var cc = $("copy-cards");
+    clearNode(cc);
+    if (copies.length === 0) {
+      cc.appendChild(el("p", "muted", "No copies reported by this endpoint."));
+    }
+    for (i = 0; i < copies.length; i += 1) { cc.appendChild(renderCopyCard(copies[i])); }
+
+    renderGpuSection(p.gpus);
+  }
+
+  function renderCopyCard(c) {
+    var copy = (c && typeof c === "object") ? c : {};
+    var card = el("div", "card copy-card");
+
+    var head = el("div", "copy-head");
+    head.appendChild(el("strong", null, copy.name ? String(copy.name) : "copy"));
+    var badge = el("span", "badge " + (copy.up === true ? "up" : "down"),
+      copy.up === true ? "healthy" : "down");
+    head.appendChild(badge);
+    if (copy.up === true && copy.metrics_ok !== true) {
+      head.appendChild(el("span", "badge warn", "metrics unavailable"));
+    }
+    card.appendChild(head);
+
+    if (copy.up !== true) {
+      if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
+      card.appendChild(el("div", "kv-text", "url: " + (copy.url ? String(copy.url) : "n/a")));
+      return card;
+    }
+
+    if (copy.metrics_ok !== true) {
+      card.appendChild(el("div", "kv-text",
+        "decode tps n/a \u00b7 kv n/a \u00b7 prefix n/a (scrape failed for this copy)"));
+      if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
+      return card;
+    }
+
+    var grid = el("div", "card-grid");
+    grid.appendChild(statCard("Decode", num(copy.decode_tps, 1), "tok/s"));
+    grid.appendChild(statCard("Running", intStr(copy.running) + " / " + intStr(copy.slots),
+      "inflight " + intStr(copy.inflight)));
+    grid.appendChild(statCard("Prefix hit", pct(copy.prefix_hit_rate), ""));
+    grid.appendChild(statCard("RSS", num(copy.rss_gib, 1), "GiB"));
+    card.appendChild(grid);
+
+    var bar = el("div", "kvbar");
+    var fill = el("span");
+    var perc = (typeof copy.kv_used_perc === "number" && isFinite(copy.kv_used_perc)) ? copy.kv_used_perc : 0;
+    fill.style.width = Math.max(0, Math.min(100, perc * 100)).toFixed(1) + "%";
+    if (perc >= 0.9) { fill.className = "full"; } else if (perc >= 0.75) { fill.className = "hot"; }
+    bar.appendChild(fill);
+    card.appendChild(bar);
+    card.appendChild(el("div", "kv-text", "KV " + pct(copy.kv_used_perc) + " \u00b7 " +
+      intStr(copy.kv_used_tokens) + " / " + intStr(copy.kv_pool_tokens) + " tokens"));
+
+    if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
+    return card;
+  }
+
+  function renderGpuSection(gpus) {
+    var wrap = $("gpu-cards");
+    if (!wrap) { return; }
+    clearNode(wrap);
+    if (!Array.isArray(gpus) || gpus.length === 0) {
+      wrap.appendChild(el("p", "muted", "Card sensors not exposed here"));
+      return;
+    }
+    var i, g, card, grid;
+    for (i = 0; i < gpus.length; i += 1) {
+      g = (gpus[i] && typeof gpus[i] === "object") ? gpus[i] : {};
+      card = el("div", "card copy-card");
+      card.appendChild(el("div", "copy-head", "card " + (g.card !== undefined ? g.card : "?") +
+        " \u00b7 " + (g.bdf ? String(g.bdf) : "no BDF")));
+      grid = el("div", "card-grid");
+      grid.appendChild(statCard("Package", num(g.temp_pkg_c, 1), "\u00b0C"));
+      grid.appendChild(statCard("VRAM", num(g.temp_vram_c, 1), "\u00b0C"));
+      grid.appendChild(statCard("Power", num(g.power_w, 1), (g.cap_w !== null && g.cap_w !== undefined)
+        ? "W of " + num(g.cap_w, 0) + " W cap" : "W"));
+      grid.appendChild(statCard("Fan", intStr(g.fan_rpm), "rpm"));
+      card.appendChild(grid);
+      wrap.appendChild(card);
+    }
+  }
+
+  /* ------------------------------ Client Setup tab ----------------------------------
+     Templates below carry the key FILE PATH (key_file_path from /ui/api/status) and the
+     placeholder <API_KEY_FROM_FILE>. They never reference browser storage and never carry
+     key material. The curl form uses shell-internal $(cat ...) expansion: no printf
+     subprocess with the key in argv. */
+  function keyPathForDisplay(payload) {
+    var p = (payload && typeof payload === "object" && typeof payload.key_file_path === "string"
+      && payload.key_file_path) ? payload.key_file_path : PLACEHOLDER_KEY_PATH;
+    return p;
+  }
+  function baseUrlForDisplay(payload) {
+    var b = (payload && typeof payload === "object" && typeof payload.api_base_url === "string"
+      && payload.api_base_url) ? payload.api_base_url : PLACEHOLDER_BASE;
+    return b;
+  }
+
+  function shQuote(v) {
+    return "'" + String(v).replace(/'/g, "'\\''") + "'";
+  }
+
+  function snippetCurl(base, keyPath, model) {
+    return "# The key is read from the file by the shell itself: $(cat ...) is expanded inside\n" +
+      "# the shell, so no helper process carries it and nothing here prints the key.\n" +
+      "# <API_KEY_FROM_FILE> = the path in key_file_path below.\n" +
+      "curl " + base + "/chat/completions \\\n" +
+      "  -H \"Authorization: Bearer $(cat " + shQuote(keyPath) + ")\" \\\n" +
+      "  -H \"Content-Type: application/json\" \\\n" +
+      "  -d '{\"model\":\"" + model + "\"," +
+      "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]," +
+      "\"stream\":true,\"stream_options\":{\"include_usage\":true}}'\n";
+  }
+
+  function snippetPython(base, keyPath, model) {
+    return "# openai SDK for Python (pip install openai). The key is read from the file at\n" +
+      "# call time: open(...) names the path in key_file_path below - the key value is\n" +
+      "# never hardcoded, never echoed, and never taken from the browser.\n" +
+      "from openai import OpenAI\n" +
+      "\n" +
+      "client = OpenAI(\n" +
+      "    base_url=\"" + base + "\",\n" +
+      "    api_key=open(" + JSON.stringify(String(keyPath)) + ", encoding=\"utf-8\").read().strip(),\n" +
+      ")\n" +
+      "\n" +
+      "stream = client.chat.completions.create(\n" +
+      "    model=" + JSON.stringify(String(model)) + ",\n" +
+      "    messages=[{\"role\": \"user\", \"content\": \"Hello\"}],\n" +
+      "    stream=True,\n" +
+      "    stream_options={\"include_usage\": True},\n" +
+      ")\n" +
+      "\n" +
+      "for chunk in stream:\n" +
+      "    if chunk.choices and chunk.choices[0].delta.content:\n" +
+      "        print(chunk.choices[0].delta.content, end=\"\", flush=True)\n";
+  }
+
+  function snippetSettings(base, keyPath, model) {
+    /* Endpoint description only - a card you can paste into a client config file. */
+    return "{\n" +
+      "  \"base_url\": \"" + base + "\",\n" +
+      "  \"model\": \"" + model + "\",\n" +
+      "  \"key_file\": \"" + keyPath + "\",\n" +
+      "  \"key_file_path_note\": \"read the key from this path at call time; the file is owned by you\",\n" +
+      "  \"stream\": true,\n" +
+      "  \"tls\": false,\n" +
+      "  \"note\": \"loopback endpoint; this card contains no secret\"\n" +
+      "}\n";
+  }
+
+  function buildSetupSnippets(base, keyPath, model) {
+    return [
+      { title: "curl (key read from the file by the shell)", lang: "bash", text: snippetCurl(base, keyPath, model) },
+      { title: "Python client (key read from the file)", lang: "python", text: snippetPython(base, keyPath, model) },
+      { title: "App settings card (no secret inside)", lang: "json", text: snippetSettings(base, keyPath, model) }
+    ];
+  }
+
+  function renderSetupPanel(payload) {
+    var p = (payload && typeof payload === "object") ? payload : {};
+    var base = baseUrlForDisplay(p);
+    var keyPath = keyPathForDisplay(p);
+    var model = state.model || "<MODEL_ID>";
+
+    var meta = $("setup-meta");
+    clearNode(meta);
+    meta.appendChild(metaField("api_base_url", base));
+    meta.appendChild(metaField("key_file_path", keyPath));
+    meta.appendChild(metaField("active model", model));
+    meta.appendChild(metaField("credit", p.credit ? String(p.credit) : "B-Line"));
+
+    var host = $("setup-snippets");
+    clearNode(host);
+    var snips = buildSetupSnippets(base, keyPath, model);
+    var i, block, head, pre;
+    for (i = 0; i < snips.length; i += 1) {
+      block = el("div", "snippet");
+      head = el("div", "snippet-head");
+      head.appendChild(el("h3", null, snips[i].title));
+      head.appendChild(copyButton(function (s) { return function () { return s.text; }; }(snips[i]), "Copy"));
+      block.appendChild(head);
+      pre = el("pre", "snippet-body", snips[i].text);
+      pre.setAttribute("tabindex", "0");
+      block.appendChild(pre);
+      host.appendChild(block);
+    }
+  }
+
+  function metaField(k, v) {
+    var d = el("div");
+    d.appendChild(el("div", "k", k));
+    d.appendChild(el("div", "v", v));
+    return d;
+  }
+
+  /* ---------------------------------- tabs & wiring ---------------------------------- */
+  var TAB_IDS = ["chat", "status", "setup", "models"];
+
+  function selectTab(name) {
+    var i, tab, panel;
+    for (i = 0; i < TAB_IDS.length; i += 1) {
+      tab = $("tab-" + TAB_IDS[i]);
+      panel = $("panel-" + TAB_IDS[i]);
+      if (tab) { tab.setAttribute("aria-selected", TAB_IDS[i] === name ? "true" : "false"); }
+      setHidden(panel, TAB_IDS[i] !== name);
+    }
+    if (name === "setup" && state.authed) { checkStatusOnce(); }
+  }
+
+  function wireTabs() {
+    var i;
+    for (i = 0; i < TAB_IDS.length; i += 1) {
+      (function (name) {
+        var tab = $("tab-" + name);
+        if (tab) {
+          tab.addEventListener("click", function () { selectTab(name); });
+        }
+      }(TAB_IDS[i]));
+    }
+  }
+
+  function currentTheme() {
+    return document.documentElement.getAttribute("data-theme") || "dark";
+  }
+  function toggleTheme() {
+    var next = currentTheme() === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("bline_theme", next); } catch (err) { /* storage blocked */ }
+    labelThemeButton();
+  }
+  function labelThemeButton() {
+    var b = $("theme-toggle");
+    if (b) { b.textContent = currentTheme() === "dark" ? "Light mode" : "Dark mode"; }
+  }
+
+  function init() {
+    labelThemeButton();
+    wireTabs();
+    selectTab("chat");
+
+    $("connect-btn").addEventListener("click", function () {
+      var k = $("key-input").value.trim();
+      if (!k) { setMsg($("gate-msg"), "Paste the key first.", "warn"); return; }
+      verifyAndUnlock(k);
+    });
+    $("key-input").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { $("connect-btn").click(); }
+    });
+    $("lock-btn").addEventListener("click", lockDown);
+    $("theme-toggle").addEventListener("click", toggleTheme);
+    $("send-btn").addEventListener("click", sendChat);
+    $("stop-btn").addEventListener("click", function () { stopStream(false); });
+    $("prompt-input").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); sendChat(); }
+    });
+    $("model-select").addEventListener("change", function () {
+      state.model = $("model-select").value;
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) { stopPolling(); } else if (state.authed) { startPolling(); checkStatusOnce(); }
+    });
+
+    checkHealth();
+    setInterval(function () { if (!document.hidden) { checkHealth(); } }, 10000);
+
+    /* Auto-unlock if this tab already holds a key (reload, not a new tab). */
+    if (readKey()) {
+      verifyAndUnlock(readKey());
+    }
+  }
+
+  /* Exposed surface for an offline test harness (fixtures through the same code paths)
+     and for browser automation. The aliases are the documented names of the flows. */
+  window.BLine = {
+    normalizeEol: normalizeEol,
+    sseDrain: sseDrain,
+    sseDataOf: sseDataOf,
+    applySSEPayload: applySSEPayload,
+    buildChatBody: buildChatBody,
+    buildSetupSnippets: buildSetupSnippets,
+    renderStatus: renderStatus,
+    renderDashboard: renderStatus,
+    httpErrorText: httpErrorText,
+    verifyAndUnlock: verifyAndUnlock,
+    authenticate: verifyAndUnlock,
+    login: verifyAndUnlock,
+    lockDown: lockDown,
+    lock: lockDown,
+    logout: lockDown,
+    checkStatusOnce: checkStatusOnce,
+    startPolling: startPolling,
+    stopPolling: stopPolling,
+    stopStream: stopStream,
+    sendChat: sendChat,
+    toggleTheme: toggleTheme,
+    selectTab: selectTab,
+    state: state
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+}());
+</script>
+</body>
+</html>

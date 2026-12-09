@@ -190,6 +190,18 @@ chk "copy2 is down after kill" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+
 for _ in $(seq 1 15); do curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health >/dev/null 2>&1 && break; sleep 1; done
 chk "supervisor restarted copy2" curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health
 chk "router still answers after the restart" bash -c "curl -fsS -m 5 -H @'$A' http://127.0.0.1:$((BP+10))/v1/models"
+
+# --- the web UI, router-served: several copies here, so /ui lives on the router's own port ---
+for _ in $(seq 1 20); do curl -s -m 5 -H @"$A" -o "$W/e2e-ui.json" "http://127.0.0.1:$((BP+10))/ui/api/status" 2>/dev/null && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if len(d.get("copies",[]))==2 and all(c.get("up") for c in d["copies"]) else 1)' "$W/e2e-ui.json" 2>/dev/null && break; sleep 1; done
+chk "router /ui serves the dashboard shell: 200, the title, the security headers" bash -c "curl -s -m 5 -D '$W/e2e-ui.head' -o '$W/e2e-ui.body' 'http://127.0.0.1:$((BP+10))/ui' && head -1 '$W/e2e-ui.head' | grep -qE '^HTTP/[0-9.]+ 200' && grep -q '<title>B-Line' '$W/e2e-ui.body' && grep -qi '^content-security-policy:' '$W/e2e-ui.head' && grep -qi '^x-content-type-options: nosniff' '$W/e2e-ui.head' && grep -qi '^cache-control: no-store' '$W/e2e-ui.head'"
+chk "router /ui/api/status without the key: 401 with a Bearer challenge" bash -c "code=\$(curl -s -m 5 -D '$W/e2e-ui401.head' -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+10))/ui/api/status'); [ \$code = 401 ] && grep -qi '^www-authenticate: bearer' '$W/e2e-ui401.head'"
+chk "router /ui/api/status with the key: schema 1, mode router, copy1 and copy2 up" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"schema_version\"]==1 and d[\"mode\"]==\"router\" and {x[\"name\"]:x[\"up\"] for x in d[\"copies\"]}=={\"copy1\":True,\"copy2\":True} else 1)' '$W/e2e-ui.json'"
+chk "router /ui/api/status: names the key file and the api base, never the key itself" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"key_file_path\"]==sys.argv[2] and d[\"api_base_url\"]==\"http://127.0.0.1:%s/v1\" % sys.argv[3] else 1)' '$W/e2e-ui.json' '$K' $((BP+10))"
+chk "the /ui shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/e2e-ui.body' && ! grep -qF \"\$(cat '$K')\" '$W/e2e-ui.json'"
+chk "the multi-copy layout: router line, no ui port, no UI process" bash -c "grep -q '^router $((BP+10))$' '$D/home/.bline/layout' && ! grep -q '^ui_port=' '$D/home/.bline/layout' && [ ! -e '$D/home/.bline/run/ui.pid' ]"
+chk "the finished run says where the web UI is (the router's port)" has "Web UI  http://127.0.0.1:$((BP+10))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
+chk "the logs hint lists ui only when a UI process exists (none here)" hasnt '|ui|'
+
 # a copy that dies right at its start: retried after a growing pause, not in a tight loop
 touch "$D/crash"; pid=$(cat "$D/home/.bline/run/copy2.pid"); kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid"
 for _ in $(seq 1 10); do grep -q 'copy2 is down (died within' "$D/home/.bline/logs/supervisor.log" && break; sleep 1; done
@@ -220,6 +232,26 @@ inst --uninstall --yes
 chk "uninstall: servers stopped (router, both copies, supervisor)" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+10))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+11))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health && ! kill -0 $sup"
 chk "uninstall: added driver folder, build dir, state, key removed" bash -c "[ ! -e '$D/home/neo-26.44.40734.8' ] && [ ! -e '$D/build' ] && [ ! -e '$D/home/.bline' ]"
 chk "uninstall: model files kept (baked, source, drafter)" bash -c "[ -f '$D/home/models/qwen4-35b-a3b-w4/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]"
+
+echo "== the web UI: a single copy gets its own port; --no-ui starts none; uninstall stops it"
+machine ui1 1; K=$D/home/.bline/api-key; inst --yes --port $((BP+140))
+chk "single copy: the run completes" bash -c "[ $RC = 0 ]"
+chk "single copy: the summary points at its own UI port" has "Web UI  http://127.0.0.1:$((BP+141))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
+chk "single copy: the layout records ui_port and no router line" bash -c "grep -q '^ui_port=$((BP+141))$' '$D/home/.bline/layout' && ! grep -q '^router ' '$D/home/.bline/layout'"
+chk "single copy: the logs hint lists ui" has '|ui|'
+A2=$(authfile)
+code=000; for _ in $(seq 1 30); do code=$(curl -s -m 3 -o "$W/ui1.body" -w '%{http_code}' "http://127.0.0.1:$((BP+141))/ui"); [ "$code" = 200 ] && break; sleep 1; done
+chk "single copy: /ui answers on its own port (200, the title)" bash -c "[ $code = 200 ] && grep -q '<title>B-Line' '$W/ui1.body'"
+chk "single copy: /ui/api/status is 401 without the key, 200 with it, mode single" bash -c "[ \$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+141))/ui/api/status') = 401 ] && [ \$(curl -s -m 5 -H @'$A2' -o '$W/ui1.json' -w '%{http_code}' 'http://127.0.0.1:$((BP+141))/ui/api/status') = 200 ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))[\"mode\"]==\"single\" else 1)' '$W/ui1.json'"
+chk "single copy: the supervisor runs the UI (pid file, log line, ui.log)" bash -c "[ -s '$D/home/.bline/run/ui.pid' ] && kill -0 \$(cat '$D/home/.bline/run/ui.pid') 2>/dev/null && grep -q 'started ui (port' '$D/home/.bline/logs/supervisor.log' && [ -e '$D/home/.bline/logs/ui.log' ]"
+chk "single copy: ctl status points at the dashboard" bash -c "env BLINE_HOME='$D/home/.bline' BLINE_TICK=1 BLINE_STAGGER=0 '$RR/scripts/bline-ctl.sh' status | grep -q 'the web dashboard: http://127.0.0.1:$((BP+141))/ui (loopback only)'"
+chk "single copy: the UI shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/ui1.body' && ! grep -qF \"\$(cat '$K')\" '$W/ui1.json'"
+inst --uninstall --yes
+chk "uninstall stops the UI too: its port closes and .bline is gone" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+141))/ui' && [ ! -e '$D/home/.bline' ]"
+machine uino 1; inst --yes --port $((BP+142)) --no-ui
+chk "--no-ui single copy: RC 0, the copy serves, no UI process, no ui_port and no no_ui line" bash -c "[ $RC = 0 ] && curl -fsS -m 5 'http://127.0.0.1:$((BP+142))/health' >/dev/null && [ ! -e '$D/home/.bline/run/ui.pid' ] && ! grep -q '^ui_port=' '$D/home/.bline/layout' && ! grep -q '^no_ui=1' '$D/home/.bline/layout'"
+chk "--no-ui: nothing listens where a UI would be" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+143))/ui'"
+chk "--no-ui: neither the summary nor the logs hint mention the web UI" bash -c "! grep -qF 'Web UI' <<<\"\$1\" && ! grep -qF '|ui|' <<<\"\$1\"" _ "$OUT"
 
 machine pr 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+50))
 chk "probe without PCI addresses: warned, PCI order used, still serves" bash -c "[ $RC = 0 ] && grep -q 'xenithium-probe gave no PCI addresses (it shows 1 device(s))' <<<\"\$1\"" _ "$OUT"

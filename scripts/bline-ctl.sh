@@ -9,7 +9,7 @@
 #   scripts/bline-ctl.sh stop             stop the supervisor, the router and all copies
 #   scripts/bline-ctl.sh restart
 #   scripts/bline-ctl.sh status           what runs, and whether each answers /health
-#   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, supervisor; default all)
+#   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
 #   scripts/bline-ctl.sh supervise        the supervisor loop itself (start runs this in the background)
 #
@@ -30,8 +30,8 @@ cmd=${1:-status}
 [ -f "$LAYOUT" ] || [ "$cmd" = stop ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
 
 # layout: key=value lines (repo, scripts, model, drafter, keyfile, neo_dir, ze_loader, xen_oneapi, xen_dnnl_root, host,
-# copy_host, port, spill_gib, share_host) and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
-REPO= SCRIPTS= MODEL= DRAFTER= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L= HOST_L=127.0.0.1 COPY_HOST= PORT_L= SPILL_GIB= SHARE_L=0
+# copy_host, port, ui_port, spill_gib, share_host, no_ui) and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
+REPO= SCRIPTS= MODEL= DRAFTER= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L= HOST_L=127.0.0.1 COPY_HOST= PORT_L= UI_PORT= NO_UI_L=0 SPILL_GIB= SHARE_L=0
 COPIES=()
 ROUTER_PORT=
 while IFS= read -r line; do
@@ -41,6 +41,7 @@ while IFS= read -r line; do
     ze_loader=*) ZE_LOADER_L=${line#ze_loader=} ;; host=*) HOST_L=${line#host=} ;; copy_host=*) COPY_HOST=${line#copy_host=} ;;
     xen_oneapi=*) ONEAPI_L=${line#xen_oneapi=} ;; xen_dnnl_root=*) DNNL_L=${line#xen_dnnl_root=} ;;
     port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;; share_host=*) SHARE_L=${line#share_host=} ;;
+    ui_port=*) UI_PORT=${line#ui_port=} ;; no_ui=*) NO_UI_L=${line#no_ui=} ;;
     "copy "*) COPIES+=("${line#copy }") ;;
     "router "*) ROUTER_PORT=${line#router } ;;
   esac
@@ -118,14 +119,25 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
 }
 
 start_router() {
-  local backends=() c
+  local backends=() c extra=(--key-file-display "$KEYFILE" --api-base "http://$(reach "$HOST_L"):$ROUTER_PORT/v1")
   for c in "${COPIES[@]}"; do read -r _ _ p _ <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
+  if [ "$NO_UI_L" = 1 ]; then extra+=(--no-ui); fi
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:router"
-    setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" \
+    setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" "${extra[@]}" \
       "${backends[@]}" >> "$LOGS/router.log" 2>&1 < /dev/null &
     echo $! > "$RUN/router.pid" )
   log "started router (port $ROUTER_PORT)"
+}
+
+start_ui() {  # the dashboard of a single copy (no router): scripts/bline-ui.py, loopback only, one key entry per tab
+  ( cd "$REPO"
+    export BLINE_TAG="$BLINE_HOME:ui"
+    setsid python3 -I "$REPO/scripts/bline-ui.py" --listen "127.0.0.1:$UI_PORT" \
+      --backend "http://$(reach "$COPY_HOST"):$PORT_L" --key-file "$KEYFILE" \
+      --api-base "http://$(reach "$HOST_L"):$PORT_L/v1" >> "$LOGS/ui.log" 2>&1 < /dev/null &
+    echo $! > "$RUN/ui.pid" )
+  log "started ui (port $UI_PORT)"
 }
 
 supervise() {
@@ -164,6 +176,7 @@ supervise() {
       last=$now
     done
     if [ -n "$ROUTER_PORT" ] && ! alive router; then start_router; fi
+    if [ -n "$UI_PORT" ] && [ -z "$ROUTER_PORT" ] && ! alive ui; then start_ui; fi
     sleep "$tick"
   done
 }
@@ -216,6 +229,11 @@ case $cmd in
     if [ -n "$ROUTER_PORT" ]; then
       st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
       printf '%-8s port %-5s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
+      [ "$st" = healthy ] || rc=1
+    fi
+    if [ -n "$UI_PORT" ]; then
+      st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
+      printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
       [ "$st" = healthy ] || rc=1
     fi
     exit $rc
