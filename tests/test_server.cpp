@@ -1945,9 +1945,11 @@ void test_prefill_merge_qwen38() {
   {
     // (wall-clock bounds on a fake model whose costs are sleeps: under a loaded machine a single run can miss them, so up to 3 attempts, each printed)
     Run cap;
+    bool cap_good = false;
     for (int attempt = 1; attempt <= 3; ++attempt) {
       cap = run(true, false, 60);
       const bool good = cap.max_group >= 2 && cap.max_group < on.max_group && cap.calls > on.calls && cap.ms < off.ms * 1.05;
+      cap_good = good;
       std::printf("  qwen38 merge, group cap 60 ms, attempt %d: largest call %zu members, %d calls, last first token %.0f ms (merging off %.0f)%s\n", attempt, cap.max_group, cap.calls, cap.ms, off.ms,
                   good ? "" : "; bounds missed");
       if (good) break;
@@ -1959,8 +1961,20 @@ void test_prefill_merge_qwen38() {
     expect(cap.errors == 0, "qwen38 merge group cap: no model misuse");
     expect(same_cap, "qwen38 merge group cap: every request's tokens == merging off");
     expect(on.max_group >= 12, "qwen38 merge group cap: uncapped, a call carries a full group (" + std::to_string(on.max_group) + ")");
+    // The group cap predicts a call's cost from the clock. On a machine so loaded that a 1 ms sleep takes 2 ms or more the prediction is meaningless (every
+    // call is "too long", so nothing merges): then the timing-policy bounds are reported, not graded; tokens and misuse above are always graded.
+    double overshoot = 0;
+    if (!cap_good) {
+      const auto s0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < 20; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      overshoot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count() / 20.0;
+    }
+    if (!cap_good && overshoot >= 2.0)
+      std::printf("  qwen38 merge group cap: NOT GRADED, the machine is too loaded for a timing policy (a 1 ms sleep takes %.1f ms)\n", overshoot);
+    else
     expect(cap.max_group >= 2 && cap.max_group < on.max_group && cap.calls > on.calls, "qwen38 merge group cap: smaller merged calls, more of them (" + std::to_string(cap.max_group) + " members, " + std::to_string(cap.calls) + " calls)");
     // (the first tokens of a capped run arrive spread over the calls, not together, so the uncapped gap between first tokens is not the bound to hold)
+    if (cap_good || overshoot < 2.0)
     expect(cap.ms < off.ms * 1.05, "qwen38 merge group cap: the last first token is not later than unmerged (" + std::to_string(cap.ms) + " vs " + std::to_string(off.ms) + " ms)");
   }
   // a burst budget that covers the whole admission (scaled 10x: 250 ms = 2,500 live; group cap 25 ms = 250 live): the 64 prompts run
