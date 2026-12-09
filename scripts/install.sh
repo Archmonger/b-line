@@ -593,6 +593,11 @@ layout_summary() {
 }
 
 # =====================================================================================================================
+# a failed optional speed setting: say what it needs and that skipping it is fine (we never run sudo ourselves; only the asked one)
+optional_fail() {  # optional_fail WHAT   (the error text is in $BLINE_HOME/.sysfs.err)
+  local e; e=$(tr '\n' ' ' < "$BLINE_HOME/.sysfs.err" 2>/dev/null | sed 's/ *$//'); rm -f "$BLINE_HOME/.sysfs.err"
+  warn "could not set $1${e:+ ($e)}. This setting is optional: it needs root write access to the kernel's sysfs files (sudo, outside a container; a locked-down kernel refuses even root, 'Operation not permitted'). B-Line installs and serves without it; decode may be a little slower. You can skip it, or set it by hand later (cookbook step 6b)."
+}
 sudo_write() { printf '%s\n' "$1" | sudo tee "$2" >/dev/null; }   # sudo_write VALUE SYSFS_FILE
 uninstall() {
   say "${B}B-Line uninstall$([ $DRY = 1 ] && echo ' (dry run)')${Z}"
@@ -1188,13 +1193,13 @@ else
   info "  2. sudo apt install intel-oneapi-compiler-dpcpp-cpp-2026.2 intel-oneapi-dnnl-devel-2026.1"
   info "scripts/install-deps.sh (Xenithium's) does both, and more: it also adds the kobuk-team intel-graphics PPA (Launchpad), installs"
   info "its GPU packages (runtime 26.35) system-wide, and pins every package it installs in /etc/apt/preferences.d/xenithium-deps.pref."
+  info "A newer GPU runtime already installed (say 26.44) is kept, never downgraded (only --allow-downgrade does that). If the PPA's"
+  info "file store (launchpad.net) does not answer, it stops after about 2 minutes: then use the two apt packages in step 2 above."
   info "B-Line itself runs on the unpacked 26.44 runtime. If you want less on your system, do steps 1 and 2 by hand instead."
   info "Already installed elsewhere? export XEN_ONEAPI=<its 2026.2 folder> (or ONEAPI_ROOT) and run again."
   if confirm_sudo "run scripts/install-deps.sh: Intel's oneAPI apt source + the kobuk-team intel-graphics PPA, apt pins, oneAPI 2026.2, build tools, GPU packages"; then
     act "install oneAPI and build tools" sudo "$REPO/scripts/install-deps.sh"
     ICPX=$(oneapi_find)
-  info "A newer GPU runtime already installed (say 26.44) is kept, never downgraded (only --allow-downgrade does that). If the PPA's"
-  info "file store (launchpad.net) does not answer, it stops after about 2 minutes: then use the two apt packages in step 2 above."
     [ $DRY = 1 ] || { [[ $ICPX == *2026.2* ]] || die "oneAPI 2026.2 still not found after install-deps.sh."; }
   else die "install oneAPI 2026.2 as described above, then run again."; fi
 fi
@@ -1544,7 +1549,7 @@ fi
 
 # card clocks (cookbook 6b): shown; applied only with consent
 info "Optional speed settings (cookbook 6b; every number in our docs used them; not permanent, a reboot resets them):"
-info "  card minimum clock = maximum clock, and PCIe power policy 'performance'. They need root."
+info "  card minimum clock = maximum clock, and PCIe power policy 'performance'. They are optional and need root (sudo); say no to skip them."
 # only the cards this install uses (the drm card numbers do not follow PCI order, so match by PCI address)
 used=" "; for ((i = 0; i < USE_CARDS; i++)); do used="$used${CARD_ADDR[$i]} "; done
 CLK=()
@@ -1571,11 +1576,11 @@ elif info "  ${#LOW[@]} of ${#CLK[@]} clock folder(s) of the cards in use run be
       # the value from before B-Line, kept once (a rerun after a reboot does not overwrite it)
       grep -qF "$d/min_freq " "$BLINE_HOME/clocks.saved" 2>/dev/null || echo "$d/min_freq $v" >> "$BLINE_HOME/clocks.saved"
       plan "$d: min_freq $v -> $r"
-      sudo_write "$r" "$d/min_freq" || warn "could not write $d/min_freq"
+      sudo_write "$r" "$d/min_freq" 2>"$BLINE_HOME/.sysfs.err" || optional_fail "the card clock $d/min_freq"
     done
     if [ -n "$pol" ] && [ "$pol" != performance ]; then
       [ -f "$BLINE_HOME/aspm.saved" ] || echo "$pol" > "$BLINE_HOME/aspm.saved"
-      sudo_write performance "$ASPM" || warn "could not set the PCIe policy"
+      sudo_write performance "$ASPM" 2>"$BLINE_HOME/.sysfs.err" || optional_fail "the PCIe power policy"
     fi
   fi
 else info "  not applied (you can do it later by hand: docs/qwen38.md or docs/b70-cookbook.md step 6b)."; fi

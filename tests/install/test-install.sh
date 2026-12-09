@@ -439,6 +439,9 @@ echo "x" >> "$D/home/my/bf/model-00002-of-00002.safetensors"
 inst --yes --port $((BP+86)) --model-dir "$D/home/my"
 chk "--model-dir files that differ from the pinned revision: warned, the install goes on" bash -c "[ $RC = 0 ] && grep -q 'differ from revision 849378c8db0d' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+# the PCIe policy write refused (no kernel permission): clear message, optional, the install goes on
+FAKE_SYSFS_EPERM=1 CLOCKS=1 machine clk3 2; FAKE_SYSFS_EPERM=1 inst --yes --sudo --port $((BP+85))
+chk "PCIe policy write refused: says what it needs (root) and that it is optional, install continues" bash -c "[ $RC = 0 ] && grep -q 'could not set the PCIe power policy (tee: .*Operation not permitted)' <<<\"\$1\" && grep -q 'This setting is optional: it needs root write access' <<<\"\$1\" && grep -q 'serves without it' <<<\"\$1\"" _ "$OUT"
 # bline-ctl refuses to start a server without its key; stop works without a layout
 machine nokey 1; inst --yes --port $((BP+88)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 : > "$D/home/.bline/api-key"; OUT=$(BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" start 2>&1); RC=$?

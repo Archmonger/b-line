@@ -76,6 +76,7 @@ X
 cat > "$D/bin/sudo" <<X
 #!/bin/sh
 echo "sudo \$*" >> "\$FAKE_CALLS"
+case "\$1:\$2" in "tee:$D/"*pcie_aspm*) [ -z "\${FAKE_SYSFS_EPERM:-}" ] || { echo "tee: \$2: Operation not permitted" >&2; exit 1; } ;; esac
 case "\$1:\$2" in "tee:$D/"*) shift; exec tee "\$@" ;; esac
 echo "fake sudo: refused" >&2; exit 1
 X
