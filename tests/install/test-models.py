@@ -222,7 +222,11 @@ def section2(lib, entries):
           fit["status"] == "fits" and fit["recommended_tp"] == 2 and fit["reasons"] == [], str(fit))
     hw = hw_env(lib, s60, m60, ram=256, disk=500)
     fit = lib.evaluate_fit(e4, hw, None)
-    check("1x B60 / int4 -> does-not-fit", fit["status"] == "does-not-fit", str(fit))
+    check("1x B60 / int4 -> not refused (rc2 supports the 24 GB B60 with its smaller preset)",
+          fit["status"] in ("fits", "fits-slower"), str(fit))
+    check("  ...no reason names a 32 GB card requirement", not any("32 GB" in r for r in fit["reasons"]), str(fit["reasons"]))
+    fit = lib.evaluate_fit(e8, hw, None)
+    check("1x B60 / int8 -> does-not-fit (the 8-bit experts need a 32 GB card)", fit["status"] == "does-not-fit", str(fit))
     check("  ...names the 32 GB card requirement vs the 24 GB found",
           any("32 GB" in r and "24 GB" in r for r in fit["reasons"]), str(fit["reasons"]))
     hw = hw_env(lib, s2, m2, ram=256, disk=20)

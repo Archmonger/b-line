@@ -23,8 +23,8 @@
       "cards_supported": [1, 2],
       "cards_recommended": 2,
       "multi_copy_supported": true,
-      "min_vram_per_card_gib": 32,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 32},
+      "min_vram_per_card_gib": 24,
+      "min_vram_per_card_gib_by_tp": {"1": 24, "2": 24},
       "ram_gib_by_tp": {"1": 29, "2": 29},
       "measured": true,
       "measured_speeds": {
@@ -35,7 +35,7 @@
       },
       "size_source": "docs/install.md step 4 'about 45 GB'; scripts/install.sh BAKED_DL_GIB=45 BAKED_NEED_GIB=60. Disk: docs/install.md 'about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter' = 61 GiB.",
       "ram_source": "scripts/install.sh RAM rule, drift-checked by check-catalog.py: ENGRAM_GIB (21) + RAM_MARGIN_GIB (8) = 29 GiB free for every copy, on 1 or 2 cards. docs/install.md: 'each server copy holds a 21 GB table in RAM and wants 8 GiB spare'.",
-      "vram_source": "32 GB Arc Pro B70 / B65 (PCI e223 / e222). docs/install.md step 1: 'a 24 GB B60 is named and not used'.",
+      "vram_source": "24 GB or more per card: 32 GB Arc Pro B70 / B65 (PCI e223 / e222) run it at full size; a 24 GB Arc Pro B60 (e211) is accepted since rc2 with a smaller preset (XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0, written by scripts/install.sh into copies.env; docs/install.md: 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; README Replications rows 2x B60 332 tok/s and 1x B60 201 tok/s)",
       "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). The DFlash2 drafter is RadixArk's, no licence published (docs/drafting.md): scripts/install.sh downloads it to your disk and never re-hosts it.",
       "install_mode": "bline_install_sh",
       "install_args": ["--bits", "4"],
@@ -51,7 +51,7 @@
         {"file": "docs/install.md", "text": "about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter"},
         {"file": "docs/install.md", "text": "each server copy holds a 21 GB table in RAM and wants 8 GiB spare"},
         {"file": "scripts/install.sh", "text": "BAKED_DL_GIB=45 BAKED_NEED_GIB=60"},
-        {"file": "docs/install.md", "text": "a 24 GB B60 is named and not used"}
+        {"file": "docs/install.md", "text": "24 GB B60 cards are accepted with a plain note about the smaller KV pool"}
       ]
     },
     {
@@ -122,8 +122,8 @@
       "cards_supported": [1, 2],
       "cards_recommended": 2,
       "multi_copy_supported": true,
-      "min_vram_per_card_gib": 32,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 32},
+      "min_vram_per_card_gib": 24,
+      "min_vram_per_card_gib_by_tp": {"1": 24, "2": 24},
       "ram_gib_by_tp": {"1": 29, "2": 29},
       "measured": true,
       "measured_speeds": {
@@ -133,7 +133,7 @@
       },
       "size_source": "docs/install.md: 'about 106 GB' for Qwen's BF16 originals; 'about 190 GB when starting from nothing (106 GB source, 58 GB baked model, 21 GB work folder; the work folder can be deleted afterwards)'.",
       "ram_source": "Serving the bake is the 4-bit model: scripts/install.sh ENGRAM_GIB (21) + RAM_MARGIN_GIB (8) = 29 GiB, drift-checked by check-catalog.py. The bake itself is CPU-only and costs disk, not host RAM (docs/install.md step 5).",
-      "vram_source": "32 GB Arc Pro B70 / B65 after the bake; the bake step itself needs no card.",
+      "vram_source": "24 GB or more per card: 32 GB Arc Pro B70 / B65 (PCI e223 / e222) run it at full size; a 24 GB Arc Pro B60 (e211) is accepted since rc2 with a smaller preset (XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0, written by scripts/install.sh into copies.env; docs/install.md: 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; README Replications rows 2x B60 332 tok/s and 1x B60 201 tok/s)",
       "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). scripts/b70/bake.sh re-bakes the originals locally (round-to-nearest, no calibration data); nothing is re-hosted. Drafter as the 4-bit entry: RadixArk's DFlash2, no licence published.",
       "install_mode": "bline_install_sh",
       "install_args": ["--from-source"],
@@ -142,7 +142,7 @@
       "verbatim_cites": [
         {"file": "docs/install.md", "text": "about 106 GB"},
         {"file": "docs/install.md", "text": "about 190 GB when starting from nothing (106 GB source, 58 GB baked model, 21 GB work folder"},
-        {"file": "docs/install.md", "text": "The pre-baked files were built from Qwen's originals with that script"},
+        {"file": "docs/install.md", "text": "pre-baked files were built from Qwen's originals with that script"},
         {"file": "README.md", "text": "439-443 tok/s"},
         {"file": "README.md", "text": "1,122 tok/s"},
         {"file": "docs/install.md", "text": "the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk"}
@@ -174,8 +174,7 @@
       "measured_speeds": {
         "4_cards": "353 tok/s decode (1 stream); 319 / 592 / 693 / 757 tok/s at 1 / 4 / 8 / 16 streams",
         "2_cards": "145 tok/s decode (1 stream); 120 / 183 / 205 / 214 tok/s at 1 / 4 / 8 / 16 streams",
-        "hard_mode": "4 cards 281 tok/s, 2 cards 130, 1 card 59 (the strict measurement; lower than the easy-mode rows above)",
-        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card) and docs/performance-hard-mode.md"
+        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card)"
       },
       "size_source": "APPROXIMATE, never verified here: no download or disk size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The job spec's catalog table says '~approx (verify)' and gives no number, so download_gib and disk_need_gib are null. Show '~' and ask the user to check the Hugging Face page before downloading.",
       "ram_source": "NOT a repo-doc measurement. The job spec's catalog table gives 64 GiB on 1-2 cards and 32 GiB on 4 cards, which matches the shipped presets: models/presets/qwen38-flash-next.tp1.env and .tp2.env set XEN_MOE_CPU=auto (cold experts read from host RAM), .tp4.env sets XEN_MOE_CPU=off (every expert fits in VRAM). No GiB figure for these is published in README.md or docs/.",
@@ -185,15 +184,13 @@
       "install_args": [],
       "install_cmd": "scripts/bline-ctl.sh models install qwen38-flash-next-w4a16",
       "launch_cmd": "XEN_MODEL_ENV=qwen38-flash-next scripts/start-server.sh",
-      "note": "cards_recommended is 4 because four cards is the fastest measured setup, but the shipped preset defaults to two (models/presets/qwen38-flash-next.env leaves XEN_Q38_TP unset, which its own header says means 2; docs/performance-hard-mode.md: 'two cards are the default of its preset'). A 1- or 2-card box therefore gets fits-slower, naming the measured 2-card speed.",
+      "note": "cards_recommended is 4 because four cards is the fastest measured setup, but the shipped preset defaults to two (models/presets/qwen38-flash-next.env leaves XEN_Q38_TP unset, which its own header says means 2). A 1- or 2-card box therefore gets fits-slower, naming the measured 2-card speed.",
       "verbatim_cites": [
         {"file": "README.md", "text": "**353**"},
-        {"file": "README.md", "text": "319 / 592 / 693 / 757"},
+        {"file": "README.md", "text": "319 / 592 / 693 / **757**"},
         {"file": "README.md", "text": "**145**"},
-        {"file": "README.md", "text": "120 / 183 / 205 / 214"},
-        {"file": "docs/performance-hard-mode.md", "text": "| DFlash 2 | 281 | 264/532/733 |"},
-        {"file": "docs/performance-hard-mode.md", "text": "two cards are the default of its preset"},
-        {"file": "README.md", "text": "1, 2 or 4 Intel Arc Pro B-series cards"},
+        {"file": "README.md", "text": "120 / 183 / 205 / **214**"},
+        {"file": "README.md", "text": "| `qwen38` | 4 / 2 / 1 |"},
         {"file": "models/presets/qwen38-flash-next.tp1.env", "text": "XEN_MOE_CPU=auto"},
         {"file": "models/presets/qwen38-flash-next.tp4.env", "text": "XEN_MOE_CPU=off"}
       ]
@@ -224,12 +221,11 @@
       "measured_speeds": {
         "2_cards": "272 tok/s decode (1 stream); 227 / 461 / 687 / 769 tok/s at 1 / 4 / 8 / 16 streams (DSpine b16)",
         "1_card": "94 tok/s decode (1 stream); 88 / 250 / 314 tok/s at 1 / 4 / 8 streams (no drafter)",
-        "hard_mode": "2 cards 187 tok/s, 1 card 108 (the strict measurement)",
-        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card) and docs/performance-hard-mode.md"
+        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card)"
       },
-      "size_source": "APPROXIMATE, never verified here (~15 GB download, ~20 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates, derived from README.md:241's per-card weight at TP2 (about 6.5 GiB x 2) plus room for the DSpine drafter and the KV pool. Shown as '~' until someone checks the Hugging Face page.",
+      "size_source": "APPROXIMATE, never verified here (~15 GB download, ~20 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates, derived from README.md's per-card weight at TP2 (about 6.5 GiB x 2) plus room for the DSpine drafter and the KV pool. Shown as '~' until someone checks the Hugging Face page.",
       "ram_source": "NOT a repo-doc measurement: the job spec's catalog table gives 16 GiB. README.md and docs/ publish no host-RAM floor for this checkpoint (README.md:241 gives only the per-card weight GiB at TP2).",
-      "vram_source": "README.md:241 'weights per card at TP2 are about 6.5 GiB (Qwen3.8-27B)'. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card; docs/recommended-settings.md:3 measured this family on two 24 GB B60s, and the published 1-card rows ran on 32 GB B70 cards.",
+      "vram_source": "README.md 'VRAM Footprint' row: ~6.5 GiB (Qwen 27B) per card at TP2. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card; docs/qwen38-27b/recommended-settings.md:3 measured this family on two 24 GB B60s, and the published 1-card rows ran on 32 GB B70 cards.",
       "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences'): ukisai's Swift-1.5 W4A16 AutoRound export, plus tencent's DSpine b16 drafter. Neither is distributed with this repository.",
       "install_mode": "upstream_download",
       "install_args": [],
@@ -238,12 +234,11 @@
       "note": "The 1-card easy-mode row ran with no drafter (README.md's Drafter column says 'none'), so its 94 tok/s is the number to quote for a single card.",
       "verbatim_cites": [
         {"file": "README.md", "text": "**272**"},
-        {"file": "README.md", "text": "227 / 461 / 687 / 769"},
+        {"file": "README.md", "text": "227 / 461 / 687 / **769**"},
         {"file": "README.md", "text": "**94**"},
-        {"file": "README.md", "text": "88 / 250 / 314"},
-        {"file": "docs/performance-hard-mode.md", "text": "| DSpine b16 | 187 | 180/433/605 |"},
-        {"file": "README.md", "text": "weights per card at TP2 are about 6.5 GiB (Qwen3.8-27B)"},
-        {"file": "docs/recommended-settings.md", "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"}
+        {"file": "README.md", "text": "88 / 250 / **314**"},
+        {"file": "README.md", "text": "~6.5 GiB (Qwen 27B)"},
+        {"file": "docs/qwen38-27b/recommended-settings.md", "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"}
       ]
     },
     {
@@ -272,13 +267,12 @@
       "measured_speeds": {
         "2_cards": "273 tok/s decode (1 stream); 224 / 448 / 652 / 783 tok/s at 1 / 4 / 8 / 16 streams (DSpine b16)",
         "1_card": "155 tok/s decode (1 stream); 132 / 266 / 389 tok/s at 1 / 4 / 8 streams (DSpine b16)",
-        "hard_mode": "2 cards 173 tok/s, 1 card 102 (the strict measurement)",
-        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card) and docs/performance-hard-mode.md"
+        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card)"
       },
-      "size_source": "APPROXIMATE, never verified here (~15 GB download, ~20 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md:241's per-card weight at TP2 (about 6.5 GiB x 2) plus room for the drafter and KV pool. Shown as '~' until verified.",
+      "size_source": "APPROXIMATE, never verified here (~15 GB download, ~20 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md's per-card weight at TP2 (about 6.5 GiB x 2) plus room for the drafter and KV pool. Shown as '~' until verified.",
       "ram_source": "NOT a repo-doc measurement: the job spec's catalog table gives 16 GiB. The repo docs publish no host-RAM floor for this checkpoint.",
-      "vram_source": "README.md:241 'weights per card at TP2 are about 6.5 GiB (Qwen3.8-27B)'. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card; the published 1-card row ran on a 32 GB B70.",
-      "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences'): dbirks/Qwen3.8-27B-W4A16-AutoRound, which README.md calls 'a copy of the same export; Intel's repository is no longer public'. The optional LoRA adapter (muni501/Qwen3.8-27B-hermes-r32-lora, docs/lora.md) has a licence of its own.",
+      "vram_source": "README.md 'VRAM Footprint' row: ~6.5 GiB (Qwen 27B) per card at TP2. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card; the published 1-card row ran on a 32 GB B70.",
+      "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences'): dbirks/Qwen3.8-27B-W4A16-AutoRound. The optional LoRA adapter (muni501/Qwen3.8-27B-hermes-r32-lora, docs/lora.md) has a licence of its own.",
       "install_mode": "upstream_download",
       "install_args": [],
       "install_cmd": "scripts/bline-ctl.sh models install qwen38-27b-autoround",
@@ -286,11 +280,9 @@
       "note": "models/presets/qwen38-27b-intel.env is the preset that starts this checkpoint (XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound); qwen38-27b.env starts the Swift-1.5 export instead.",
       "verbatim_cites": [
         {"file": "README.md", "text": "**273**"},
-        {"file": "README.md", "text": "224 / 448 / 652 / 783"},
+        {"file": "README.md", "text": "224 / 448 / 652 / **783**"},
         {"file": "README.md", "text": "**155**"},
-        {"file": "README.md", "text": "132 / 266 / 389"},
-        {"file": "docs/performance-hard-mode.md", "text": "| DSpine b16 | 173 | 164/418/601 |"},
-        {"file": "README.md", "text": "a copy of the same export; Intel's repository is no longer public"},
+        {"file": "README.md", "text": "132 / 266 / **389**"},
         {"file": "models/presets/qwen38-27b-intel.env", "text": "XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound"}
       ]
     },
@@ -319,24 +311,24 @@
       "measured": true,
       "measured_speeds": {
         "2_cards": "140 / 211 / 316 / 379 tok/s total at 1 / 2 / 4 / 6 streams; 255-261 tok/s for 4 users at ~90k context; decode deep in a document 107 (32k) / 108 (109k) tok/s; prefill 3,315 tok/s shallow and ~2,700 deep (two Arc Pro B60s, DSpine b16, 6 slots, trained QSA bank)",
-        "source": "docs/trained-k8v4-qsa.md 'Recommended configuration (fastest measured)' and docs/recommended-settings.md (the same checkpoint and settings); it is not in the README easy-mode table, which measures the W4A16 exports"
+        "source": "docs/trained-k8v4-qsa.md 'Recommended configuration (fastest measured)' and docs/qwen38-27b/recommended-settings.md (the same checkpoint and settings); it is not in the README easy-mode table, which measures the W4A16 exports"
       },
-      "size_source": "APPROXIMATE, never verified here (~15 GB download, ~20 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md:241's per-card weight at TP2 (about 6.5 GiB x 2). Shown as '~' until verified. The trained QSA bank is a further download (Wrapzii/xenithium-qsa-v3-qwen3.8-27b) whose size the docs do not give either.",
+      "size_source": "APPROXIMATE, never verified here (~15 GB download, ~20 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md's per-card weight at TP2 (about 6.5 GiB x 2). Shown as '~' until verified. The trained QSA bank is a further download (Wrapzii/xenithium-qsa-v3-qwen3.8-27b) whose size the docs do not give either.",
       "ram_source": "NOT a repo-doc measurement: the job spec's catalog table gives 16 GiB. The repo docs publish no host-RAM floor for this checkpoint.",
-      "vram_source": "24 GB: docs/recommended-settings.md:3 'A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)', and models/presets/swift15-27b-int4-baked-qsa.env pins 6 slots and a 884,416-token pool with its own comment 'the most that fit next to the trained summaries and the prefix cache on 24 GB cards'. No 1-card measurement is published, so 24 GB is quoted for both and flagged.",
+      "vram_source": "24 GB: docs/qwen38-27b/recommended-settings.md:3 'A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)', and models/presets/swift15-27b-int4-baked-qsa.env pins 6 slots and a 884,416-token pool with its own comment 'the most that fit next to the trained summaries and the prefix cache on 24 GB cards'. No 1-card measurement is published, so 24 GB is quoted for both and flagged.",
       "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences'): Launch80's Swift-1.5 Uncensored GPTQ int4 baked checkpoint. The preset also needs the trained selector bank (Wrapzii/xenithium-qsa-v3-qwen3.8-27b), a separate download that is not shipped with the checkpoint.",
       "install_mode": "upstream_download",
       "install_args": [],
       "install_cmd": "scripts/bline-ctl.sh models install swift15-27b-int4-baked",
       "launch_cmd": "XEN_MODEL_ENV=swift15-27b-int4-baked-qsa scripts/start-server.sh",
-      "note": "The preset must be named (XEN_PRESET_EXPLICIT=1): without the trained bank it refuses to load (models/presets/swift15-27b-int4-baked-qsa.env header, docs/recommended-settings.md). README.md's supported-models row says 'DFlash 2 only: DSpine needs a bf16 head', while docs/server-env.md and the shipped preset both use DSpine b16 with this int4 head ('an int4-only GPTQ head (swift15-27b-int4-baked)'); the catalog follows the shipped preset and records the contradiction.",
+      "note": "The preset must be named (XEN_PRESET_EXPLICIT=1): without the trained bank it refuses to load (models/presets/swift15-27b-int4-baked-qsa.env header, docs/qwen38-27b/recommended-settings.md). README.md's supported-models row says its drafter is `qwen38-27b-dflash2-int4-gptq` or `dflash2` '(DSpine requires bf16 ...)', while docs/server-env.md and the shipped preset both use DSpine b16 with this int4 head ('an int4-only GPTQ head (swift15-27b-int4-baked)'); the catalog follows the shipped preset and records the contradiction.",
       "verbatim_cites": [
         {"file": "docs/trained-k8v4-qsa.md", "text": "Two Arc Pro B60s, Swift-1.5 27B GPTQ int4 baked, DSpine b16 drafter, 6 slots. Results: 1 / 2 / 4 / 6 streams at 140 / 211 / 316 / 379 tok/s total"},
         {"file": "docs/trained-k8v4-qsa.md", "text": "decode deep in a document 107 (32k) / 108 (109k) tok/s, prefill 3,315 tok/s shallow and ~2,700 deep"},
-        {"file": "docs/recommended-settings.md", "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"},
+        {"file": "docs/qwen38-27b/recommended-settings.md", "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"},
         {"file": "models/presets/swift15-27b-int4-baked-qsa.env", "text": "the most that fit next to the trained summaries and the prefix cache on 24 GB cards"},
         {"file": "docs/server-env.md", "text": "an int4-only GPTQ head (`swift15-27b-int4-baked`)"},
-        {"file": "README.md", "text": "DFlash 2 only: DSpine needs a bf16 head"}
+        {"file": "README.md", "text": "*(DSpine requires bf16"}
       ]
     },
     {
@@ -363,12 +355,12 @@
       "ram_gib_by_tp": {"1": 16, "2": 16},
       "measured": false,
       "measured_speeds": {
-        "note": "No measured speed is published for this checkpoint anywhere in this repository. It is absent from the README easy-mode table, from docs/performance-hard-mode.md and from docs/models.md (which publishes no speeds at all). Nothing here may be quoted as a speed; measure it with xenithium-bench and add the row.",
-        "source": "absence checked in README.md, docs/performance-hard-mode.md, docs/models.md, docs/qwen4-quant.md and docs/bench.md on 2026-12-08"
+        "note": "No measured speed is published for this checkpoint anywhere in this repository. It is absent from the README easy-mode table, from docs/models.md (which publishes no speeds at all). Nothing here may be quoted as a speed; measure it with xenithium-bench and add the row.",
+        "source": "absence checked in README.md, docs/models.md, docs/qwen4-quant.md and docs/bench.md on 2026-12-08"
       },
-      "size_source": "APPROXIMATE, never verified here (~18 GB download, ~24 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md:241's per-card weight at TP2 (about 8.8 GiB x 2). Shown as '~' until verified.",
+      "size_source": "APPROXIMATE, never verified here (~18 GB download, ~24 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md's per-card weight at TP2 (about 8.8 GiB x 2). Shown as '~' until verified.",
       "ram_source": "NOT a repo-doc measurement: the job spec's catalog table gives 16 GiB. The repo docs publish no host-RAM floor for this checkpoint.",
-      "vram_source": "README.md:241 'weights per card at TP2 are about ... 8.8 GiB (Nanbeige)'. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card; no published benchmark row exists for either.",
+      "vram_source": "README.md 'VRAM Footprint' row: ~8.8 GiB (Nanbeige) per card at TP2. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card; no published benchmark row exists for either.",
       "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences'): Nanbeige/Nanbeige4.3-33B-INT4. README.md: 'no drafter in the checkpoint', so this entry has no drafter_repo.",
       "install_mode": "upstream_download",
       "install_args": [],
@@ -376,8 +368,8 @@
       "launch_cmd": "XEN_MODEL_ENV=nanbeige43-33b scripts/start-server.sh",
       "note": "measured false on purpose: the UI and CLI must show 'no published measurement' rather than a number. models/presets/nanbeige43-33b.env runs TP2 with 8 slots and a 262,144-token context; .tp1.env drops to 4 slots.",
       "verbatim_cites": [
-        {"file": "README.md", "text": "weights per card at TP2 are about 6.5 GiB (Qwen3.8-27B), 8.8 GiB (Nanbeige) and 10.5 GiB (Flint)"},
-        {"file": "README.md", "text": "no drafter in the checkpoint"},
+        {"file": "README.md", "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"},
+        {"file": "README.md", "text": "(https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |"},
         {"file": "models/presets/nanbeige43-33b.env", "text": "XEN_MODEL=~/models/nanbeige43-33b-int4"}
       ]
     },
@@ -407,12 +399,11 @@
       "measured_speeds": {
         "2_cards": "502 tok/s decode (1 stream); 466 / 704 / 829 tok/s at 1 / 4 / 8 streams (DFlash 2, 8 slots)",
         "1_card": "334 tok/s decode (1 stream); 312 / 456 / 534 tok/s at 1 / 4 / 8 streams (DFlash 2, 8 slots)",
-        "hard_mode": "2 cards 422 tok/s, 1 card 278 (the strict measurement; the 1-card row uses models/presets/flint-int4.tp1.env, 8 slots and a 262,144-token max context)",
-        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card) and docs/performance-hard-mode.md"
+        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card)"
       },
-      "size_source": "APPROXIMATE, never verified here (~22 GB download, ~28 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md:241's per-card weight at TP2 (about 10.5 GiB x 2) plus room for the drafter and KV pool. Shown as '~' until verified.",
+      "size_source": "APPROXIMATE, never verified here (~22 GB download, ~28 GB disk): no size for this checkpoint is published in README.md, docs/models.md or docs/install.md. The figures are the job spec's estimates from README.md's per-card weight at TP2 (about 10.5 GiB x 2) plus room for the drafter and KV pool. Shown as '~' until verified.",
       "ram_source": "NOT a repo-doc measurement: the job spec's catalog table gives 16 GiB. The repo docs publish no host-RAM floor for this checkpoint.",
-      "vram_source": "README.md:241 'weights per card at TP2 are about ... 10.5 GiB (Flint)' and 'Flint fits on one card at its full 262K context with int8 KV'. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card.",
+      "vram_source": "README.md 'VRAM Footprint' row: ~10.5 GiB (Flint) per card at TP2, and 'full 262K context on a single card'. The job spec's table gives 24 GB at 2 cards and 32 GB at 1 card.",
       "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences'): RecursiveSI/flint-int4. Its DFlash 2 drafter (folder flint-dflash2) is named in README.md's supported-models table and in docs/server-env.md, but no Hugging Face repository for it is published anywhere in this repository, so drafter_repo is null here rather than guessed.",
       "install_mode": "upstream_download",
       "install_args": [],
@@ -421,12 +412,11 @@
       "note": "drafter_local_name flint-dflash2 is the folder name the docs use; the download repository is not published, so the CLI must say so instead of inventing a repo id. models/presets/flint-int4.tp1.env is the one-card preset (4 slots, 262,144 context).",
       "verbatim_cites": [
         {"file": "README.md", "text": "**502**"},
-        {"file": "README.md", "text": "466 / 704 / 829"},
+        {"file": "README.md", "text": "466 / 704 / **829**"},
         {"file": "README.md", "text": "**334**"},
-        {"file": "README.md", "text": "312 / 456 / 534"},
-        {"file": "docs/performance-hard-mode.md", "text": "Flint's one-card row"},
-        {"file": "README.md", "text": "Flint fits on one card at its full 262K context with int8 KV"},
-        {"file": "README.md", "text": "weights per card at TP2 are about 6.5 GiB (Qwen3.8-27B), 8.8 GiB (Nanbeige) and 10.5 GiB (Flint)"}
+        {"file": "README.md", "text": "312 / 456 / **534**"},
+        {"file": "README.md", "text": "full 262K context on a single card"},
+        {"file": "README.md", "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"}
       ]
     }
   ]
