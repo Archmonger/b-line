@@ -221,9 +221,9 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
     }
     // input_text / output_text: the Responses API's names for a text part (the payload field is "text" for all three)
     const char *field = *type == "text" || *type == "input_text" || *type == "output_text" ? "text"
-                        : *type == "refusal" ? "refusal"
-                        : *type == "thinking" ? "thinking"
-                                              : nullptr;
+                        : *type == "refusal"                                                ? "refusal"
+                        : *type == "thinking"                                               ? "thinking"
+                                                                                            : nullptr;
     if (field) {
       const Value *t = p.get(field);
       if (!t || t->is_null()) {
