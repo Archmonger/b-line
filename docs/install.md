@@ -45,6 +45,7 @@ root.
 Full hardware, PCIe topology, expected speeds, settings, and model-download plan: [docs/qwen38.md](qwen38.md).
 
 - **Default layout:** 4 cards per copy (`--copies-of 4`, `XEN_SLOTS=64`, all 58.03 GiB of experts in VRAM) whenever 4 or more 32 GB cards are selected; automatically chooses 2-card (`--copies-of 2`, 16 slots, cold experts in RAM) on 2–3 cards or 1-card (`--copies-of 1`, 4 slots, cold experts in RAM) on 1 card. On 5–7 cards with `--copies-of 4`, leftover cards stay unused rather than mixing a full-VRAM 4-card copy with slower RAM-expert copies behind one router.
+- **PCIe link check (a warning only):** `check-pcie-topo.py` also reads each card's link width and its bridges' (see [qwen38.md](qwen38.md) "PCIe link check"); `scripts/start-server.sh` runs it and prints a warning when a card runs below its link width or hangs off a narrower link such as the chipset's. It never changes anything or stops a start.
 - **PCIe root-complex safety check:** Before installing or serving any multi-card Qwen3.8 copy, the installer runs `scripts/b70/check-pcie-topo.py` (Linux sysfs `pciDDDD:BB` matching `src/util/transport.cpp`, with `lspci -Dtv` fallback):
   - **All cards in one root complex:** selects direct P2P (`XEN_P2P_MODE=peer`) for full ~250 (1 user, busy box) / 746 / 935 tok/s speed.
   - **Cards split across multiple root complexes (or unknown topology):** with default `--p2p auto`, prints a clear warning and **automatically switches to host-staged mode (`XEN_P2P_MODE=host`)** so cards never issue cross-RC peer BAR writes that can trigger AMD EPYC Data Fabric sync floods / hard resets. If 4 cards on a larger machine share one root complex, it prints the exact `--pci ...` command to select them.
@@ -100,6 +101,8 @@ copies; if RAM allows fewer copies than cards, the installer says so and leaves 
 | `--small-cards` | EXPERIMENTAL: also accept 10-16 GB Battlemage cards (Arc B580 `e20b`, B570 `e20c`, Arc Pro B50 `e212`): one card per copy, the 12 or 16 GB preset, 4-bit model only, most experts in host RAM (about 45 GiB of RAM). Never run on a native card yet; speeds are estimates. Without the flag those cards are listed and left alone; Alchemist cards (A770 ...) are never used. See [SMALLCARD.md](SMALLCARD.md). |
 | `--no-serve` | stop after step 5 (checks, runtime, build, model, bake): nothing is started. Busy cards and ports are only warned about, so the long steps can run while the cards still serve something else. Run again without it to serve. |
 | `--from-source` | do not download the pre-baked model: download Qwen's BF16 originals (about 106 GB) and bake them here with `scripts/b70/bake.sh`, as before. The 8-bit pre-baked files were built from Qwen's originals with that script (round-to-nearest, no calibration data), so `--bits 8 --from-source` rebuilds them: compare the result with `qwen4-35b-a3b-bline-int8.sha256`. The 4-bit pre-baked experts are GPU-calibrated (AutoRound, public data only) and are better than what this script bakes (round-to-nearest); `--from-source` gives the plain round-to-nearest model, whose files differ from `qwen4-35b-a3b-bline-int4.sha256`. |
+| `--low-ram MODE` | `auto` (default), `on` or `off`. On a qwen4 host with less than 40 GiB of RAM, `auto` writes `XEN_PLE_RESIDENT=0` and `XEN_PREFIX_CACHE_GIB=3` into `copies.env` and prints that it did, with the reason; `on` and `off` force the choice. See "Low-RAM hosts". |
+| `--build-from-source` | build the engine here from the source tree (the default today; see "Building from source"). Accepted so a script can say it explicitly; it never turns on a download of a prebuilt engine, because there is none. Not the same as `--from-source`, which is about the model files. |
 | `--force` | run the driver and build steps again (the model files and the bake are found by content) |
 | `--uninstall` | stop the servers and remove only what the installer added (see below) |
 | `--purge-models` | with `--uninstall`: also delete model files the installer downloaded or baked |
@@ -111,12 +114,29 @@ Environment: `BLINE_HOME` (state, key, logs, spill; default `~/.local/share/blin
 
 ## Low-RAM hosts (32 GB system RAM)
 
-Reported in nxtlvlyt/b-line issues #11 and #12. The defaults assume a host with plenty of RAM. On a 32 GB machine set two things (for the installer's copies, in `$BLINE_HOME/copies.env`; for a hand-started server, as environment variables of `scripts/start-server.sh`):
+Reported in nxtlvlyt/b-line issues #11 (dzbodula) and #12 (deriknel). The defaults assume a host with plenty of RAM. On a 32 GB machine two things need to be set:
 
 - `XEN_PLE_RESIDENT=0`. The default copies the 21.1 GB per-layer (PLE) table into RAM; that table plus the 8 GiB of spare room does not fit in 32 GB. With `0` the rows are read through the page cache instead.
 - `XEN_PREFIX_CACHE_GIB=3`. The default pins 8 GiB of host RAM for the prefix cache's snapshots; on a desktop that pushed the machine into swap. A smaller cache remembers fewer finished conversations, so more prompts are read again.
 
-Nothing else changes. The installer does not choose these values for you yet.
+Nothing else changes. **The installer picks these for you** (`--low-ram auto`, the default, qwen4 only): when the host has less than 40 GiB of RAM (a 32 GB machine reads about 31 GiB) it prints `low-RAM settings: ON, chosen for you (...)` and, on a real run, writes the two lines into `$BLINE_HOME/copies.env`, once, when that file does not exist yet. A `copies.env` you already have is never touched: the installer names the missing lines in a warning instead. `--low-ram off` skips it, `--low-ram on` forces it on a bigger host. For a hand-started server, set the two variables in the environment of `scripts/start-server.sh`. The same file also carries the 24 GB card preset (issue #6) when both apply.
+
+## Building from source (`--build-from-source`)
+
+Step 3 of the installer always compiles the engine on your machine, with the toolchain the numbers were measured on
+(oneAPI 2026.2 DPC++ with `icpx`, oneDNN, Level Zero, and the 26.44 compute runtime's `ocloc` for ahead-of-time device
+code). There is no prebuilt engine to download. `--build-from-source` says that explicitly and changes nothing else; it is
+not `--from-source`, which decides where the **model** comes from (Qwen's BF16 originals baked here, instead of the
+pre-baked download).
+
+- **Through the installer:** `scripts/install.sh --build-from-source --no-serve` does everything except start the servers (checks, runtime, build, model, bake). The build uses all cores
+  (`JOBS=N` to lower it on a small machine) and takes roughly 10-20 minutes.
+- **By hand, as the installer does:** `scripts/b70/build.sh` (add `--test` for the host test gates). It needs `NEO_DIR` (the unpacked runtime, `scripts/b70/get-neo-26.44.sh`),
+  oneAPI 2026.2 (`XEN_ONEAPI`), and optionally `ZE_LOADER_DIR` (`scripts/b70/build-ze-loader.sh`). The generic route, without our device-code step, is `scripts/build-host.sh [target...]`.
+- **In a container:** the Dockerfile's stages are `deps` (compiler, oneDNN, build tools from `scripts/install-deps.sh`), `build` (the engine, then the host gates) and `runtime`. `scripts/docker.sh build` builds all three. To use only the toolchain,
+  `docker build -f docker/Dockerfile --target deps -t bline-deps .` gives an image with the compiler and nothing of ours; mount the source tree into it and run `scripts/build-host.sh` there. `memlock` must be unlimited when the server runs in a container (`compose.yaml` sets it).
+- **Before you start:** `scripts/install-deps.sh` (which the installer offers when oneAPI is missing) adds Intel's apt repository and the kobuk-team PPA, installs that PPA's GPU packages system-wide and pins them in `/etc/apt/preferences.d/xenithium-deps.pref`; that can hold back or downgrade the host's own GPU packages. If you would rather not, install the two oneAPI packages by hand, as the installer shows.
+- **Answers to read:** the server's `message.reasoning` (and `delta.reasoning` when streaming) hold the thinking; the reply is in `content`. `max_tokens` counts the reasoning tokens too, so a long thought can leave `content` empty: raise `max_tokens`, or set `XEN_THINKING_BUDGET` (see [qwen4-best-answers.md](qwen4-best-answers.md)).
 
 ## 8-bit experts (`--bits 8`)
 

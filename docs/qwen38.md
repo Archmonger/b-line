@@ -116,6 +116,15 @@ done
 
 Look at the `pciDDDD:BB` component in each printed path (for example `pci0000:80` vs `pci0000:00` and `pci0000:40`). If all 4 cards print the same `pciDDDD:BB`, they share one root complex.
 
+### PCIe link check (warnings only)
+
+`check-pcie-topo.py` also reads the **slot link** of every card (the link at the host's root port: the card itself reports a small internal link behind its own PCIe switch, which says nothing about the slot) and warns when:
+
+- a x16 card (Arc Pro B70 / B65) sits in a slot that is x8 or narrower. The Reddit r/IntelArcPro report of two B70 on a x8/x8 bifurcated board (233 tok/s for one user, about 1500 at 8 users, which looked like two one-card copies and not tensor parallel) is this case. One card still works; tensor parallel across the cards and the model load are slower;
+- a card hangs off the chipset: an Intel PCH root port, or more bridges between the root port and the card than the card's own switch pair (an extra switch, usually the chipset). The chipset's link to the CPU (usually x4) is shared with everything else on it. A card behind the chipset also counts as sitting on the same root complex as the others in the root-complex check, which says nothing about its bandwidth.
+
+Cards lower their link width when idle, so the check uses the width the root port is set up for (its maximum), not the width at this moment. `scripts/start-server.sh` runs `check-pcie-topo.py --warn-only` and prints what it finds to stderr; it never changes a setting or stops the start. `XEN_TOPO_CHECK=0` turns it off. Run it by hand to see the layout: `python3 -I scripts/b70/check-pcie-topo.py`.
+
 ### What to do if your cards span multiple root complexes
 
 1. **Best performance:** Move all 4 cards into slots wired to the **same** PCIe root complex (or onto one 4-slot PCIe switch backplane/riser). If you have an 8- or 12-card machine where 4 cards already share a root complex, `scripts/install.sh --model qwen38` prints a `--pci <bdf1>,<bdf2>,<bdf3>,<bdf4>` tip naming those 4 cards.

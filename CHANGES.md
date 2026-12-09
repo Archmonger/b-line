@@ -18,6 +18,15 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## rc5 (in progress, batch 1)
+
+- Kernel guard for `XEN_UNCOMPRESSED=all` on Linux older than 7.2: the engine, `scripts/start-server.sh` and the installer warn and use `peer` (override `XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1`). Finding and fix by bodogfoo (commit `ced688b`, issue #15); host test `kernel-guard-host`.
+- Installer picks the low-RAM settings (`XEN_PLE_RESIDENT=0`, `XEN_PREFIX_CACHE_GIB=3`) on a host under 40 GiB of RAM, prints what it chose, `--low-ram auto|on|off`. From dzbodula (#11) and deriknel (#12).
+- Docs: "Building from source" (`--build-from-source`, the container route, `install-deps.sh` warning, the `reasoning` field and `max_tokens`) for ufaf0052's B60 report (#6); the low-RAM note now says the installer does it.
+- PCIe link check in `check-pcie-topo.py` (slot width of x16 cards, chipset-attached cards), run by `start-server.sh` as a warning only (`XEN_TOPO_CHECK=0` to skip). Prompted by the r/IntelArcPro 2x B70 x8/x8 report and deriknel (#12).
+- Router: the copy's slot is given back before the client gets the last bytes of an answer (the "40 requests at once" test flaked because a fast client could still see the slot in use).
+- rc4 host-test fixes: `launch` (XEN_W8_ONE_CARD in the launcher schema, as proposed by Archmonger in #8; the two ranking checks no longer depend on a built server) and `thinking-budget-host` (the close's room counts the block's end token; no drafts after the engine's close; two stale checks).
+
 ## rc4 (8 Dec 2026, Eastern): picks from upstream Xenithium v0.1.0, tool-call fixes, small cards
 
 Picked from Niluthon's Xenithium `v0.1.0` (tag `b088533`) with `git cherry-pick -x`, original author and message kept; the

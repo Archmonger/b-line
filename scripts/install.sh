@@ -63,6 +63,7 @@ ENGRAM_GIB=21          # Qwen4: the server copies this table into RAM at load, o
 RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
 FROM_SOURCE=0
+BUILD_FROM_SOURCE=0         # --build-from-source: compile the engine here (what the installer always does)
 LOW_RAM_REQ=auto            # --low-ram auto|on|off
 LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads about 31 GiB)
 LOW_RAM_PRESET="XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3"   # issues #11 (32 GB, 2x B65) and #12
@@ -131,6 +132,7 @@ Flags:
   --no-serve            stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
                         that are busy now are only warned about. Run again without it to serve.
   --force               run the driver and build steps again (model files and the bake are found by content)
+  --build-from-source   compile the engine on this machine (the installer always does; there is no prebuilt engine). Not --from-source.
   --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
   --small-cards         (qwen4 only) EXPERIMENTAL: also accept 12-16 GB Battlemage cards (Arc B580, Arc Pro B50): one card per
                         copy, the smallcard preset (docs/SMALLCARD.md), most experts in host RAM. Without it those cards are listed and left alone.
@@ -147,7 +149,7 @@ EOF
 while [ $# -gt 0 ]; do
   case $1 in
     --model) MODEL_KIND=${2:?--model qwen4|qwen38}; shift ;;
-    --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;;
+    --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;; --build-from-source) BUILD_FROM_SOURCE=1 ;;
     --bits) BITS=${2:?--bits 4|8}; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
@@ -1198,6 +1200,7 @@ mark_done runtime
 # ---- 3 build ----------------------------------------------------------------------------------------------------
 step 3 "build (compile the server, run the host tests)"
 export BUILD=$BD   # build.sh and bake.sh read BUILD
+[ "$BUILD_FROM_SOURCE" = 0 ] || info "--build-from-source: the engine is compiled here from this source tree (no prebuilt engine exists; this is what happens without the flag too)."
 LOADER_ENV=(env); [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || LOADER_ENV=(env "ZE_LOADER_DIR=$ZE_LOADER_DIR")
 if done_step build && [ -x "$BD/xenithium-server" ]; then skip "already built: $BD/xenithium-server"
 else

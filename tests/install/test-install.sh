@@ -960,6 +960,13 @@ chk "start-server.sh: XEN_TOPO_CHECK=0 skips the check" bash -c "! grep -q 'PCIe
 mktopo x16 0xe223 0000:00:01.1 16 16
 SO=$(ss2)
 chk "start-server.sh: a x16 slot: silent" bash -c "! grep -q 'PCIe link' <<<\"\$1\"" _ "$SO"
+echo "== --build-from-source"
+machine bfs 1
+inst --dry-run --build-from-source --port $BP
+chk "--build-from-source: accepted, dry run builds nothing and downloads nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
+inst --yes --no-serve --build-from-source --port $((BP+180))
+chk "--build-from-source real run: says the engine is compiled here, build.sh runs once, exit 0" bash -c "[ $RC = 0 ] && grep -q -- '--build-from-source: the engine is compiled here' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
+chk "--help lists --build-from-source and tells it from --from-source" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--build-from-source   compile the engine' && '$RR/scripts/install.sh' --help | grep -q -- '--from-source '"
 echo
 echo "$PASS passed, $FAIL failed"
 [ $FAIL = 0 ]
