@@ -19,6 +19,8 @@ included here; its page now lists Apache-2.0, checked 8 Dec 2026). Qwen4-35B-A3B
 |---|---:|---:|
 | 1 user, decode | 439-443 tok/s | 334 tok/s |
 | 16 users at once, total | 1,122 tok/s | 773 tok/s |
+
+*Which run is which:* the table, the picture above and the cookbook figures (439-443 / 1,122) are from our early hand-started measurements on the first Qwen4 build. For rc3 the same-script re-measure on the unified engine reads 440 tok/s (2 cards) and 323 (1 card) for one user, against 432 and 322 for rc2's own chart run; the rc2 card gate read 1,060 for 16 users on 2 cards (a busier box than the hand-started run) and the rc3 gate 1,123 against rc2's 1,119. Treat these as the same speed, not a gain.
 | longest prompt tested | 1M tokens | 192K tokens |
 | 1 user, drafter off / on (one card, 18 runs, same text) | | 141 / 322 tok/s (median) |
 
@@ -152,8 +154,8 @@ downloads directly from Hugging Face to your disk and checks every large file ag
 Community reports with other inference engines see roughly **~85 tok/s on 1x Arc Pro B70** and **under 150 tok/s on
 4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measured **~250 tok/s for 1 user on normal answers (311 on pure writing) / 746 tok/s for 16 users together / 935
 tok/s for 64 users together** (8 Dec 2026: all 58.03 GiB of symmetric int4 experts in VRAM, `int8-v4` KV cache, DFlash 2
-drafter, 64 slots). The 1-user figures are medians of the 8 Dec parity run (run 20261208T231755Z), taken while other jobs
-kept the box busy (load 5-23). An earlier build of ours read 298 tok/s for 1 user on a quiet box (7 Dec). Greedy output is identical to our production build (8 of 8 prompts). This is part of the rc3 **prerelease** branch.
+drafter, 64 slots). The 746 / 935 figures are from our earlier preview card gate (8 Dec); the 1-user figures are medians of the 8 Dec parity run, taken while other jobs
+kept the box busy. The rc3 gate (9 Dec) read 247 tok/s on normal answers and 310 on pure writing, about even with the previous build. An earlier build of ours read 298 tok/s for 1 user on a quiet box (7 Dec). Greedy output is identical to our production build (8 of 8 prompts). This is part of the rc3 **prerelease** branch.
 
 > **Our own int4 checkpoint:** B-Line's int4 checkpoint ([`nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4`](https://huggingface.co/nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4)) is now on Hugging Face. The installer downloads Intel's public checkpoint by default (the speeds on this page were measured with it); to use ours, download it yourself and point `--model-dir` at the folder.
 
