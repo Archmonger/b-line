@@ -1193,6 +1193,8 @@ else
   if confirm_sudo "run scripts/install-deps.sh: Intel's oneAPI apt source + the kobuk-team intel-graphics PPA, apt pins, oneAPI 2026.2, build tools, GPU packages"; then
     act "install oneAPI and build tools" sudo "$REPO/scripts/install-deps.sh"
     ICPX=$(oneapi_find)
+  info "A newer GPU runtime already installed (say 26.44) is kept, never downgraded (only --allow-downgrade does that). If the PPA's"
+  info "file store (launchpad.net) does not answer, it stops after about 2 minutes: then use the two apt packages in step 2 above."
     [ $DRY = 1 ] || { [[ $ICPX == *2026.2* ]] || die "oneAPI 2026.2 still not found after install-deps.sh."; }
   else die "install oneAPI 2026.2 as described above, then run again."; fi
 fi

@@ -445,7 +445,11 @@ copy of yours is kept as `models/qwen4-35b-a3b.env.before-bline` first).
 **What needs root.** Only: build tools through apt, the card clocks and PCIe power policy, and oneAPI when it is missing,
 through Xenithium's `scripts/install-deps.sh`. That script does more than oneAPI: it adds Intel's oneAPI apt source and the
 kobuk-team intel-graphics PPA (Launchpad), installs that PPA's GPU packages (runtime 26.35, which B-Line does not use)
-system-wide, and pins every package it installs in `/etc/apt/preferences.d/xenithium-deps.pref`. If you want less on your
+system-wide, and pins every package it installs in `/etc/apt/preferences.d/xenithium-deps.pref`. A newer package already
+installed (for example runtime 26.44 against the lock's 26.35) is kept: not downloaded, not pinned back, not downgraded
+(`scripts/install-deps.sh --allow-downgrade` is the explicit way to replace it). The locked 26.35 files that have left the
+PPA's index are fetched from Launchpad's file store; if it does not answer, the script stops after about 2 minutes
+(`XEN_DEPS_FETCH_BUDGET` seconds) and names the fix below. If you want less on your
 system, install the two oneAPI packages by hand as the installer shows. Each root step is asked with its reason; without
 a terminal, pass `--sudo` or do the step yourself and run again.
 
