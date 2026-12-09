@@ -214,6 +214,15 @@ try:
     [t.start() for t in th]; [t.join() for t in th]
     c = http.client.HTTPConnection("127.0.0.1", rp6); c.request("GET", "/router/status", headers={"Authorization": "Bearer " + KEY}); st6 = json.loads(c.getresponse().read())
     check("40 requests at once: all 200, all slots given back", all(v == 200 for v in res.values()) and all(x["inflight"] == 0 for x in st6["copies"]), (sorted(set(res.values())), st6))
+    # the slot is given back before the client has the last bytes: a status read right after every reply never sees it in use
+    # (it was released after the final write, so a fast client raced the release; the flake of "40 requests at once")
+    stale = 0
+    for i in range(300):
+        post(rp6, "slot race %d" % i)
+        c = http.client.HTTPConnection("127.0.0.1", rp6); c.request("GET", "/router/status", headers={"Authorization": "Bearer " + KEY})
+        if any(x["inflight"] for x in json.loads(c.getresponse().read())["copies"]): stale += 1
+        c.close()
+    check("a status read right after a reply never sees its slot in use (300 replies)", stale == 0, stale)
     # HEAD keeps the copy's Content-Length
     c = http.client.HTTPConnection("127.0.0.1", rp6, timeout=10); c.request("HEAD", "/v1/models", headers={"Authorization": "Bearer " + KEY}); r = c.getresponse(); r.read(); c.close()
     check("HEAD /v1/models: Content-Length passed on", r.status == 200 and (r.getheader("Content-Length") or "0") != "0", r.getheaders())

@@ -289,6 +289,7 @@ def make_handler(pool, key, args):
             started = False   # the status line went to the client
             writing = False   # True while we write to the client (an error then is the client's, not the copy's)
             ok = True
+            released = False
             port = b.url.rsplit(":", 1)[1]
             try:
                 conn = http.client.HTTPConnection(b.host, b.port, timeout=args.connect_timeout)
@@ -322,6 +323,12 @@ def make_handler(pool, key, args):
                         chunk = resp.read1(65536)
                         if not chunk:
                             break
+                        if resp.isclosed() and not released:
+                            # the copy has sent its whole answer: its slot is free now, before the last bytes reach the client.
+                            # Released after the write, a client that already holds the full answer could still see the
+                            # slot in use (a status read right after a reply raced the release).
+                            released = True
+                            pool.release(b, served=True)
                         writing = True
                         self.wfile.write(chunk)
                         self.wfile.flush()
@@ -354,7 +361,8 @@ def make_handler(pool, key, args):
             finally:
                 if conn is not None:
                     conn.close()
-                pool.release(b, served=ok)
+                if not released:
+                    pool.release(b, served=ok)
 
     return H
 
