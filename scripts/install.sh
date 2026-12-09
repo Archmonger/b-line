@@ -63,6 +63,9 @@ ENGRAM_GIB=21          # Qwen4: the server copies this table into RAM at load, o
 RAM_MARGIN_GIB=8       # ... and wants this much more available
 SLOTS=16
 FROM_SOURCE=0
+LOW_RAM_REQ=auto            # --low-ram auto|on|off
+LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads about 31 GiB)
+LOW_RAM_PRESET="XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3"   # issues #11 (32 GB, 2x B65) and #12
 unset BITS; BITS=4
 
 # ---- pinned sources (Qwen3.8-Flash-Next) ------------------------------------------------------------------------
@@ -131,6 +134,9 @@ Flags:
   --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
   --small-cards         (qwen4 only) EXPERIMENTAL: also accept 12-16 GB Battlemage cards (Arc B580, Arc Pro B50): one card per
                         copy, the smallcard preset (docs/SMALLCARD.md), most experts in host RAM. Without it those cards are listed and left alone.
+  --low-ram MODE        auto (default) | on | off. On a host with less than 40 GiB of RAM (qwen4) the installer writes the
+                        low-RAM settings XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3 into copies.env (issues #11, #12; see
+                        docs/install.md "Low-RAM hosts") and prints what it chose; on / off force it.
   --uninstall           stop the servers and remove only what this installer added; model files stay
   --purge-models        with --uninstall: also delete the model files this installer downloaded or baked
 Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GIB (KV spill cap per copy, or off),
@@ -155,6 +161,7 @@ while [ $# -gt 0 ]; do
     --models-dir) MODELS_ROOT=$(realpath -m "${2:?--models-dir PATH}"); shift ;;
     --port) PORT=${2:?--port N}; shift ;;
     --host) HOST=${2:?--host ADDR}; shift ;;
+    --low-ram) LOW_RAM_REQ=${2:?--low-ram auto|on|off}; shift ;;
     --uninstall) UNINSTALL=1 ;; --purge-models) PURGE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown flag $1 (see --help)" >&2; exit 2 ;;
@@ -163,6 +170,7 @@ while [ $# -gt 0 ]; do
 done
 case $MODEL_KIND in qwen4|qwen38) ;; *) echo "install.sh: --model must be qwen4 or qwen38" >&2; exit 2 ;; esac
 [[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
+case $LOW_RAM_REQ in auto|on|off) ;; *) echo "install.sh: --low-ram must be auto, on or off" >&2; exit 2 ;; esac
 case $P2P_REQ in auto|peer|host|topo) ;; *) echo "install.sh: --p2p must be auto, peer, host or topo" >&2; exit 2 ;; esac
 if [ "$MODEL_KIND" = qwen38 ]; then
   [ "$BITS" = 4 ] || { echo "install.sh: --model qwen38 uses 4-bit (Intel AutoRound W4A16) only; --bits 8 is for --model qwen4" >&2; exit 2; }
@@ -807,6 +815,19 @@ else
   else
     ok "RAM: $RAM_TOT GiB ($RAM_AV available): room for $MAX_COPIES server copies (each holds a ${ENGRAM_GIB} GB table in RAM, plus ${RAM_MARGIN_GIB} GiB spare)"
   fi
+fi
+# low-RAM settings (issues #11, #12): on a small host the 21 GB per-layer table does not fit in RAM next to the rest, and the
+# 8 GiB prefix cache pushes it into swap. Chosen here for qwen4, printed, and written to copies.env below.
+LOW_RAM_EFF=0
+if [ "$MODEL_KIND" = qwen4 ]; then
+  case $LOW_RAM_REQ in
+    on) LOW_RAM_EFF=1; info "low-RAM settings: ON (--low-ram on): ${LOW_RAM_PRESET// /, }" ;;
+    off) info "low-RAM settings: off (--low-ram off); $RAM_TOT GiB RAM" ;;
+    auto)
+      if [ "$RAM_TOT" -lt "$LOW_RAM_BELOW_GIB" ]; then
+        LOW_RAM_EFF=1; info "low-RAM settings: ON, chosen for you ($RAM_TOT GiB RAM is under $LOW_RAM_BELOW_GIB GiB): ${LOW_RAM_PRESET// /, } (--low-ram off to skip; docs/install.md, Low-RAM hosts)"
+      else info "low-RAM settings: not needed ($RAM_TOT GiB RAM is $LOW_RAM_BELOW_GIB GiB or more; --low-ram on forces them)"; fi ;;
+  esac
 fi
 if [ "$N_SMALL" -gt 0 ] && [ "$RAM_AV" -lt 45 ]; then
   warn "RAM: $RAM_AV GiB available; a small-card copy wants about 45 GiB (the ${ENGRAM_GIB} GB table + the experts that stay in host RAM + working room). Below that set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is read from disk: slower prompts) and expect it to be tight on a 32 GB host."
@@ -1691,6 +1712,7 @@ layout_summary
 spill_arg() { [ "$SPILL" = off ] || echo " --kv-spill-dir $BLINE_HOME/spill/$1 --kv-spill-gib $SPILL"; }
 if [ $DRY = 1 ]; then
   [ "$N_B60" -eq 0 ] || plan "24 GB preset in $BLINE_HOME/copies.env (only if the file does not exist yet): ${B60_PRESET// /, }"
+  [ "$LOW_RAM_EFF" = 0 ] || plan "low-RAM settings in $BLINE_HOME/copies.env (only if the file does not exist yet): ${LOW_RAM_PRESET// /, }"
   plan "write $BLINE_HOME/layout and start: $CTL start  (a small supervisor in the background; restarts a copy that dies)"
   for i in "${!LAY_NAME[@]}"; do
     if [ "$MODEL_KIND" = qwen38 ]; then
@@ -1713,10 +1735,13 @@ else
     info "kept your $envfile as $envfile.before-bline (the serve scripts rewrite it; --uninstall puts it back)"
   elif [ ! -e "$envfile" ]; then added file "$envfile"; fi
   mkhome; mkdir -p "$BLINE_HOME/logs" "$BLINE_HOME/run"
-  # 24 GB cards: seed copies.env with the smaller preset, once (a file you already have, or edited, is never touched)
-  if [ "$N_B60" -gt 0 ] && [ ! -e "$BLINE_HOME/copies.env" ]; then
-    ( umask 077; printf '# 24 GB (Arc Pro B60) preset written by install.sh; edit freely, it is not rewritten\n'; for kv in $B60_PRESET; do printf '%s\n' "$kv"; done ) > "$BLINE_HOME/copies.env"
-    ok "24 GB preset written to $BLINE_HOME/copies.env (${B60_PRESET// /, })"
+  # seed copies.env once with the 24 GB preset and / or the low-RAM settings (a file you already have, or edited, is never touched)
+  SEED=""; [ "$N_B60" -eq 0 ] || SEED="$B60_PRESET"; [ "$LOW_RAM_EFF" = 0 ] || SEED="${SEED:+$SEED }$LOW_RAM_PRESET"
+  if [ -n "$SEED" ] && [ ! -e "$BLINE_HOME/copies.env" ]; then
+    ( umask 077; printf '# preset written by install.sh (24 GB card and / or low host RAM); edit freely, it is not rewritten\n'; for kv in $SEED; do printf '%s\n' "$kv"; done ) > "$BLINE_HOME/copies.env"
+    ok "preset written to $BLINE_HOME/copies.env (${SEED// /, })"
+  elif [ "$LOW_RAM_EFF" = 1 ]; then
+    for kv in $LOW_RAM_PRESET; do grep -q "^${kv%%=*}=" "$BLINE_HOME/copies.env" 2>/dev/null || warn "$BLINE_HOME/copies.env exists and is not touched: add $kv for this low-RAM host"; done
   fi
   write_layout
   if sup_running && cmp -s "$BLINE_HOME/layout.new" "$BLINE_HOME/layout" && BLINE_HOME=$BLINE_HOME "$CTL" status >/dev/null 2>&1; then

@@ -893,6 +893,31 @@ SO=$(ss XEN_UNCOMPRESSED=all XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 BLINE_KERNEL=7.0.
 chk "start-server.sh: override keeps all on kernel 7.0 (no warning)" bash -c "! grep -q 'WARNING' <<<\"\$1\"" _ "$SO"
 SO=$(ss XEN_UNCOMPRESSED=peer BLINE_KERNEL=7.0.0-34-generic)
 chk "start-server.sh: peer (the default) on kernel 7.0: no warning" bash -c "! grep -q 'WARNING' <<<\"\$1\"" _ "$SO"
+echo "== installer picks the low-RAM settings from the RAM size (issues #11, #12)"
+machine lr32 1 32
+inst --dry-run --port $BP
+chk "32 GB host: low-RAM settings chosen and printed, with the reason and how to turn them off" bash -c "[ $RC = 0 ] && grep -q 'low-RAM settings: ON, chosen for you (32 GiB RAM is under 40 GiB): XEN_PLE_RESIDENT=0, XEN_PREFIX_CACHE_GIB=3' <<<\"\$1\" && grep -q -- '--low-ram off' <<<\"\$1\" && grep -q 'low-RAM settings in .*copies.env' <<<\"\$1\"" _ "$OUT"
+chk "32 GB host dry-run: nothing written" bash -c "[ ! -e '$D/home/.bline/copies.env' ]"
+inst --dry-run --low-ram off --port $BP
+chk "32 GB host, --low-ram off: says off, no plan line" bash -c "grep -q 'low-RAM settings: off (--low-ram off)' <<<\"\$1\" && ! grep -q 'low-RAM settings in' <<<\"\$1\"" _ "$OUT"
+inst --low-ram maybe --dry-run
+chk "--low-ram with a bad value: refused" bash -c "[ $RC = 2 ] && grep -q -- '--low-ram must be auto, on or off' <<<\"\$1\"" _ "$OUT"
+inst --yes --port $((BP+170))
+chk "32 GB host real run: copies.env holds both low-RAM settings" bash -c "[ $RC = 0 ] && grep -qx 'XEN_PLE_RESIDENT=0' '$D/home/.bline/copies.env' && grep -qx 'XEN_PREFIX_CACHE_GIB=3' '$D/home/.bline/copies.env' && grep -q 'preset written to' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine lr256 1 256
+inst --dry-run --port $BP
+chk "256 GB host: not needed, no plan line" bash -c "grep -q 'low-RAM settings: not needed' <<<\"\$1\" && ! grep -q 'low-RAM settings in' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --low-ram on --port $BP
+chk "256 GB host, --low-ram on: forced, plan line" bash -c "grep -q 'low-RAM settings: ON (--low-ram on)' <<<\"\$1\" && grep -q 'low-RAM settings in' <<<\"\$1\"" _ "$OUT"
+machine lr32b 1 32
+mkdir -p "$D/home/.bline"; printf 'XEN_RESERVE=1.0\n' > "$D/home/.bline/copies.env"
+inst --yes --port $((BP+171))
+chk "32 GB host with your own copies.env: left alone, the missing settings named in a warning" bash -c "[ $RC = 0 ] && [ \"\$(cat '$D/home/.bline/copies.env')\" = 'XEN_RESERVE=1.0' ] && grep -q 'add XEN_PLE_RESIDENT=0' <<<\"\$1\" && grep -q 'add XEN_PREFIX_CACHE_GIB=3' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine lr32q 1 32
+inst --dry-run --model qwen38 --port $BP
+chk "qwen38 on a 32 GB host: no low-RAM line (qwen4 settings only)" bash -c "! grep -q 'low-RAM settings' <<<\"\$1\"" _ "$OUT"
 echo
 echo "$PASS passed, $FAIL failed"
 [ $FAIL = 0 ]
