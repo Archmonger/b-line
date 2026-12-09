@@ -121,6 +121,15 @@ void ffmpeg_image_cases() {
     CHECK(u::decode_image_ffmpeg(bytes, tools, 60, im, err), "%s: the ffmpeg fallback decodes it (%s)", fmt, err.c_str());
     CHECK(im.w == 24 && im.h == 24, "%s: size %dx%d, want 24x24", fmt, im.w, im.h);
   }
+  // The fallback must not let the uploaded bytes steer ffmpeg: a playlist (HLS, concat) is refused by the
+  // magic sniff before a process starts, and an image whose bytes are really a playlist never reaches ffmpeg.
+  {
+    u::Image im;
+    std::string err;
+    const std::string playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nhttp://example.com/seg.ts\n#EXT-X-ENDLIST\n";
+    CHECK(!u::decode_image_ffmpeg(playlist, tools, 60, im, err), "an HLS playlist is refused before ffmpeg starts");
+    CHECK(err.find("unsupported format") != std::string::npos, "the refusal names the format problem (%s)", err.c_str());
+  }
 }
 
 int main(int argc, char **argv) {

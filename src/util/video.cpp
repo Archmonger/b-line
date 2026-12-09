@@ -98,6 +98,24 @@ std::string forced_demuxer(std::string_view b) {
   return {};
 }
 
+// The demuxer to force for the ffmpeg image fallback (decode_image_ffmpeg), picked from the file's first bytes:
+// the same rule as forced_demuxer above (ISSUE-9 item 3) — untrusted bytes never reach ffmpeg's autodetect, so an
+// upload that is really a playlist (HLS, concat) cannot make ffmpeg fetch URLs or open nested files. Only
+// single-image containers, each mapped to its one demuxer; empty when the bytes are none of them, and the caller
+// refuses the input before spawning ffmpeg.
+std::string forced_image_demuxer(std::string_view b) {
+  if (b.size() < 4) return {};
+  // RIFF....WEBP: a WebP container.
+  if (b.compare(0, 4, "RIFF") == 0 && b.size() >= 12 && b.compare(8, 4, "WEBP") == 0) return "webp_pipe";
+  // GIF8: a GIF.
+  if (b.compare(0, 4, "GIF8") == 0) return "gif";
+  // BM: a BMP.
+  if (b.compare(0, 2, "BM") == 0) return "bmp_pipe";
+  // II*\0 / MM\0*: a TIFF, in either byte order.
+  if (b.compare(0, 4, "II*\0") == 0 || b.compare(0, 4, "MM\0*") == 0) return "tiff_pipe";
+  return {};
+}
+
 // The video's bytes in a memory file, at a descriptor >= 10 (so dup2 onto 3 in the child is a real copy).
 bool memfile(const std::string &bytes, Fd &out, std::string &err) {
   const int m = ::memfd_create("xenithium-video", MFD_CLOEXEC);
@@ -373,6 +391,11 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
 }
 
 bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, double timeout_s, Image &out, std::string &err) {
+  // the same hardening as the video path (ISSUE-9 item 3): a file-only protocol whitelist on both argvs and a
+  // demuxer forced from the file's first bytes, so the uploaded bytes cannot make ffmpeg open network or nested
+  // protocols or autodetect a playlist format (HLS, concat)
+  const std::string demuxer = forced_image_demuxer(bytes);
+  if (demuxer.empty()) return err = "not a readable image: unsupported format", false;
   // the pixel cap before ffmpeg allocates for the image: a probe that cannot read the stream is no reason to
   // refuse — the decode below answers for it
   {
@@ -381,7 +404,8 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
       const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
       std::string text, ptail, perr;
       bool pok = false;
-      const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-select_streams", "v:0",
+      const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-protocol_whitelist", kProtocolWhitelist,
+                                              "-f", demuxer, "-select_streams", "v:0",
                                               "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
       if (run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
         json::Value v;
@@ -402,6 +426,8 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
   std::string png, tail;
   bool ok = false, stop = false;
   const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                                         "-protocol_whitelist", kProtocolWhitelist,
+                                         "-f", demuxer,
                                          "-i", "/proc/self/fd/3", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"};
   if (!run(argv, mf.fd, deadline,
            [&](const char *p, size_t n) {
