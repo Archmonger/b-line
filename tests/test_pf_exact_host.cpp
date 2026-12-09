@@ -90,6 +90,16 @@ void test_effective() {
   no_lanes.owner_tp2 = 0;
   const q38::PfExact e = q38::pf_exact_effective(no_lanes, 2, true, true, true);
   expect(e.shared_own && e.owner_tp2 == 0 && !e.sel_owner_tp2 && e.owner_lanes == 0 && e.moe_calls == 0, "effective: lanes, MoE calls and select need OWNER_TP2");
+  // XEN_P2P_MODE=host with the prompt switches on two cards (issue #12): the selection's flag lines must be built, the host-staged
+  // setup once skipped them for two cards and the first prompt threw "pair_split_share: rows / buffer sets"
+  {
+    const q38::PfExact want = parse({{"XEN_PF_OWNER_TP2", "1"}, {"XEN_PF_SEL_OWNER_TP2", "1"}, {"XEN_PF_ROUTE_OWNER_TP2", "1"}});
+    const bool sel_bufs = want.owner_tp2 != 0 && want.sel_owner_tp2;  // (Model::pf_init: nc_ == 2 && tp && this)
+    expect(sel_bufs && q38::pf_sel_lines_needed(2, sel_bufs), "host mode + the four switches, two cards: the selection's flag lines are built");
+    expect(!q38::pf_sel_lines_needed(2, false), "two cards, select by owner off: no selection lines");
+    expect(q38::pf_sel_lines_needed(4, false) && q38::pf_sel_lines_needed(4, true), "four cards: always");
+    expect(!q38::pf_sel_lines_needed(1, true), "one card: never");
+  }
   // the routing by owner
   q38::PfExact r = all;
   r.route_owner = true;

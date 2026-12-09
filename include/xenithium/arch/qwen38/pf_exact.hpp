@@ -152,6 +152,12 @@ inline bool pf_shared_own_rows(const PfExact &x, int cards, bool send, bool lane
 // The QSA indexer's select by owner rows in a lane (pf_lane_attention): four cards, or two with the switch.
 inline bool pf_sel_by_owner(const PfLaneRule &r, int cards, const PfExact &x) { return cards == r.max_cards || (cards == 2 && x.sel_owner_tp2); }
 
+// Whether each lane needs the selection's flag lines (Model::pf_init, `PairSplit::sel`): four cards always, two only with
+// the select by owner (pfx_sel_bufs_). The same rule for the peer layout and the host-staged one (XEN_P2P_MODE=host):
+// the host-staged setup used to build them for four cards only, so on two cards `sel` stayed empty (rows_max 0) and the first
+// prompt with XEN_PF_SEL_OWNER_TP2 threw "pair_split_share: rows / buffer sets" (issue #12).
+inline bool pf_sel_lines_needed(int cards, bool sel_bufs) { return cards == 4 || (cards == 2 && sel_bufs); }
+
 // XEN_PF_ROUTE_OWNER_TP2 in a call by owner (Model::pf_start): two cards, the call in lanes, W4A16 prompt
 // experts (moe_a8 false), and the MoE not routed by owner already (routed_a8: the W4A8 blocks' own routing by owner,
 // which shares the int8 rows; four cards, or 160 / 320 columns per card). Then each row's owner runs the router + top-k

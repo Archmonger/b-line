@@ -735,7 +735,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K0.pf.split_host[j] = std::move(sh);
       if (j >= 1) lane_flags[j] = static_cast<uint32_t *>(host_zeroed(k::kPairSplitHostFlagBytes));
 
-      if (nc_ == kMaxCards) {
+      if (pf_sel_lines_needed(nc_, pfx_sel_bufs_)) {  // (also two cards with the select by owner: its lines were missing here)
         auto selh = std::make_unique<k::SplitHost>();
         selh->share_bytes = static_cast<size_t>(rows_j) * sel_row + 256;
         for (int sl = 0; sl < k::SplitHost::kSlots; ++sl) selh->share[sl] = host_zeroed(selh->share_bytes);
@@ -763,7 +763,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         s.host = K0.pf.split_host[j].get();
         if (s.bf16) s.stage = static_cast<bf16 *>(zeroed_dev(k::pair_split_stage_elems(s.rows_max, s.n_max, nc_) * sizeof(bf16)));
       }
-      for (int j = 0; j < pf_lane_bufs_ && nc_ == kMaxCards; ++j) {
+      for (int j = 0; j < pf_lane_bufs_ && pf_sel_lines_needed(nc_, pfx_sel_bufs_); ++j) {
         k::PairSplit &s = K.pf.sel[j];
         s = K.pf.lane[j];
         s.flags = sel_flags[j];
@@ -792,7 +792,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         q.memset(s.flags, 0, k::kPairSplitFlagBytes);
         if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(k::pair_split_stage_elems(s.rows_max, s.n_max, nc_) * sizeof(bf16)));
       }
-      for (int j = 0; j < pf_lane_bufs_ && (nc_ == kMaxCards || pfx_sel_bufs_); ++j) {  // the selection's flag lines (copies only: no recv)
+      for (int j = 0; j < pf_lane_bufs_ && pf_sel_lines_needed(nc_, pfx_sel_bufs_); ++j) {  // the selection's flag lines (copies only: no recv)
         k::PairSplit &s = K.pf.sel[j];
         s = K.pf.lane[j];
         s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
