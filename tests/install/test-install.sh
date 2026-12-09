@@ -10,7 +10,8 @@ HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 W=$(realpath -m "${1:?WORKDIR}"); [ -n "$W" ] && [ "$W" != / ] || exit 2; mkdir -p "$W"
 # whatever this run started (fake servers, supervisors) is stopped on any exit; only processes that name this WORKDIR
 cleanup() { pkill -f -- "--key-file $W/" 2>/dev/null; pkill -f -- "$W/repo/scripts/bline-" 2>/dev/null; [ ! -f "$W/busy.pid" ] || kill "$(cat "$W/busy.pid")" 2>/dev/null
-  [ ! -f "$W/holders.pid" ] || kill $(cat "$W/holders.pid") 2>/dev/null; true; }
+  [ ! -f "$W/holders.pid" ] || kill $(cat "$W/holders.pid") 2>/dev/null
+  [ ! -f "$W/fetchsrv.pid" ] || kill $(cat "$W/fetchsrv.pid") 2>/dev/null; true; }
 trap cleanup EXIT INT TERM
 # only processes this test started count as "another server": a pgrep that keeps pids this test listed (holders.pid) or whose
 # environment names this WORKDIR (its own copies, tagged BLINE_TAG=$BLINE_HOME:...). A real xenithium-server of the machine or the
@@ -93,11 +94,11 @@ BP=${BLINE_TEST_PORT:-$(free_window)}
 echo "test ports: $BP..$((BP+199))"
 
 echo "== syntax"
-for f in scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh scripts/b70/serve-qwen38.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
+for f in scripts/b70/build-release.sh scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh scripts/b70/serve-qwen38.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
 if command -v shellcheck >/dev/null 2>&1; then chk "shellcheck -S error install.sh bline-ctl.sh" shellcheck -S error "$REPO/scripts/install.sh" "$REPO/scripts/bline-ctl.sh"; fi
 chk "py_compile router" python3 -I -c "import ast,sys; ast.parse(open('$REPO/scripts/bline-router.py').read())"
 chk "py_compile check-pcie-topo" python3 -I -c "import ast; ast.parse(open('$REPO/scripts/b70/check-pcie-topo.py').read())"
-for f in scripts/bline-update.py scripts/bline_update_lib.py scripts/bline_settings.py; do chk "python parses $f" python3 -I -c "import ast; ast.parse(open('$REPO/$f').read())"; done
+for f in scripts/bline-update.py scripts/bline_update_lib.py scripts/bline_settings.py scripts/bline-fetch.py scripts/bline-engine-fetch.py tests/install/fakeserver.py tests/install/serve-fixture.py; do chk "python parses $f" python3 -I -c "import ast; ast.parse(open('$REPO/$f').read())"; done
 
 echo "== update/settings wiring (bline-ctl.sh dispatch, guards, refusals) =="
 W0=$W/wire; rm -rf "$W0"; mkdir -p "$W0"
@@ -1072,6 +1073,95 @@ chk "start-server.sh: XEN_TOPO_CHECK=0 skips the check" bash -c "! grep -q 'PCIe
 mktopo x16 0xe223 0000:00:01.1 16 16
 SO=$(ss2)
 chk "start-server.sh: a x16 slot: silent" bash -c "! grep -q 'PCIe link' <<<\"\$1\"" _ "$SO"
+
+echo "== prebuilt engine (step 3) and the native downloader (--downloader native, --import-dir)"
+FX=$W/fx; rm -rf "$FX"; mkdir -p "$FX"
+fixture() {  # fixture NAME ARGS... : start serve-fixture.py, wait for its info file, print the port
+  local n=$1; shift
+  python3 -I "$HERE/serve-fixture.py" --work "$FX/$n" --info "$FX/$n.json" "$@" >"$FX/$n.log" 2>&1 & echo $! >> "$W/fetchsrv.pid"
+  local i; for i in $(seq 1 100); do [ -f "$FX/$n.json" ] && break; sleep 0.3; done
+  python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" "$FX/$n.json"
+}
+jget() { python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$FX/$1.json" "$2"; }
+EP=$(fixture eng --engine 1)
+chk "fixture: the fake https release server is up" test -n "$EP"
+EN=$(jget eng name); export SSL_CERT_FILE=$FX/eng/cert.pem
+export BLINE_ENGINE_MANIFEST=$FX/eng/pin.json BLINE_ENGINE_URL=https://127.0.0.1:$EP/ok/$EN
+machine pe1 1
+inst --dry-run --no-serve --port $((BP+190))
+chk "prebuilt: dry run on a machine that fits plans the download and verify, runs no build, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && ! grep -q '^build ' '$D/calls.log' 2>/dev/null && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
+inst --yes --no-serve --port $((BP+190))
+chk "prebuilt: a real run installs the pinned release: no build.sh call, the server is in place, no sudo" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ] && grep -q 'prebuilt engine installed' <<<\"\$1\" && ! grep -q '^sudo' '$D/calls.log'" _ "$OUT"
+chk "prebuilt: the installed files are the release's (manifest hashes), the libraries of oneAPI are not in it" bash -c "python3 -I -c \"
+import json,hashlib,os,sys
+m=json.load(open('$FX/eng/pin.json')); b='$D/build'
+assert all(hashlib.sha256(open(os.path.join(b,f['path']),'rb').read()).hexdigest()==f['sha256'] for f in m['files'])
+assert not any(n.startswith(('libsycl','libdnnl','libur')) for n in os.listdir(b))\""
+inst --yes --no-serve --port $((BP+190))
+chk "prebuilt: a rerun skips step 3 and says it is the prebuilt release" bash -c "[ $RC = 0 ] && grep -q 'already built' <<<\"\$1\" && grep -q 'prebuilt release' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') = 0 ]" _ "$OUT"
+inst --yes --no-serve --build-from-source --port $((BP+190))
+chk "prebuilt: --build-from-source over a prebuilt tree compiles (build.sh runs) and the prebuilt marker is gone" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && [ ! -e '$D/build/.bline-prebuilt.json' ] && [ -x '$D/build/xenithium-server' ]" _ "$OUT"
+machine pe2 1
+inst --yes --no-serve --build-from-source --port $((BP+191))
+chk "prebuilt: --build-from-source on a fresh machine builds and never touches the release server" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && grep -q -- '--build-from-source: the engine is compiled here' <<<\"\$1\" && [ ! -e '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
+machine pe3 1
+NEO_DIR=$D/home/neo-26.35.1 inst --yes --no-serve --port $((BP+192))
+chk "prebuilt: another NEO compute runtime than the pin: builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'no usable prebuilt engine' <<<\"\$1\" && grep -q 'NEO' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && [ ! -e '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
+machine pe5 1
+cp "$REPO/scripts/data/engine-release.json" "$D/data/"; BLINE_ENGINE_MANIFEST= inst --yes --no-serve --port $((BP+193))
+chk "prebuilt: the shipped PLACEHOLDER pin (nothing published yet) builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'PLACEHOLDER' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
+machine pe6 1
+BLINE_ENGINE_URL=https://127.0.0.1:$EP/bad/$EN inst --yes --no-serve --port $((BP+194))
+chk "prebuilt: a tampered tarball stops step 3 with a plain message and the way out, build dir untouched" bash -c "[ $RC != 0 ] && grep -q 'sha256 mismatch' <<<\"\$1\" && grep -q -- '--build-from-source' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
+inst --yes --no-serve --port $((BP+194))
+chk "prebuilt: after the bad tarball, the same command with the good URL finishes" bash -c "[ $RC = 0 ] && [ -f '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
+machine pe7 1
+BLINE_ENGINE_URL=http://127.0.0.1:$EP/ok/$EN inst --yes --no-serve --port $((BP+195))
+chk "prebuilt: a plain http:// engine URL is refused (https only); nothing installed" bash -c "[ $RC != 0 ] && grep -q 'https' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
+machine pe8 1
+inst --uninstall --yes --port $((BP+195)) >/dev/null; inst --yes --no-serve --port $((BP+195)) >/dev/null
+inst --uninstall --yes --port $((BP+195))
+chk "prebuilt: uninstall removes the build dir and the download cache this installer made" bash -c "[ ! -e '$D/build' ] && [ ! -e '$D/home/.bline/cache' ]" _ "$OUT"
+unset BLINE_ENGINE_MANIFEST BLINE_ENGINE_URL
+chk "prebuilt: the shipped install.sh --help describes the prebuilt default" bash -c "'$RR/scripts/install.sh' --help | grep -q 'downloads and verifies it instead of compiling'"
+
+# ---- native downloader
+REVN=0123456789abcdef0123456789abcdef01234567
+machine nd1 2
+cp "$REPO/scripts/data/mirrors.json" "$D/data/"
+MT=$W/modelsrc; rm -rf "$MT"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int4 --local-dir "$MT" >/dev/null 2>&1; rm -rf "$MT/.cache" "$MT/.gitattributes"
+MP=$(fixture mdl --model "$MT" --rev "$REVN"); export SSL_CERT_FILE=$FX/mdl/cert.pem
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
+export BLINE_FETCH_URL_TEMPLATE=https://127.0.0.1:$MP/{rev}/{path} BLINE_TEST_INSECURE=0
+BREV=$REVN inst --yes --no-serve --downloader native --port $((BP+196))
+chk "native downloader: the pre-baked model comes through bline-fetch (no hf call for it), progress and ETA shown, verified, in place" bash -c "[ $RC = 0 ] && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && grep -q 'ETA' <<<\"\$1\" && grep -q 'sha256 ok' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
+machine nd0 2; cp "$REPO/scripts/data/mirrors.json" "$D/data/"
+BREV=$REVN inst --dry-run --downloader native --port $((BP+196))
+chk "native downloader: --dry-run says it would use bline-fetch" has "bline-fetch"
+# --import-dir: files already on disk under other names; the template points nowhere, so a download would fail
+machine nd2 2
+cp "$REPO/scripts/data/mirrors.json" "$D/data/"
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
+IMP=$W/usbdisk; rm -rf "$IMP"; mkdir -p "$IMP/a/b"; i=0
+while IFS= read -r f; do i=$((i+1)); cp "$MT/$f" "$IMP/a/b/blob$i.bin"; done < <(cd "$MT" && find . -type f -printf '%P\n')
+for j in 1 2 3; do head -c $((1000 + j)) /dev/urandom > "$IMP/noise$j"; done
+BLINE_FETCH_URL_TEMPLATE=https://127.0.0.1:1/{rev}/{path} BREV=$REVN inst --yes --no-serve --import-dir "$IMP" --port $((BP+197))
+chk "import-dir: every file is found by size then sha256 under another name; nothing is downloaded; model installed and verified" bash -c "[ $RC = 0 ] && grep -q 'skipped by size' <<<\"\$1\" && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
+chk "import-dir: the scanned folder is left as it was" bash -c "[ \$(ls '$IMP/a/b' | wc -l) = $i ] && [ -f '$IMP/noise1' ]"
+machine nd3 2
+cp "$REPO/scripts/data/mirrors.json" "$D/data/"
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
+IMP2=$W/usbdisk2; rm -rf "$IMP2"; mkdir -p "$IMP2"; cp "$MT/experts-L00.safetensors" "$IMP2/one.bin"
+BREV=$REVN inst --yes --no-serve --import-dir "$IMP2" --port $((BP+198))
+chk "import-dir: part of the model on disk -> that part is reused, the rest is fetched from the mirror, installed" bash -c "[ $RC = 0 ] && grep -q 'not found on this machine' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
+machine nd4 2
+cp "$REPO/scripts/data/mirrors.json" "$D/data/"
+BREV=$REVN inst --yes --no-serve --import-dir "$IMP2" --port $((BP+199))
+chk "import-dir without a sizes list: stops with the plain 'pre-filter is mandatory' message, nothing downloaded" bash -c "[ $RC != 0 ] && grep -q 'mandatory' <<<\"\$1\" && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && [ ! -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
+unset BLINE_FETCH_URL_TEMPLATE BLINE_TEST_INSECURE SSL_CERT_FILE
+chk "native downloader: --downloader with a bad value is refused (exit 2)" bash -c "'$RR/scripts/install.sh' --downloader curl >/dev/null 2>&1; [ \$? = 2 ]"
+chk "--help lists --downloader, --import-dir and --mirror" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--downloader hf|native' && '$RR/scripts/install.sh' --help | grep -q -- '--import-dir DIR'"
+
 echo "== --build-from-source"
 machine bfs 1
 inst --dry-run --build-from-source --port $BP

@@ -43,6 +43,7 @@ INSTALL_SH = os.path.join(HERE, "install.sh")
 DOWNLOAD_SH = os.path.join(HERE, "download-model.sh")
 START_SERVER = "scripts/start-server.sh"            # printed for the user to run, never run from here
 ID_RE = re.compile(r"^[a-z0-9-]+$")                 # a catalog id, the shape bline-ctl.sh passes as <id>
+MIRROR_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$")   # what scripts/download-model.sh takes as a repo
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 BADGES = {"fits": "fits", "fits-slower": "fits (slower)", "needs-disk": "needs disk", "does-not-fit": "does not fit"}
@@ -340,6 +341,14 @@ def forwarded(args):
         out += ["--models-dir", args.models_dir]
     for folder in args.model_dir or []:
         out += ["--model-dir", folder]
+    if getattr(args, "downloader", None):
+        out += ["--downloader", args.downloader]
+    for folder in getattr(args, "import_dir", None) or []:
+        out += ["--import-dir", folder]
+    if getattr(args, "mirror", None):
+        if not MIRROR_RE.match(args.mirror):
+            die("--mirror takes a plain mirror name (letters, digits, - and _)", 2)
+        out += ["--mirror", args.mirror]
     return out
 
 
@@ -388,6 +397,8 @@ def cmd_install(args, lib, catalog, entries):
         say("stop", "%s does not fit this box: nothing was downloaded." % entry.get("id"))
         return 1
     upstream = group_of(entry) == "upstream_download"
+    if upstream and (args.downloader or args.import_dir or args.mirror):
+        say("warn", "--downloader, --import-dir and --mirror apply to B-Line pre-baked models only; this checkpoint is fetched by scripts/download-model.sh, so they are ignored")
     if status == "needs-disk":
         say("warn", "not enough free disk here: the script below checks the disk again before it writes anything")
     argv, script = plan_for(entry, args)
@@ -445,6 +456,9 @@ def main(argv=None):
     p.add_argument("--models-dir", help="where the download and the built model go (passed on)")
     p.add_argument("--model-dir", action="append", default=[], help="a folder of model files already on disk (repeat; passed on)")
     p.add_argument("--no-serve", action="store_true", help="build but start nothing (passed on)")
+    p.add_argument("--downloader", choices=("hf", "native"), help="B-Line pre-baked models: hf (default) or native (scripts/bline-fetch.py: progress with ETA, resume, mirror fallback, sha256 per file)")
+    p.add_argument("--import-dir", action="append", default=[], help="B-Line pre-baked models: a folder to search for model files you already have (repeat); only what is missing is downloaded")
+    p.add_argument("--mirror", help="native downloader: use only this mirror (scripts/data/mirrors.json)")
     args = ap.parse_args(argv)
     catalog, entries = load_catalog()
     lib = load_lib()

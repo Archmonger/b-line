@@ -323,6 +323,19 @@ def section3(entries):
           calls(dlog) == [[ef["repo"], ef["local_dir_name"]]], str(calls(dlog)))
     check("  an upstream model never touches install.sh", len(calls(ilog)) == 2, str(calls(ilog)))
     check("  the launch command is printed", ("XEN_MODEL_ENV=%s" % ef["preset"]) in r.stdout, r.stdout[-300:])
+    imp = os.path.join(models, "usb-copy")
+    r = run_cli(clid, ["install", "qwen4-35b-a3b-int4", "--dry-run", "--downloader", "native", "--import-dir", imp,
+                       "--import-dir", imp + "2", "--mirror", "huggingface"], env)
+    check("downloads: --downloader/--import-dir/--mirror reach install.sh (B-Line pre-baked models)",
+          calls(ilog)[-1:] == [["--bits", "4", "--dry-run", "--downloader", "native", "--import-dir", imp, "--import-dir", imp + "2",
+                                "--mirror", "huggingface"]], str(calls(ilog)[-1:]))
+    r = run_cli(clid, ["install", "qwen4-35b-a3b-int4", "--dry-run", "--mirror", "bad name;rm"], env)
+    check("downloads: a mirror name that is not plain is refused", r.returncode == 2, str(r.returncode) + r.stderr[-200:])
+    n_i = len(calls(ilog))
+    r = run_cli(clid, ["install", "flint-int4", "--yes", "--downloader", "native"], env)
+    check("downloads: for an upstream model they are ignored with a warning, install.sh is not touched",
+          r.returncode == 0 and "apply to B-Line pre-baked models only" in (r.stdout + r.stderr) and len(calls(ilog)) == n_i,
+          (r.stdout + r.stderr)[-300:])
     before = (len(calls(ilog)), len(calls(dlog)))
     r = run_cli(clid, ["install", "no-such-model"], env)
     check("unknown id exits 2", r.returncode == 2, str(r.returncode))

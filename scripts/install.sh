@@ -65,6 +65,7 @@ RAM_MARGIN_GIB=8       # ... and wants this much more available
 LOW_RAM_COPY_GIB=3     # with the low-RAM settings a copy holds only its prefix cache (XEN_PREFIX_CACHE_GIB=3) in RAM, not the table
 SLOTS=16
 FROM_SOURCE=0
+DOWNLOADER=hf IMPORT_DIRS=() MIRROR=   # --downloader hf|native, --import-dir DIR (repeatable), --mirror NAME: the pre-baked model download
 BUILD_FROM_SOURCE=0         # --build-from-source: compile the engine here (what the installer always does)
 LOW_RAM_REQ=auto            # --low-ram auto|on|off
 LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads 30 GiB: MemTotal 31,472,492 kB)
@@ -138,7 +139,17 @@ Flags:
   --no-serve            stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
                         that are busy now are only warned about. Run again without it to serve.
   --force               run the driver and build steps again (model files and the bake are found by content)
-  --build-from-source   compile the engine on this machine (the installer always does; there is no prebuilt engine). Not --from-source.
+  --build-from-source   compile the engine on this machine even when a prebuilt release is pinned and fits. Default: if the release
+                        pinned in scripts/data/engine-release.json matches this machine (NEO compute runtime and oneAPI
+                        versions, CPU, kernel, glibc, GPU), step 3 downloads and verifies it instead of compiling for 10-20
+                        minutes; if it does not match, or none is pinned yet, step 3 compiles. Not --from-source (the model).
+  --downloader hf|native  (qwen4 pre-baked model) hf (default) is the Hugging Face tool; native is scripts/bline-fetch.py: progress
+                        with ETA, resume, every file's sha256 checked as it arrives, and a fallback to the next mirror
+  --import-dir DIR      (qwen4 pre-baked model, repeatable) look in DIR for model files you already have (any file name, any
+                        folder; found by size, then sha256) and use them instead of downloading them; what is missing is
+                        fetched with the native downloader. Nothing in DIR is changed. Needs the sizes list of the model
+  --mirror NAME         (native downloader) use only this mirror from scripts/data/mirrors.json (a third-party mirror is used
+                        only when you name it)
   --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
   --small-cards         (qwen4 only) EXPERIMENTAL: also accept 12-16 GB Battlemage cards (Arc B580, Arc Pro B50): one card per
                         copy, the smallcard preset (docs/SMALLCARD.md), most experts in host RAM. Without it those cards are listed and left alone.
@@ -156,6 +167,9 @@ while [ $# -gt 0 ]; do
   case $1 in
     --model) MODEL_KIND=${2:?--model qwen4|qwen38}; shift ;;
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;; --build-from-source) BUILD_FROM_SOURCE=1 ;;
+    --downloader) DOWNLOADER=${2:?--downloader hf|native}; shift; case $DOWNLOADER in hf|native) ;; *) echo "install.sh: --downloader takes hf or native" >&2; exit 2 ;; esac ;;
+    --import-dir) IMPORT_DIRS+=("$(realpath -m "${2:?--import-dir DIR}")"); shift ;;
+    --mirror) MIRROR=${2:?--mirror NAME}; shift ;;
     --bits) BITS=${2:?--bits 4|8}; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
@@ -259,6 +273,11 @@ act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
     return 0
   fi
   plan "$what"; "$@"
+}
+fetch_import() {  # fetch_import DEST ARGS...: bline-fetch import-local; 3 (only part found) is fine, the download takes the rest
+  local dest=$1; shift; local rc=0
+  python3 -I "$REPO/scripts/bline-fetch.py" import-local --dest "$dest" "$@" || rc=$?
+  [ $rc = 0 ] || [ $rc = 3 ] || die "bline-fetch import-local failed (exit $rc, see above); nothing was changed in the folders you gave."
 }
 confirm() {  # confirm "question"  (downloads, disk, RAM plan). 0 = yes
   if [ $DRY = 1 ]; then info "(would ask) $1"; return 0; fi
@@ -644,7 +663,7 @@ uninstall() {
     fi
   fi
   local x
-  for x in state added.list paths.conf layout layout.new api-key run logs spill clocks.saved aspm.saved hdr copies.env experts settings.meta backups; do
+  for x in state added.list paths.conf layout layout.new api-key run logs spill clocks.saved aspm.saved hdr copies.env experts settings.meta backups cache; do
     [ -e "$BLINE_HOME/$x" ] && act "remove $BLINE_HOME/$x" rm -rf -- "${BLINE_HOME:?}/$x"
   done
   [ $DRY = 1 ] || rmdir "$BLINE_HOME" 2>/dev/null || true
@@ -1240,9 +1259,42 @@ mark_done runtime
 # ---- 3 build ----------------------------------------------------------------------------------------------------
 step 3 "build (compile the server, run the host tests)"
 export BUILD=$BD   # build.sh and bake.sh read BUILD
-[ "$BUILD_FROM_SOURCE" = 0 ] || info "--build-from-source: the engine is compiled here from this source tree (no prebuilt engine exists; this is what happens without the flag too)."
 LOADER_ENV=(env); [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || LOADER_ENV=(env "ZE_LOADER_DIR=$ZE_LOADER_DIR")
-if done_step build && [ -x "$BD/xenithium-server" ]; then skip "already built: $BD/xenithium-server"
+# The prebuilt engine: used only when the pinned release (scripts/data/engine-release.json) was built for exactly this
+# NEO compute runtime and oneAPI release (and the CPU, kernel, glibc and GPU fit). Anything else, or --build-from-source,
+# compiles. Nothing from the tarball is ever run by this script; bline-engine-fetch.py downloads (https only, capped),
+# checks the sha256 of the tarball and of every file, unpacks it safely and swaps it into place.
+ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
+USE_PREBUILT=0; ENGINE_REASON=
+if [ "$BUILD_FROM_SOURCE" = 1 ]; then ENGINE_REASON="--build-from-source: the engine is compiled here from this source tree"
+elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ] || [ ! -f "$ENGINE_MANIFEST" ]; then ENGINE_REASON="no prebuilt engine is available in this checkout: compiling from source"
+else
+  oav=$(printf '%s' "${ICPX:-}" | grep -oE '20[0-9]{2}\.[0-9]+' | head -n 1 || true)
+  ccargs=(check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" --neo-dir "$NEO_DIR")
+  [ -z "$oav" ] || ccargs+=(--oneapi-version "$oav")
+  if cc=$(python3 -I "$REPO/scripts/bline-engine-fetch.py" "${ccargs[@]}" 2>&1); then USE_PREBUILT=1
+  else
+    ereason=$(printf '%s\n' "$cc" | sed -n 's/^incompatible: //p' | head -n 1); [ -n "$ereason" ] || ereason=$(printf '%s\n' "$cc" | grep -v '^{' | head -n 3 | tr '\n' ' ' | cut -c1-240)
+    ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
+  fi
+fi
+[ $USE_PREBUILT = 1 ] || info "engine: $ENGINE_REASON"
+if done_step build && [ -x "$BD/xenithium-server" ] && ! { [ "$BUILD_FROM_SOURCE" = 1 ] && [ -f "$BD/.bline-prebuilt.json" ]; }; then skip "already built: $BD/xenithium-server$([ -f "$BD/.bline-prebuilt.json" ] && echo " (prebuilt release)")"
+elif [ $USE_PREBUILT = 1 ]; then
+  info "Downloads the prebuilt engine release (https, size-capped, sha256 of the tarball and of every file checked) instead of compiling it."
+  FETCH_ARGS=(fetch --manifest "$ENGINE_MANIFEST" --dest-build "$BD" --cache-dir "$BLINE_HOME/cache")
+  [ -z "${BLINE_ENGINE_URL:-}" ] || FETCH_ARGS+=(--url-override "$BLINE_ENGINE_URL")
+  [ "${BLINE_TEST_INSECURE:-0}" != 1 ] || FETCH_ARGS+=(--test-allow-insecure)   # the host tests only (a local fake server)
+  if [ $DRY = 1 ]; then plan "download and verify the prebuilt engine into $BD"; info "(python3 -I $REPO/scripts/bline-engine-fetch.py ${FETCH_ARGS[*]})"
+  else
+    confirm "Download the prebuilt B-Line engine?" || die "download not confirmed."
+    [ -e "$BD" ] || added dir "$BD"
+    mkhome; mkdir -p "$BLINE_HOME/logs"; added dir "$BLINE_HOME/cache"; plan "fetch (log: $BLINE_HOME/logs/fetch-engine.log)"
+    python3 -I "$REPO/scripts/bline-engine-fetch.py" "${FETCH_ARGS[@]}" > "$BLINE_HOME/logs/fetch-engine.log" 2>&1 \
+      || { tail -n 25 "$BLINE_HOME/logs/fetch-engine.log" >&2; die "the prebuilt engine download failed (last lines above; full log $BLINE_HOME/logs/fetch-engine.log). Run again, or use --build-from-source to compile it."; }
+    [ -x "$BD/xenithium-server" ] || die "the prebuilt engine was installed but $BD/xenithium-server is missing."
+    ok "prebuilt engine installed in $BD"
+  fi
 else
   info "Compiles the server with oneAPI (about 10-20 minutes the first time) and runs the CPU-only tests."
   info "Known: the test thinking-budget-host fails 4 checks (also on the base), launch-host can fail on a fresh tree."
@@ -1253,6 +1305,7 @@ else
     ( cd "$REPO" && "${LOADER_ENV[@]}" "$SCRIPTS/b70/build.sh" --test ) > "$BLINE_HOME/logs/build.log" 2>&1 \
       || { tail -n 25 "$BLINE_HOME/logs/build.log" >&2; die "the build failed (last lines above; full log $BLINE_HOME/logs/build.log)."; }
     [ -x "$BD/xenithium-server" ] || die "the build finished but $BD/xenithium-server is missing."
+    rm -f "$BD/.bline-prebuilt.json"   # a source build over a prebuilt tree: it is no longer that release
     grep -E "tests passed|tests failed" "$BLINE_HOME/logs/build.log" | tail -n 1 | sed 's/^/        tests: /' || true
   fi
 fi
@@ -1477,7 +1530,21 @@ PY
       act "remove $MODEL_OUT" rm -rf -- "$MODEL_OUT" "$MODEL_OUT.work"
     fi
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
+    if [ "$DOWNLOADER" = native ] || [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
+      # scripts/bline-fetch.py: reuse what --import-dir holds (size pre-filter, then sha256), fetch the rest with resume,
+      # mirror fallback and a sha256 check per file. The folder is verified again below like any other download.
+      FT=${BAKED_MANIFEST%.sha256}; FA=(--target "$FT" --data-dir "$DATA")
+      [ "${BLINE_TEST_INSECURE:-0}" != 1 ] || FA+=(--test-allow-insecure)
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for model files you already have (${IMPORT_DIRS[*]})" fetch_import "$MODEL_OUT.part" "${FA[@]}" "${IA[@]}"
+      fi
+      [ -z "${BLINE_FETCH_URL_TEMPLATE:-}" ] || FA+=(--url-template "$BLINE_FETCH_URL_TEMPLATE" --rev "$BAKED_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download the pre-baked model with bline-fetch (resumes where it stopped; every file's sha256 is checked)" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$MODEL_OUT.part" "${FA[@]}"
+    else
     act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
+    fi
     if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
     else
       # first what is cheap (only listed plain files, our SHA256SUMS, the format), then the hashes: nothing is read through a link
