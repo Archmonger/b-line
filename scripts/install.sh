@@ -45,9 +45,9 @@ DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2
 DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
 # the pre-baked 4-bit model (built from Qwen's originals with scripts/b70/bake.sh; --from-source rebuilds it yourself)
 BAKED_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int4
-# Pinned revision of that repo (5 Dec 2026 upload). A value that is not a 40-hex commit makes the installer fall back to
+# Pinned revision of that repo (8 Dec 2026 upload: GPU-calibrated experts; the 5 Dec revision 52ea655b was round-to-nearest). A value that is not a 40-hex commit makes the installer fall back to
 # --from-source with a plain message. (BLINE_BAKED_REV is for the tests only.)
-BAKED_REV=${BLINE_BAKED_REV:-52ea655bf0210a328e9f3c46fddcbbf1123c04f8}
+BAKED_REV=${BLINE_BAKED_REV:-d22d73d8e36bb86eaa60c696c576925df694e557}
 BAKED_MANIFEST=qwen4-35b-a3b-bline-int4.sha256   # in scripts/data/; the repo's own SHA256SUMS must be identical to it
 BAKED_MIN_COMMIT=ca440bc                         # first rebased B-Line commit that loads this format (Qwen4 port; pre-rebase 8c9e28b)
 BAKED_DL_GIB=45 BAKED_NEED_GIB=60 BAKE_NEED_GIB=80   # download size; disk wanted for it (a part folder, then a rename); bake disk
@@ -1339,8 +1339,8 @@ ple_dt = (c.get("text_config") or {}).get("ple_embedding_dtype") or c.get("ple_e
 if want_bits == 8:
     if q.get("bits") != 8 or q.get("xenithium_bake") != "rtn8" or q.get("xenithium_expert_format") != "w8r1" or ple_dt != "int8":
         print("format: config.json is not this installer's 8-bit format (quantization_config bits 8, xenithium_bake rtn8, xenithium_expert_format w8r1, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
-elif q.get("xenithium_bake") != "rtn" or ple_dt != "int8":
-    print("format: config.json is not this installer's 4-bit format (quantization_config.xenithium_bake rtn, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
+elif q.get("xenithium_bake") not in ("rtn", "autoround-gpu-public-q4-g128") or ple_dt != "int8":
+    print("format: config.json is not this installer's 4-bit format (quantization_config.xenithium_bake rtn or autoround-gpu-public-q4-g128, ple_embedding_dtype int8): a newer or other format needs a newer B-Line"); sys.exit(1)
 PY
   }
   if [ -n "$BAKED_DIR" ]; then skip "baked model on disk: $BAKED_DIR (no BF16 source needed)"
@@ -1351,7 +1351,8 @@ PY
         die "this B-Line checkout does not contain commit $BAKED_MIN_COMMIT (an older or a shallow clone), which the pre-baked model needs. Update it (git pull, or git fetch --unshallow), or use --from-source."
     fi
     info "Downloads the pre-baked ${BITS}-bit model $BAKED_REPO at revision ${BAKED_REV:0:12} (about $BAKED_DL_GIB GB, resumable) to $MODEL_OUT."
-    info "It is Qwen4-35B-A3B quantized with $([ "$BITS" = 8 ] && echo "BITS=8 ")scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
+    if [ "$BITS" = 8 ]; then info "It is Qwen4-35B-A3B quantized with BITS=8 scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
+    else info "It is Qwen4-35B-A3B int4 with GPU-calibrated experts (AutoRound, public data only; not rebuilt by --from-source, which bakes round-to-nearest); every file is checked against"; fi
     info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source$([ "$BITS" = 8 ] && echo " --bits 8")."
     need_hf
     # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)

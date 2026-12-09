@@ -35,7 +35,7 @@ and `--uninstall` puts them back).
 
 | What | From | Pinned by | Checked by |
 |---|---|---|---|
-| Pre-baked 4-bit model (about 45 GB) | `huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int4` | commit `52ea655bf0210a328e9f3c46fddcbbf1123c04f8` | sha256 of every file: `scripts/data/qwen4-35b-a3b-bline-int4.sha256` |
+| Pre-baked 4-bit model (about 45 GB) | `huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int4` | commit `d22d73d8e36bb86eaa60c696c576925df694e557` | sha256 of every file: `scripts/data/qwen4-35b-a3b-bline-int4.sha256` |
 | Pre-baked 8-bit model (`--bits 8`, about 60 GB) | `huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8` | commit `2cbb88a9619d1c8455d9f6b290d703a784acd087` | `scripts/data/qwen4-35b-a3b-bline-int8.sha256` |
 | Qwen4 originals (only `--from-source`, about 106 GB) | `huggingface.co/Qwen/Qwen4-35B-A3B` | commit `849378c8db0d4537b7c6731738147378729d8920` | `scripts/data/qwen4-35b-a3b.sha256` |
 | DFlash2 drafter (0.8 GB; belongs to RadixArk, Apache-2.0) | `huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2` | commit `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` | `scripts/data/qwen4-35b-a3b-dflash2.sha256` |

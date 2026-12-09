@@ -136,7 +136,7 @@ the ~106 GB BF16 source, and skip step 5; this is what `scripts/install.sh` down
 
 ```bash
 pipx install huggingface_hub && pipx ensurepath     # the `hf` command; open a new shell after ensurepath
-hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision 52ea655bf0210a328e9f3c46fddcbbf1123c04f8 \
+hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision d22d73d8e36bb86eaa60c696c576925df694e557 \
   --local-dir ~/models/qwen4-35b-a3b-w4             # pre-baked 4-bit, ~45 GB; verify with scripts/data/qwen4-35b-a3b-bline-int4.sha256
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 \
   --local-dir ~/models-src/Qwen4-35B-A3B-Dflash2    # 395M params, BF16, ~0.8 GB
