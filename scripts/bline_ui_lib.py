@@ -451,6 +451,45 @@ def build_status_payload(mode, api_base, key_file_path, copies, waiting,
     }
 
 
+def build_models_payload(repo_dir, sysfs_root="/sys", meminfo_path=None, models_root=None, bline_home=None):
+    """Assemble the GET /ui/api/models dict: {"hardware": {...}, "models": [...]}.
+
+    Loads scripts/bline-models.py (the picker CLI) from repo_dir with
+    importlib.util.spec_from_file_location and reuses its catalog/fit helpers
+    (sys.dont_write_bytecode = True, the repo rule for sibling scripts under
+    `python3 -I`), so the API answers with the same verdicts the CLI gives. The
+    hardware dict is whitelisted to its non-path fields plus the $MODELS_DIR
+    basename: the payload never carries an absolute local path beyond that
+    basename, and never an API key or the key file path. Raises RuntimeError
+    when the picker, its library or the catalog cannot be loaded; the route
+    answers 503 then.
+    """
+    sys.dont_write_bytecode = True
+    cli_path = os.path.join(repo_dir, "scripts", "bline-models.py")
+    if not os.path.isfile(cli_path):
+        raise RuntimeError("bline-models.py is not next to bline_ui_lib.py")
+    spec = importlib.util.spec_from_file_location("bline_models_cli", cli_path)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    try:
+        lib = cli.load_lib()
+        _catalog, entries = cli.load_catalog()
+    except SystemExit as exc:   # the CLI exits 2 with a message on stderr; the server answers 503 instead
+        raise RuntimeError("the model picker could not load its library or catalog") from exc
+    hw = cli.call(lib.detect_hardware, sysfs=sysfs_root, meminfo=meminfo_path,
+                  models_root=models_root, bline_home=bline_home)
+    view = cli.installed_map(lib, models_root)
+    models = []
+    for entry in entries:
+        state = cli.state_of(entry, view)
+        models.append(cli.payload(entry, state, cli.fit_of(lib, entry, hw, state)))
+    hardware = {k: hw.get(k) for k in ("cards", "card_count", "ram_total_gib",
+                                       "ram_available_gib", "disk_free_gib", "layout_running")}
+    root = str(hw.get("models_root") or "")
+    hardware["models_dir"] = os.path.basename(root.rstrip("/")) or None
+    return {"hardware": hardware, "models": models}
+
+
 def load_ui_html(path):
     """Read the UI shell as bytes (for GET /ui). Raises OSError on missing
     files; the serving route decides how to degrade (404)."""

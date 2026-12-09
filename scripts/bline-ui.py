@@ -3,8 +3,10 @@
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #
 # bline-ui.py - the single-copy B-Line UI and proxy: one browser port for the dashboard (/ui), the
-# status JSON (/ui/api/status, mode "single"), /health, and the OpenAI passthrough /v1/* (streaming
-# SSE byte-for-byte) to the one copy given by --backend. Python 3 standard library only.
+# status JSON (/ui/api/status, mode "single"), the model picker JSON (/ui/api/models), /health, and the
+# OpenAI passthrough /v1/* (streaming SSE byte-for-byte) to the one copy given by --backend. Python 3
+# standard library only. /ui/api/models is served by the shared bline-router.py handler this file
+# reuses, behind the same Bearer _authorized() check as /ui/api/status.
 #
 #   python3 -I scripts/bline-ui.py --listen 127.0.0.1:8001 \
 #       --backend http://127.0.0.1:8000 --key-file KEY
@@ -78,7 +80,7 @@ def main():
     ap.add_argument("--connect-timeout", type=float, default=5.0)
     ap.add_argument("--read-timeout", type=float, default=3600.0, help="seconds the copy may stay silent mid-answer")
     ap.add_argument("--client-timeout", type=float, default=120.0, help="seconds a silent client is dropped after")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and /ui/api/status")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
     args = ap.parse_args()
     host, _, port = args.listen.rpartition(":")
     if not port.isdigit() or not host or ":" in host:

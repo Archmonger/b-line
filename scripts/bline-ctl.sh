@@ -10,6 +10,8 @@
 #   scripts/bline-ctl.sh restart
 #   scripts/bline-ctl.sh status           what runs, and whether each answers /health
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
+#   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
+#                                         works even before install.sh has written a layout
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
 #   scripts/bline-ctl.sh supervise        the supervisor loop itself (start runs this in the background)
 #
@@ -26,8 +28,9 @@ RUN=$BLINE_HOME/run
 LOGS=$BLINE_HOME/logs
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl: run it as the user that installed B-Line, not as root" >&2; exit 2; fi
 cmd=${1:-status}
-# stop works from the pid files alone (also after the layout is gone); everything else needs the layout
-[ -f "$LAYOUT" ] || [ "$cmd" = stop ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
+# stop works from the pid files alone (also after the layout is gone); models works from this script's own
+# location (also before install.sh has written a layout); everything else needs the layout
+[ -f "$LAYOUT" ] || [ "$cmd" = stop ] || [ "$cmd" = models ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; }
 
 # layout: key=value lines (repo, scripts, model, drafter, keyfile, neo_dir, ze_loader, xen_oneapi, xen_dnnl_root, host,
 # copy_host, port, ui_port, spill_gib, share_host, no_ui) and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
@@ -47,6 +50,9 @@ while IFS= read -r line; do
   esac
 done < <(cat "$LAYOUT" 2>/dev/null)
 [ -n "$SCRIPTS" ] || SCRIPTS=$REPO/scripts
+# no layout (models before install.sh): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
+[ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
