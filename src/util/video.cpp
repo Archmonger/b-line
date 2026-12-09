@@ -320,6 +320,18 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
 }
 
 bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, double timeout_s, Image &out, std::string &err) {
+  // a forced demuxer picked from the sniffed magic, aligned with the issue #9 hardening planned for the video path:
+  // untrusted bytes never reach ffmpeg's autodetect, and the file-only protocol whitelist on both argvs keeps any
+  // nested read inside the memfd we wrote ourselves. gif keeps its own input demuxer; the rest ride image2pipe,
+  // which is pinned to still-image codecs and has no nested-URL semantics at all
+  const char *fmt = nullptr;
+  if (bytes.starts_with(std::string_view("GIF8", 4))) fmt = "gif";
+  else if (bytes.starts_with(std::string_view("BM", 2)) || bytes.starts_with(std::string_view("\x89PNG\r\n\x1a\n", 8)) ||
+           bytes.starts_with(std::string_view("\xff\xd8\xff", 3)) ||
+           (bytes.starts_with(std::string_view("RIFF", 4)) && bytes.size() >= 12 && bytes.compare(8, 4, "WEBP") == 0) ||
+           bytes.starts_with(std::string_view("II*\0", 4)) || bytes.starts_with(std::string_view("MM\0*", 4)))
+    fmt = "image2pipe";
+  if (!fmt) return err = "the image format is not one the fallback reader accepts (gif, webp, bmp, png, jpeg, tiff)", false;
   // the pixel cap before ffmpeg allocates for the image: a probe that cannot read the stream is no reason to
   // refuse — the decode below answers for it
   {
@@ -328,8 +340,9 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
       const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
       std::string text, ptail, perr;
       bool pok = false;
-      const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-select_streams", "v:0",
-                                              "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
+      const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                              "stream=width,height", "-of", "json", "-protocol_whitelist", "file",
+                                              "-f", fmt, "/proc/self/fd/3"};
       if (run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
         json::Value v;
         if (pok && json::parse(text, v)) {
@@ -349,7 +362,8 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
   std::string png, tail;
   bool ok = false, stop = false;
   const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                                         "-i", "/proc/self/fd/3", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"};
+                                         "-protocol_whitelist", "file", "-f", fmt, "-i", "/proc/self/fd/3",
+                                         "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"};
   if (!run(argv, mf.fd, deadline,
            [&](const char *p, size_t n) {
              png.append(p, n);
