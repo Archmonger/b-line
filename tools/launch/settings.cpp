@@ -1565,6 +1565,32 @@ const char *brief_of(std::string_view key) {
        "Gives (`1`): + keeps the resident table from being swapped out.\n"
        "Takes (`1`): - locked host RAM up to the table's size.\n"
        "Output: the same."},
+      {"XEN_SPILL_ASYNC",
+       "Tier-2 KV spill (`--kv-spill-dir`): write a parked session's KV image to disk on a background writer instead of on the engine thread.\n"
+       "\n"
+       "`empty` / `0`  the save runs on the engine thread; every running request waits for it (the engine's default)\n"
+       "`1`  the background writer (needs `XEN_SPILL_BATCH` on); the Qwen4 serve scripts and bline-ctl.sh set it when spill is on\n"
+       "\n"
+       "Gives (`1`): + no long pauses for everyone while a long session is saved.\n"
+       "Takes (`1`): - pinned host RAM for the staging (`XEN_SPILL_STAGE_MIB`).\n"
+       "Output: the same."},
+      {"XEN_SPILL_BATCH",
+       "Tier-2 KV spill: copy a KV image as runs of consecutive pages through one large bounce buffer.\n"
+       "\n"
+       "`empty` / `1`  batched copies (the default)\n"
+       "`0`  page by page on the engine thread; also turns `XEN_SPILL_ASYNC` off\n"
+       "\n"
+       "Output: the same."},
+      {"XEN_SPILL_STAGE_MIB",
+       "With `XEN_SPILL_ASYNC=1`: the background writer's pinned host staging, in MiB (128-65536). A full staging makes the next save wait; it never grows.\n"
+       "\n"
+       "`empty`  6144 (the engine's default)\n"
+       "`2048`  what the Qwen4 serve scripts and bline-ctl.sh set when spill is on\n"
+       "\n"
+       "Gives (bigger): + room for more saves in flight.\n"
+       "Takes (bigger): - pinned host RAM."},
+      {"XEN_SPILL_BOUNCE_MIB",
+       "Tier-2 KV spill with batched copies: the bounce buffer of one copy, in MiB (1-1024, default 64); with the writer also the size of one staging chunk."},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2735,6 +2761,32 @@ std::vector<Spec> schema() {
     s.diag = true;
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_SPILL_ASYNC", "Tier-2 spill: background writer", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_SPILL_BATCH", "Tier-2 spill: batched copies", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_SPILL_STAGE_MIB", "Tier-2 spill: writer staging (MiB)", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 128;
+    s.hi = 65536;
+    s.allow_empty = true;
+    s.unit = "MiB";
+  }
+  {
+    auto &s = add("XEN_SPILL_BOUNCE_MIB", "Tier-2 spill: bounce buffer (MiB)", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 1;
+    s.hi = 1024;
+    s.allow_empty = true;
+    s.unit = "MiB";
   }
   return v;
 }
