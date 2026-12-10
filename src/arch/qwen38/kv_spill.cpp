@@ -51,6 +51,10 @@
 //   - the staging chunk and the open record are released on every way out of a save (exceptions included).
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -108,8 +112,8 @@ ScopeExit(F) -> ScopeExit<F>;
 }  // namespace
 
 uint64_t Model::spill_model_tag() const {
-  // FNV-1a 64-bit over model path, architecture shape, KV format, TP width, and drafter dir so two models sharing
-  // a tokenizer (e.g. int4 vs int8 experts) or KV layout never load each other's index.bin.
+  // FNV-1a 64-bit over config.json, shard names/sizes/mtimes, architecture shape, KV format, TP width, page size,
+  // and drafter settings so a different bake, KV type, or drafter never loads an older index.bin.
   uint64_t h = 14695981039346656037ull;
   auto mix = [&](const void *p, size_t n) {
     const auto *b = static_cast<const uint8_t *>(p);
@@ -124,17 +128,47 @@ uint64_t Model::spill_model_tag() const {
     if (!s.empty()) mix(s.data(), s.size());
   };
   mix_str(model_dir_);
+  if (!model_dir_.empty()) {
+    const int cfd = ::open((model_dir_ + "/config.json").c_str(), O_RDONLY);
+    if (cfd >= 0) {
+      uint8_t buf[8192];
+      for (;;) {
+        const ssize_t r = ::read(cfd, buf, sizeof(buf));
+        if (r <= 0) break;
+        mix(buf, static_cast<size_t>(r));
+      }
+      ::close(cfd);
+    }
+  }
+  for (const auto &sh : ck_.shards()) {
+    mix_str(sh.path);
+    struct stat sb {};
+    if (::stat(sh.path.c_str(), &sb) == 0) {
+      const int64_t sz = sb.st_size;
+      const int64_t mt = sb.st_mtime;
+      mix(&sz, sizeof(sz));
+      mix(&mt, sizeof(mt));
+    }
+  }
   mix(&cfg_.vocab, sizeof(cfg_.vocab));
   mix(&cfg_.layers, sizeof(cfg_.layers));
   mix(&cfg_.hidden, sizeof(cfg_.hidden));
   mix(&cfg_.experts, sizeof(cfg_.experts));
   const uint32_t kv = static_cast<uint32_t>(opt_.kv);
   const uint32_t kvs = static_cast<uint32_t>(opt_.kv_split);
+  const int32_t page = kernels::kQsaPage;
   mix(&kv, sizeof(kv));
   mix(&kvs, sizeof(kvs));
+  mix(&page, sizeof(page));
   mix(&nc_, sizeof(nc_));
   mix_str(opt_.mtp_dir);
+  mix_str(opt_.dflash_dir);
+  mix(&opt_.dflash_dense_bytes, sizeof(opt_.dflash_dense_bytes));
   return h;
+}
+
+void Model::spill_clear() {
+  for (uint64_t k : spill_.keys()) spill_drop(k, 0);
 }
 
 bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {

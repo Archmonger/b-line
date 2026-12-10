@@ -184,6 +184,7 @@ class KvSpill {
   };
 
   bool has(uint64_t key) const;                        // the store holds a record with this key
+  std::vector<uint64_t> keys() const;                  // every key currently in the catalog
   bool meta(uint64_t key, Meta *m) const;              // its sizes and metadata, without reading the payload
   bool erase(uint64_t key);                            // the record and its file (a miss is not an error)
   // the record leaves the catalog now (its bytes leave the cap's total) and *path is its file, for the caller to
@@ -632,11 +633,13 @@ class KvSpillIndex {
     return true;
   }
 
-  bool load_index(const std::string &path, uint64_t model_tag) {
+  enum class LoadResult { kOk, kMissing, kCorrupt, kTagMismatch };
+
+  LoadResult load_index_status(const std::string &path, uint64_t model_tag) {
     clear();
-    if (path.empty()) return false;
+    if (path.empty()) return LoadResult::kMissing;
     const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
+    if (fd < 0) return LoadResult::kMissing;
     std::vector<uint8_t> buf;
     uint8_t chunk[65536];
     for (;;) {
@@ -645,16 +648,16 @@ class KvSpillIndex {
       if (r < 0) {
         if (errno == EINTR) continue;
         ::close(fd);
-        return false;
+        return LoadResult::kCorrupt;
       }
       buf.insert(buf.end(), chunk, chunk + r);
       if (buf.size() > (size_t{256} << 20)) {
         ::close(fd);
-        return false;
+        return LoadResult::kCorrupt;
       }
     }
     ::close(fd);
-    if (buf.size() < 28) return false;
+    if (buf.size() < 28) return LoadResult::kCorrupt;
 
     size_t off = 0;
     auto pull = [&](void *p, size_t n) -> bool {
@@ -665,12 +668,13 @@ class KvSpillIndex {
     };
     uint32_t magic = 0, ver = 0;
     uint64_t tag = 0, count = 0;
-    if (!pull(&magic, 4) || !pull(&ver, 4) || !pull(&tag, 8) || !pull(&count, 8)) return false;
-    if (magic != 0x58534958u || ver != 1 || tag != model_tag) return false;
+    if (!pull(&magic, 4) || !pull(&ver, 4) || !pull(&tag, 8) || !pull(&count, 8)) return LoadResult::kCorrupt;
+    if (magic != 0x58534958u || ver != 1) return LoadResult::kCorrupt;
 
     uint32_t want_crc = 0;
     std::memcpy(&want_crc, buf.data() + buf.size() - 4, 4);
-    if (crc32_ieee(buf.data(), buf.size() - 4) != want_crc) return false;
+    if (crc32_ieee(buf.data(), buf.size() - 4) != want_crc) return LoadResult::kCorrupt;
+    if (tag != model_tag) return LoadResult::kTagMismatch;
 
     std::vector<Entry> loaded;
     uint64_t total_bytes = 0;
@@ -681,21 +685,25 @@ class KvSpillIndex {
       uint64_t hlen = 0;
       if (!pull(&e.pos, 8) || !pull(&tier, 4) || !pull(&e.kv_key, 8) || !pull(&e.kv_tokens, 8) ||
           !pull(&e.snap_key, 8) || !pull(&e.bytes, 8) || !pull(&e.tick, 8) || !pull(&hlen, 8))
-        return false;
-      if (hlen > (size_t{32} << 20)) return false;
+        return LoadResult::kCorrupt;
+      if (hlen > (size_t{32} << 20)) return LoadResult::kCorrupt;
       e.tier = tier;
       e.hist.resize(static_cast<size_t>(hlen));
-      if (hlen > 0 && !pull(e.hist.data(), static_cast<size_t>(hlen) * sizeof(int32_t))) return false;
+      if (hlen > 0 && !pull(e.hist.data(), static_cast<size_t>(hlen) * sizeof(int32_t))) return LoadResult::kCorrupt;
       total_bytes += e.bytes;
       if (e.tick > max_tick) max_tick = e.tick;
       loaded.push_back(std::move(e));
     }
-    if (off != buf.size() - 4) return false;
+    if (off != buf.size() - 4) return LoadResult::kCorrupt;
     ent_ = std::move(loaded);
     bytes_ = total_bytes;
     tick_ = max_tick;
     trim();
-    return true;
+    return LoadResult::kOk;
+  }
+
+  bool load_index(const std::string &path, uint64_t model_tag) {
+    return load_index_status(path, model_tag) == LoadResult::kOk;
   }
 
  private:

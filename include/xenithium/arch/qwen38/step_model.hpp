@@ -234,6 +234,7 @@ class StepModelAdapter final : public core::StepModel {
   // Off unless the backend opened the store: then spill_on() is false and the engine's Tier-2 paths never run.
   bool spill_on() const override { return m_.spill_on(); }
   uint64_t spill_model_tag() const override { return m_.spill_model_tag(); }
+  void spill_clear() override { m_.spill_clear(); }
   uint64_t snap_spill(int slot, int id) override {
     (void)slot;
     return m_.spill_snapshot(id);

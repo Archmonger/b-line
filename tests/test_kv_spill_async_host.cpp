@@ -1252,13 +1252,69 @@ void test_index_persist(const std::string &path) {
   expect(idx.save_index(path, 248320), "persist: save_index succeeds");
 
   sp::KvSpillIndex loaded;
-  expect(!loaded.load_index(path, 999999) && loaded.size() == 0, "persist: wrong model_tag is rejected");
+  expect(loaded.load_index_status(path, 999999) == sp::KvSpillIndex::LoadResult::kTagMismatch && loaded.size() == 0,
+         "persist: different model_tag (same vocab) reports kTagMismatch");
   expect(loaded.load_index(path, 248320) && loaded.size() == 2 && loaded.bytes() == 1234 + 5678,
          "persist: load_index restores entries and bytes");
   expect(loaded.match({10, 20, 30, 40, 50}, 0, 2) >= 0, "persist: restored entry matches prefix");
 
-  loaded.prune([](const sp::KvSpillIndex::Entry &e) { return e.snap_key == 1; });
-  expect(loaded.size() == 1 && loaded.bytes() == 1234, "persist: prune drops evicted entries and updates bytes");
+  // Load index against a store where only record 1/2 exists and 3/4 are missing.
+  sp::KvSpill store;
+  std::string serr;
+  const std::string sdir = path + "-store";
+  expect(store.open(sdir, 0, &serr), "persist: open backing store");
+  const auto payload = make_payload(77, 128);
+  expect(store.save(meta_of(1, sp::KvSpill::kSnapshot, 4), payload.data(), payload.size(), &serr), "persist: save snap 1");
+  expect(store.save(meta_of(2, sp::KvSpill::kSlotKv, 4), payload.data(), payload.size(), &serr), "persist: save kv 2");
+  loaded.prune([&](const sp::KvSpillIndex::Entry &e) {
+    return store.has(e.snap_key) && (e.kv_key == 0 || store.has(e.kv_key));
+  });
+  expect(loaded.size() == 1 && loaded.bytes() == 1234, "persist: prune drops entries missing from store");
+  store.close();
+  remove_tree(sdir);
+
+  // Truncated index at every byte length 0 .. size - 1.
+  std::vector<uint8_t> raw;
+  {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    expect(fd >= 0, "persist: open raw index");
+    if (fd >= 0) {
+      uint8_t buf[4096];
+      for (;;) {
+        const ssize_t r = ::read(fd, buf, sizeof(buf));
+        if (r <= 0) break;
+        raw.insert(raw.end(), buf, buf + r);
+      }
+      ::close(fd);
+    }
+  }
+  expect(!raw.empty(), "persist: raw index non-empty");
+  const std::string trunc_path = path + ".trunc";
+  for (size_t len = 0; len < raw.size(); ++len) {
+    const int tfd = ::open(trunc_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (tfd >= 0) {
+      if (len > 0) (void)::write(tfd, raw.data(), len);
+      ::close(tfd);
+    }
+    expect(loaded.load_index_status(trunc_path, 248320) == sp::KvSpillIndex::LoadResult::kCorrupt && loaded.size() == 0,
+           "persist: truncated index fails");
+  }
+  ::unlink(trunc_path.c_str());
+
+  // Wrong version in header.
+  const std::string ver_path = path + ".ver";
+  {
+    std::vector<uint8_t> vbuf = raw;
+    if (vbuf.size() >= 8) vbuf[4] = 99;
+    const int vfd = ::open(ver_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (vfd >= 0) {
+      (void)::write(vfd, vbuf.data(), vbuf.size());
+      ::close(vfd);
+    }
+    expect(loaded.load_index_status(ver_path, 248320) == sp::KvSpillIndex::LoadResult::kCorrupt && loaded.size() == 0,
+           "persist: wrong version fails");
+    ::unlink(ver_path.c_str());
+  }
 
   // Flip a byte in the saved index file to verify CRC protection.
   const int fd = ::open(path.c_str(), O_RDWR);
