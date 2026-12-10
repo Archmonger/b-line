@@ -536,6 +536,51 @@ A tester's own numbers from nxtlvlyt/b-line [issue #11](https://github.com/nxtlv
 - **Speed (`xenithium-bench run --suite standard`, 0 failed requests):** 373 tok/s for one user on the benchmark mix (code 358, math 523, prose 263); concurrency: 1 user 354 tok/s each, 4 users 188 each (677 total), 16 users 64.2 each, **931 tok/s total**. About 297 W for both cards. Prompt read about 7,300 to 7,900 tok/s from 2K to 128K tokens (128K first token 16.2 s).
 - **Quality:** 34/34.
 
+#### 2 x Arc Pro B60: the first dual-B60 numbers and a recommended profile (issue #4)
+
+A tester's own numbers from nxtlvlyt/b-line [issue #4](https://github.com/nxtlvlyt/b-line/issues/4) (TanWeiXuan (#4); shared with their OK). Their issue text was written with AI assistance (GPT-6.2 Sol); the results below are their own measurements on their hardware. We did not repeat them.
+
+- **Host:** 2 x Arc Pro B60 (24 GB each), TP2, 220 W power cap per card; Ryzen 7 9700X, ASRock X870 Taichi Creator, 60 GiB RAM; Ubuntu 24.04.5, kernel 7.0.0-44, in-tree Xe; runtime 26.44.40734.8, oneAPI 2026.2.0, Level Zero loader 1.34.0.
+- **Serving:** B-Line `266eeb8` with a local request-parser patch that advertises and enforces the 65,536-token output limit (later [PR #19](https://github.com/nxtlvlyt/b-line/pull/19)); the published int4 bake `52ea655` (RTN g128 routed experts); the RadixArk DFlash2 drafter `cb9d9b2` (block 8, feature tap 1); one slot, 258,048-token context and KV pool, `int8-v4` KV, vision on, 8 GiB host prefix cache, 1.5 GiB reserve per card, thinking budget 12,288, effort raising off. The first run had `PROMPT_SWITCHES=0`.
+
+Results (`xenithium-bench run --suite standard`, 0 failed requests, all 10,240 experts resident):
+
+| 2 x B60, one stream | Result |
+|---|---:|
+| Decode, benchmark mix | 332 tok/s |
+| Decode, agentic mix | 319 tok/s |
+| Quality (greedy) | 34/34 |
+| JSON schema | 3/3 |
+| Decode-stage mean summed board power | 223 W |
+
+| Prefill target | Actual prompt tokens | Prefill tok/s | TTFT |
+|---:|---:|---:|---:|
+| 2K | 2,034 | 6,798 | 0.30 s |
+| 8K | 7,732 | 6,521 | 1.19 s |
+| 32K | 29,962 | 6,368 | 4.70 s |
+| 64K | 60,885 | 6,270 | 9.71 s |
+| 128K | 123,667 | 6,011 | 20.57 s |
+
+Deep decode: 241 tok/s at 32K, 231 at 109K. The same profile retrieved a planted code from 256,050 fresh prompt tokens in 47.1 s. The kernel log showed zero new Xe faults or resets during the run.
+
+**Follow-up: the prompt-read switches on** (same profile; medians of three cold `xenithium-bench` source-code prompts per depth, zero cache hits). At the 4,096-row chunk the switches improved prefill +19.3 %, +19.1 % and +22.2 % at 8K, 32K and 128K. With the switches on, moving to 8,192 rows changed it by -3.1 %, +0.3 % and +0.9 % and used another 1.75 GiB per card.
+
+| Prompt-read switches | 8K tok/s · TTFT | 32K tok/s · TTFT | 128K tok/s · TTFT |
+|---|---:|---:|---:|
+| Off, 4,096 rows | 6,504 · 1.21 s | 6,393 · 4.90 s | 6,007 · 20.93 s |
+| On, 4,096 rows | 7,757 · 1.02 s | 7,612 · 4.12 s | 7,340 · 17.13 s |
+| On, 8,192 rows | 7,519 · 1.03 s | 7,637 · 4.13 s | 7,404 · 16.97 s |
+
+| Prompt-read switches | Peak used, GPU 0 / 1 | Minimum free, GPU 0 / 1 |
+|---|---:|---:|
+| Off, 4,096 rows | 13.91 / 13.68 GiB | 9.99 / 10.22 GiB |
+| On, 4,096 rows | 13.91 / 13.69 GiB | 10.00 / 10.22 GiB |
+| On, 8,192 rows | 15.67 / 15.44 GiB | 8.24 / 8.47 GiB |
+
+Every configuration kept 10,240/10,240 experts resident; quality 34/34, vision 1/1, and the passphrase was found at 249,089 / 249,074 / 249,044 actual prompt tokens (table order). Zero failed requests, and no Xe faults or resets in the captured kernel journal.
+
+**Recommended B60 profile** (the tester's default, agreed in the issue): the five prompt-read switches of [6a](#6a-prompt-read-switches-two-cards) - `XEN_PF_OWNER_TP2=1`, `XEN_PF_SEL_OWNER_TP2=1`, `XEN_PF_OWNER_TP2_LANES=2`, `XEN_PF_ROUTE_OWNER_TP2=1`, `XEN_PF_DFLASH_CTX=3` - with 4,096-row chunks (`XEN_PREFILL_CHUNK=4096`), on the serving setup above. 8,192-row chunks buy nothing on 24 GB cards (-3.1 % to +0.9 %) and cost another 1.75 GiB per card.
+
 #### Arc Pro B60 (24 GB preset) and 2 x B70 on an x16 desktop (issue #6)
 
 A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvlyt/b-line/issues/6) (jds1-ai; shared with their OK; their labels). Their measurements and report were produced with AI assistance (Claude Code). We did not repeat them.
@@ -569,6 +614,31 @@ A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvl
 - Output identity: one card, drafter on vs off, byte-identical on 4 of 4 prompts on both hosts; the two-card text on the B60 host (separate root complexes) matches the B70 host (one root complex) byte for byte on 4 of 4 prompts.
 - **Correction on `template_tool_response` (2 cards, rc2 checkpoint `52ea655b`):** we first read the failure as a greedy near-tie. The tester's logprobs say it was a clear preference. The reply forks at its second token, after "I": `'ll` (starts "I'll look up...", which calls `get_order_status` again) at -0.413 against ` looked` (starts the read-back of the tool result) at -1.788, a lead of 1.375 nats. On `d22d73d8`, two cards read the result back (` looked` -0.219) and `'ll` is not in the top 2. So on two cards the checkpoint decides this case. One-card logprobs on `52ea655b` were not read.
 - **Cross-root peer:** the dual-B60 runs used the peer path across root complexes (`mode peer`, `XEN_P2P_MODE` unset): no reset, hang or error over three 2-card launches and their quality runs (rc2 and rc4), on one Xeon Platinum 8173M board. That is one data point, not a claim that cross-root peer is safe in general; for Qwen3.8 the installer keeps the host-staged default across root complexes (`docs/qwen38.md`).
+
+#### 1 x Arc Pro B60: `xenithium-bench` on three builds (issue #6, ufaf0052)
+
+A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvlyt/b-line/issues/6) (ufaf0052 (#6); shared with their OK; their label for every row below: **"1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint"**). We did not repeat them. Only the `xenithium-bench` rows are listed here: the tester's own streaming-script figures are a different measurement and are not community results.
+
+- **Host:** Xeon E5-2686 v4 (Broadwell, AVX2 only), 60 GiB DDR3-1866 on 2 channels; 1 x Arc Pro B60 24 GB at PCIe Gen3 x8, ReBAR on; Ubuntu 26.04, kernel 7.0.0-42, NEO 26.44.40734.8.
+- **Model:** the same files for all three builds: Qwen4-35B-A3B int4 (an earlier download, not the `d22d73d8` checkpoint), DFlash2 drafter.
+- **Builds:** A = `326ce187` in Docker (their production config); B = rc2 `fc8cbcf`, native, as `install.sh` set it up with the 24 GB preset; C = rc7.1 (`2c7ca38`, tree `26f7499`), compiled natively (`build.sh --test`: 46 host tests passed). B and C ran with Tier-2 KV spill at the installer's default. Hot experts 9182 of 10240 on A and B, 9172 on C.
+- **Bench:** `xenithium-bench run --suite quick --thinking off`, method v1, seed 1, default sampling; one binary (rc2's) for all runs; loopback, no other traffic; clocks and ASPM at defaults (2,400 MHz under load). Two windows, A B B A and A C C A, a fresh launch for every run.
+
+| tok/s unless noted; label: 1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint | decode, benchmark mix | agentic mix | C=1 total | C=4 total | C=8 total | prefill 32K | 32K deep-decode, cold TTFT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 326ce187 | 260 | 244 | 206 | 334 | 336 | 3,674 | 8.94 s |
+| B1 rc2 | 255 | 244 | 208 | 329 | 328 | 3,668 | 9.72 s |
+| B2 rc2 | 254 | 234 | 206 | 338 | 339 | 3,673 | 11.34 s |
+| A2 326ce187 | 248 | 237 | 204 | 338 | 332 | 3,672 | 8.94 s |
+| A3 326ce187 | 252 | 227 | 206 | 343 | 334 | 3,670 | 8.94 s |
+| C1 rc7.1 | 255 | 222 | 204 | 338 | 339 | 3,670 | 10.35 s |
+| C2 rc7.1 | 264 | 249 | 196 | 337 | 338 | 3,671 | 9.67 s |
+| A4 326ce187 | 261 | 247 | 205 | 343 | 337 | 3,672 | 8.94 s |
+
+Power during decode about 119 W, about 1.7 tok/J.
+
+- **Speed is the same on the three builds:** decode, concurrency and prefill agree within the run-to-run spread (build A alone spans 248 to 261 tok/s between launches). The tester's earlier 261 vs about 310 tok/s comparison came from their own non-streaming script and is withdrawn; `xenithium-bench` shows no gap.
+- **One consistent difference, the cold TTFT of the 32K deep-decode step:** A reads 8.94 s on all four launches, B and C read 9.67 to 11.34 s. The plain 32K prefill TTFT in the same runs is the same everywhere (about 8.54 s). The B and C logs show `Tier-2 save of slot N (4096 / 7936 tokens) held the scheduler 1380-2295 ms` with the spill folder on a consumer NVMe drive. The tester has not confirmed the cause with a spill-off run. On our side the Qwen4 launch path did not turn the background spill writer on (only the Qwen3.8 one did); a fix that turns it on is queued.
 
 #### 2 x Arc Pro B70 on an HP Z6 G4: rc2, rc3 and rc4, int8 and int4 (issue #9)
 

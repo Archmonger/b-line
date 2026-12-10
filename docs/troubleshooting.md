@@ -15,7 +15,7 @@ Related: [install.md](install.md) (the installer), [server-env.md](server-env.md
 Contents: [many users are slow](#many-users-are-slow) - [slow first token](#slow-first-token-with-many-users) -
 [one user slower than the README](#one-user-is-slower-than-the-readme) - [two cards slow, x1 in lspci, chipset slot](#two-cards-are-slow-or-lspci-shows-x1) -
 [peer mailbox error](#the-server-stops-with-zecontextmakememoryresident-failed) - [clock and ASPM step](#clock-and-aspm-step-does-nothing-or-is-refused) -
-[kernel](#kernel-problems) - [containers](#start-refused-because-of-a-container) - [one-card crash on a long prompt](#one-card-server-crashes-on-a-long-prompt) -
+[kernel](#kernel-problems) - [device lost on kernel 7.0](#device_lost-after-tens-of-minutes-on-kernel-70) - [containers](#start-refused-because-of-a-container) - [one-card crash on a long prompt](#one-card-server-crashes-on-a-long-prompt) -
 [low RAM](#install-stops-on-ram-or-the-machine-swaps) - [setup and installer](#setup-and-installer-problems)
 
 ## Many users are slow
@@ -168,6 +168,32 @@ after launch; or `XEN_UNCOMPRESSED=all` ended in `UR_RESULT_ERROR_DEVICE_LOST`.
 `start-server.sh` exit 1 before anything loads. For `all` on a kernel older than 7.2, `start-server.sh` and the engine warn and
 use `peer` instead; `XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1` keeps `all`. Our numbers ran on 7.3.7; two replications ran clean on
 Ubuntu's stock 7.0.0-44 (cookbook "Kernel").
+
+## DEVICE_LOST after tens of minutes on kernel 7.0
+
+**Symptom.** One card under sustained serving load, tens of minutes in (about 29 in the report, on bline-rc7.1
+`26f7499`, single Arc Pro B70), the log ends with `server: level_zero backend failed with error: 20
+(UR_RESULT_ERROR_DEVICE_LOST)`. The kernel log at the crash shows a `ccs` engine timeout and reset, a `bcs` reset, and
+a GPU page fault (`Fault response: Unsuccessful -ENOENT`), then a `TD flush timeout`.
+
+**Likely cause.** The 7.0 `xe` driver, not a B-Line setting. On one card the peer mailboxes are not used, and the
+driver compresses device memory only on kernel 7.2.7 and later, so `XEN_UNCOMPRESSED=peer` (the default) is not the
+trigger. The `ccs` timeout plus `bcs` reset plus `-ENOENT` fault matches the signature tracked upstream in
+[intel/compute-runtime#948](https://github.com/intel/compute-runtime/issues/948) (`[GSD-13010]`) on BMG under sustained
+Level-Zero inference load. A kernel-only A/B on one box confirmed it: the same build and settings reset on
+7.0.0-34-generic and ran clean on 7.3.8-070308-generic. (The `XEN_UNCOMPRESSED=all` failure above is a different,
+immediate failure; the guard there already covers it.)
+
+**Check.** `uname -r` (7.0.x is the affected line in the report). In `dmesg` (or `journalctl -k`, as the launcher
+reads it): the `Engine reset: engine_class=ccs` and `Fault response: Unsuccessful -ENOENT` lines at the crash time.
+The A/B kept `XEN_KV_LEND=off`, `XEN_EXPERT_EXCHANGE=off` and `XEN_PREFIX_CACHE_GIB=2` on both kernels; only the
+kernel changed.
+
+**Fix.** Move the box off kernel 7.0. The tested fix is Ubuntu Mainline `7.3.8-070308-generic`, by the reporter
+(bodogfoo, #15) on the same Ubuntu 24.04.5 box, same build and settings - a kernel-only A/B: 35+ minutes of heavy
+load (9.87M prompt tokens, 94.1 % prefix-cache hit, KV pool to 261,248 of 262,144 tokens, 0 preemptions) with zero
+`UR_RESULT_ERROR_DEVICE_LOST`, zero `xe` resets or faults. Our own numbers ran on 7.3.7 and 7.3.8; one Qwen4 copy has
+been up over 30 hours of long sessions without it. There is no B-Line setting that avoids this on 7.0.
 
 ## Start refused because of a container
 
