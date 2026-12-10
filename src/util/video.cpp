@@ -111,8 +111,10 @@ std::string forced_image_demuxer(std::string_view b) {
   if (b.compare(0, 4, "GIF8") == 0) return "gif";
   // BM: a BMP.
   if (b.compare(0, 2, "BM") == 0) return "bmp_pipe";
-  // II*\0 / MM\0*: a TIFF, in either byte order.
-  if (b.compare(0, 4, "II*\0") == 0 || b.compare(0, 4, "MM\0*") == 0) return "tiff_pipe";
+  // II*\0 / MM\0*: a TIFF, in either byte order. The magic carries a NUL byte, so it is compared as an explicit
+  // string_view of length 4 — the const char* overload of compare stops at the embedded NUL ("II*") and never matches.
+  if (b.compare(0, 4, std::string_view("II*\0", 4)) == 0 || b.compare(0, 4, std::string_view("MM\0*", 4)) == 0)
+    return "tiff_pipe";
   return {};
 }
 
@@ -396,37 +398,41 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
   // protocols or autodetect a playlist format (HLS, concat)
   const std::string demuxer = forced_image_demuxer(bytes);
   if (demuxer.empty()) return err = "not a readable image: unsupported format", false;
-  // the pixel cap before ffmpeg allocates for the image: a probe that cannot read the stream is no reason to
-  // refuse — the decode below answers for it
-  {
-    Fd mf;
-    if (memfile(bytes, mf, err)) {
-      const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
-      std::string text, ptail, perr;
-      bool pok = false;
-      const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-protocol_whitelist", kProtocolWhitelist,
-                                              "-f", demuxer, "-select_streams", "v:0",
-                                              "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
-      if (run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
-        json::Value v;
-        if (pok && json::parse(text, v)) {
-          if (const json::Value *streams = v.get_array("streams"); streams && !streams->arr.empty()) {
-            const int w = static_cast<int>(number_of(streams->arr[0].get("width")));
-            const int h = static_cast<int>(number_of(streams->arr[0].get("height")));
-            if (w > 0 && h > 0 && static_cast<int64_t>(w) * h > kImageMaxPixels)
-              return err = "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels)", false;
-          }
-        }
-      }
-    }
-  }
+  // One budget and one memfile for probe then decode. The pixel cap is only as strong as the probe behind it, so the
+  // probe is no longer best-effort: an image ffprobe cannot size — or that times out — is refused here, before ffmpeg
+  // allocates for it, instead of being handed to the decoder with no cap applied. Probe and decode share the one
+  // deadline, so the pair cannot run for twice timeout_s.
   Fd mf;
   if (!memfile(bytes, mf, err)) return false;
   const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
+  // the probe: width and height are mandatory
+  {
+    std::string text, ptail, perr;
+    bool pok = false;
+    const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-protocol_whitelist", kProtocolWhitelist,
+                                            "-f", demuxer, "-select_streams", "v:0",
+                                            "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
+    if (!run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
+      if (perr.find("deadline") != std::string::npos)
+        return err = "probing the image took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s", false;
+      return err = "the image could not be probed" + (ptail.empty() ? std::string() : ": " + last_line(ptail)), false;
+    }
+    json::Value v;
+    if (!pok || !json::parse(text, v)) return err = "the image could not be probed: the stream is unreadable", false;
+    const json::Value *streams = v.get_array("streams");
+    if (!streams || streams->arr.empty()) return err = "the image could not be probed: no video stream", false;
+    const int w = static_cast<int>(number_of(streams->arr[0].get("width")));
+    const int h = static_cast<int>(number_of(streams->arr[0].get("height")));
+    if (w <= 0 || h <= 0) return err = "the image could not be probed: its dimensions are unknown", false;
+    if (static_cast<int64_t>(w) * h > kImageMaxPixels)
+      return err = "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels)", false;
+  }
+  // the decode, inside the same budget. -max_alloc is a backstop: the cap above bounds the dimensions, and this bounds
+  // any single block ffmpeg allocates for them — set far past the largest image the cap allows, so it never refuses one
   std::string png, tail;
   bool ok = false, stop = false;
   const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                                         "-protocol_whitelist", kProtocolWhitelist,
+                                         "-protocol_whitelist", kProtocolWhitelist, "-max_alloc", "8589934592",
                                          "-f", demuxer,
                                          "-i", "/proc/self/fd/3", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"};
   if (!run(argv, mf.fd, deadline,

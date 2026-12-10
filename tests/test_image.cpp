@@ -38,6 +38,52 @@ std::string read_all(const std::string &p) {
   return ss.str();
 }
 
+// A minimal valid grayscale TIFF (4x2, 8-bit, uncompressed, one strip) in the requested byte order. The two orders
+// differ only in the first two bytes of the magic — II*\0 (little) vs MM\0* (big) — and the magic carries a NUL, which
+// is exactly what the const char* overload of string_view::compare could not tell apart. Built here rather than made by
+// ffmpeg so both byte orders are covered without an encoder for each.
+std::string make_tiff(bool big_endian) {
+  std::string t;
+  auto p16 = [&](uint16_t v) {
+    t += char(big_endian ? (v >> 8) : (v & 0xFF));
+    t += char(big_endian ? (v & 0xFF) : (v >> 8));
+  };
+  auto p32 = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) t += char((v >> (big_endian ? 24 - 8 * i : 8 * i)) & 0xFF);
+  };
+  // one directory entry: tag, type, count, then the value/offset field (inline when it fits in 4 bytes)
+  auto entry = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
+    p16(tag);
+    p16(type);
+    p32(count);
+    if (type == 3) {  // SHORT: the value sits in the first 2 bytes of the field, the rest is zero padding
+      p16(static_cast<uint16_t>(value));
+      p16(0);
+    } else {
+      p32(value);
+    }
+  };
+  const uint32_t ifd_offset = 8;
+  const uint32_t data_offset = ifd_offset + 2 + 9 * 12 + 4;  // header + entry count + 9 entries + next-IFD offset
+  t += big_endian ? 'M' : 'I';
+  t += big_endian ? 'M' : 'I';
+  p16(42);
+  p32(ifd_offset);
+  p16(9);
+  entry(256, 4, 1, 4);           // ImageWidth
+  entry(257, 4, 1, 2);           // ImageLength
+  entry(258, 3, 1, 8);           // BitsPerSample
+  entry(259, 3, 1, 1);           // Compression = none
+  entry(262, 3, 1, 1);           // PhotometricInterpretation = BlackIsZero
+  entry(273, 4, 1, data_offset); // StripOffsets
+  entry(277, 3, 1, 1);           // SamplesPerPixel
+  entry(278, 4, 1, 2);           // RowsPerStrip
+  entry(279, 4, 1, 8);           // StripByteCounts = 4 * 2
+  p32(0);                        // no next IFD
+  for (int i = 0; i < 8; ++i) t += char(static_cast<uint8_t>(i * 30));
+  return t;
+}
+
 void base64_cases() {
   std::string out, err;
   CHECK(u::base64_decode("aGVsbG8=", out) && out == "hello", "base64 hello");
@@ -132,10 +178,31 @@ void ffmpeg_image_cases() {
   }
 }
 
+// The magic sniff must force the tiff demuxer for a TIFF in either byte order. II*\0 (little) and MM\0* (big) differ
+// only in the first two bytes and carry a NUL, which the const char* overload of compare could not match, so before the
+// fix neither was recognised and the fallback refused a readable TIFF. Both must decode through the fallback.
+void tiff_sniff_cases() {
+  u::VideoTools tools;
+  std::string why;
+  if (!u::find_video_tools("ffmpeg", tools, why)) {
+    std::printf("  tiff sniff: %s (skipped)\n", why.c_str());
+    return;
+  }
+  for (const bool be : {false, true}) {
+    const char *order = be ? "big-endian" : "little-endian";
+    const std::string bytes = make_tiff(be);
+    u::Image im;
+    std::string err;
+    CHECK(u::decode_image_ffmpeg(bytes, tools, 60, im, err), "%s TIFF decodes through the fallback (%s)", order, err.c_str());
+    CHECK(im.w == 4 && im.h == 2, "%s TIFF size %dx%d, want 4x2", order, im.w, im.h);
+  }
+}
+
 int main(int argc, char **argv) {
   base64_cases();
   golden_cases(argc > 1 ? argv[1] : XENITHIUM_SOURCE_DIR "/tests/data/vision");
   ffmpeg_image_cases();
+  tiff_sniff_cases();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
