@@ -5410,6 +5410,46 @@ void test_server(const std::string &tokdir) {
     const auto v2 = post(open.base + "/v1/chat/completions", big, &st);
     expect(st == 200 && v2.get_array("choices"), "server: no body limit reads the same request (" + std::to_string(st) + ")");
   }
+  {  // The key is checked before the body is read, even with --max-body-bytes -1: an unauthenticated /v1/ POST is
+     // refused 401 as soon as its head is parsed - the server stops reading and closes, so the rest of the body is
+     // never buffered. A keyed request passes the same gate and is answered.
+    core::StubConfig scg = sc;
+    core::StubEngine stubg(scg);
+    Running gated;
+    start_server(gated, stubg, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.limits.max_body_bytes = static_cast<size_t>(-1);
+      cfg.api_key = "gatekey";
+    });
+    // head plus a sliver of body: Content-Length far above what was sent, so the parser sits in need_more with the
+    // head complete - exactly the state the gate watches
+    const int fd = raw_connect(gated.srv->port());
+    expect(fd >= 0, "server: the gate test connected");
+    if (fd >= 0) {
+      raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                   "Content-Length: 4000000\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"partial");
+      const std::string resp = raw_read_all(fd);  // the server closes after the 401, so this reads to EOF
+      const auto rst = statuses(resp);
+      expect(!rst.empty() && rst[0] == 401 && resp.find("Unauthorized") != std::string::npos,
+             "server: with no body limit an unauthenticated /v1/ body is 401 before it is read (" +
+                 std::to_string(rst.empty() ? -1 : rst[0]) + ")");
+      ::close(fd);
+    }
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"max_tokens\":4}";
+    const int fd2 = raw_connect(gated.srv->port());
+    expect(fd2 >= 0, "server: the keyed gate test connected");
+    if (fd2 >= 0) {
+      raw_send(fd2, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                    "Authorization: Bearer gatekey\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+      const std::string resp2 = raw_read_all(fd2);
+      const auto rst2 = statuses(resp2);
+      expect(!rst2.empty() && rst2[0] == 200,
+             "server: a keyed request passes the gate and is answered (" + std::to_string(rst2.empty() ? -1 : rst2[0]) + ")");
+      ::close(fd2);
+    }
+    gated.srv->stop();
+    gated.th.join();
+  }
 }
 
 // The warm-up runs scratch waves through the step loop before serving, then
