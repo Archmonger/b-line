@@ -112,8 +112,9 @@ ScopeExit(F) -> ScopeExit<F>;
 }  // namespace
 
 uint64_t Model::spill_model_tag() const {
-  // FNV-1a 64-bit over config.json, shard names/sizes/mtimes, architecture shape, KV format, TP width, page size,
-  // and drafter settings so a different bake, KV type, or drafter never loads an older index.bin.
+  // FNV-1a 64-bit over KvSpill::kVersion/kLayoutVersion, config.json, shard names/sizes/mtimes, architecture shape,
+  // KV format, TP width, page size, and drafter settings so a layout change, different bake, KV type, or drafter never
+  // loads an older index.bin.
   uint64_t h = 14695981039346656037ull;
   auto mix = [&](const void *p, size_t n) {
     const auto *b = static_cast<const uint8_t *>(p);
@@ -127,6 +128,10 @@ uint64_t Model::spill_model_tag() const {
     mix(&len, sizeof(len));
     if (!s.empty()) mix(s.data(), s.size());
   };
+  const uint16_t spill_ver = model::KvSpill::kVersion;
+  const uint32_t layout_ver = model::KvSpill::kLayoutVersion;
+  mix(&spill_ver, sizeof(spill_ver));
+  mix(&layout_ver, sizeof(layout_ver));
   mix_str(model_dir_);
   if (!model_dir_.empty()) {
     const int cfd = ::open((model_dir_ + "/config.json").c_str(), O_RDONLY);

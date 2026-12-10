@@ -862,7 +862,7 @@ class BatchEngine final : public Engine {
   // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and every token it emitted: what its next request will ask for).
-  void pc_tier2_write(int slot, const std::vector<int32_t> &hist);
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
   // The record at spill_idx_[entry] comes back onto dst (its pages reserved by the caller): the position it resumes
   // from. false = the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path is taken.
   bool pc_tier2_in(int entry, int dst, int64_t &start);

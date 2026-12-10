@@ -193,7 +193,7 @@ BatchEngine::~BatchEngine() {
       const SlotCache &sc = pc_[static_cast<size_t>(s)];
       if (!sc.hist.empty() && !sc.snaps.empty()) {
         const size_t n0 = spill_idx_.size();
-        pc_tier2_write(s, sc.hist);
+        pc_tier2_write(s, sc.hist, /*save_idx=*/false);
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
@@ -289,6 +289,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
     const uint32_t slots = stats_.slots;
     stats_ = Stats{};
     stats_.slots = slots;
+    if (spill_on_) stats_.spill_bytes = m_.spill_disk_bytes();  // the disk keeps what the warm-up's reset does not see
   }
   kv_stats();
   pf_samples_.clear();
@@ -1764,7 +1765,7 @@ void BatchEngine::pc_evict(int slot) {
 //
 // Nothing here runs unless spill_on_: a directory in the config and the model's store open.
 
-void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
   if (!spill_on_ || hist.empty()) return;
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
@@ -1791,7 +1792,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
-  spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+  if (save_idx) spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");

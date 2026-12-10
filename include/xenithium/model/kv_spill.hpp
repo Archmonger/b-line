@@ -69,6 +69,7 @@ class KvSpill {
   enum Kind : uint16_t { kSnapshot = 1, kSlotKv = 2 };  // a prefix snapshot; a slot's KV page image
   static constexpr uint32_t kMagic = 0x50534E58;  // "XNSP"
   static constexpr uint16_t kVersion = 1;
+  static constexpr uint32_t kLayoutVersion = 1;   // bump on any KV/snapshot binary layout change so index.bin invalidates
   static constexpr size_t kHeaderBytes = 80;
 
   struct Meta {
