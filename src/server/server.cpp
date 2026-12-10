@@ -1068,6 +1068,13 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
+    // What the wire takes per part, for the clients that route media here (litellm normalizes it into its model info,
+    // the DSH video adapter reads architecture.input_modalities to decide what may be sent): the media hook is the
+    // gate the request path enforces for image and video parts — without it both are refused with a 400, so the
+    // server is text only.
+    s += ",\"architecture\":{\"input_modalities\":[";
+    s += cfg.media ? "\"text\",\"image\",\"video\"" : "\"text\"";
+    s += "]}";
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.

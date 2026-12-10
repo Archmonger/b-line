@@ -5120,6 +5120,10 @@ void test_server(const std::string &tokdir) {
       expect(len && len->num == 4096 && sl && sl->num == 2 && pool && pool->num == 2 * 4096 && e.get_string("kv_layout") &&
                  *e.get_string("kv_layout") == "per_slot",
              "server: /v1/models reports max_model_len per request plus slots, kv_layout and kv_pool_tokens");
+      const json::Value *arch = e.get_object("architecture");
+      const json::Value *ims = arch ? arch->get_array("input_modalities") : nullptr;
+      expect(ims && ims->arr.size() == 1 && ims->arr[0].str == "text",
+             "server: /v1/models declares text-only input without the media hook (image and video parts are refused there)");
       const json::Value *tp = e.get("tensor_parallel"), *devs = e.get_array("devices");
       expect(tp && tp->num == 2 && devs && devs->arr.size() == 2 && devs->arr[0].get_string("name") && *devs->arr[0].get_string("name") == "Card A" &&
                  devs->arr[0].get("memory_bytes") && devs->arr[0].get("memory_bytes")->num == 1073741824.0 && devs->arr[0].get_string("pci") &&
@@ -5142,6 +5146,22 @@ void test_server(const std::string &tokdir) {
                  one.get_array("devices") && one.get_array("devices")->arr.size() == 2 && one.get_object("machine") && one_launch &&
                  one_launch->get_array("args") && one_launch->get_array("args")->arr.size() == 5,
              "server: /v1/models/<id> carries the same build, drafter, cards, machine and launch as the list");
+    }
+    {
+      // The declaration follows the media gate: the hook is what image_url and video_url parts pass, so a server
+      // started with one reports all three input modalities — what litellm and the DSH video adapter read to decide
+      // whether media may be routed here.
+      FakeMedia media;
+      core::StubEngine stub2(sc);
+      Running rv;
+      start_server(rv, stub2, tok, chat.get(), 0, {}, 2, &media, 0, nullptr);
+      json::Value mm;
+      json::parse(xenithium::http::request("GET", rv.base + "/v1/models", "", 10).body, mm);
+      const json::Value *md = mm.get_array("data");
+      const json::Value *march = (md && md->arr.size() == 1) ? md->arr[0].get_object("architecture") : nullptr;
+      const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
+      expect(mims && mims->arr.size() == 3 && mims->arr[0].str == "text" && mims->arr[1].str == "image" && mims->arr[2].str == "video",
+             "server: /v1/models declares text, image and video input with the media hook");
     }
     {
       std::istringstream good("MemFree: 1 kB\nMemTotal:       48234496 kB\n"), bad("MemTotal: lots\n"), huge("MemTotal: 99999999999999999999999 kB\n"),
