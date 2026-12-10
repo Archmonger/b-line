@@ -109,6 +109,9 @@ struct Event {
   // part of the text.
   bool stop_token = false;
   std::string error;  // set with Finish::error
+  // With Finish::error: the HTTP status the request's error is (0 = an engine fault, 500). A request that cannot fit its slot is the
+  // client's (400) and names its token counts in `error`.
+  uint16_t error_status = 0;
   // Only when the request asked for them (SamplingParams::logprobs / prompt_logprobs):
   std::vector<TokenLogprob> logprobs;         // one per token in `tokens`
   std::vector<TokenLogprob> prompt_logprobs;  // once, on the request's first event: one per prompt
@@ -178,6 +181,8 @@ struct Stats {
   uint32_t prefix_snapshots = 0;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
+  uint64_t kv_state_retries = 0;    // prefill calls the model refused for a prompt that fits (its slot's state was ahead): the request ran again from token 0
+  uint64_t kv_capacity_errors = 0;  // requests a prefill call refused (position + rows past the slot's KV): failed alone with a 400
   // Tier-2 spill (--kv-spill-dir): sequences whose state was written to NVMe, requests continued from it, prompt tokens
   // those resumes skipped, the records the byte cap or the record bound removed, and the bytes held now.
   uint64_t spill_saves = 0, spill_restores = 0, spill_skipped_tokens = 0, spill_evictions = 0;
