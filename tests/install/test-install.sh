@@ -380,6 +380,8 @@ BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine host1 1; inst --yes --port $((BP+74)) --host 127.0.0.2
 chk "--host 127.0.0.2, 1 card: the copy listens there and is checked there" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+74)) HOST=127.0.0.2 ' '$D/calls.log'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine hostany1 1; inst --dry-run --port $((BP+78)) --host 0.0.0.0
+chk "--host 0.0.0.0, 1 card (dry-run): the copy itself listens on 0.0.0.0 (not 127.0.0.1), the dashboard stays on 127.0.0.1 and reaches the copy at 127.0.0.1" bash -c "[ $RC = 0 ] && grep -q 'copy1: CARD=0 PORT=$((BP+78)) HOST=0.0.0.0 ' <<<\"\$1\" && grep -q 'bline-ui.py --listen 127.0.0.1:[0-9]* --backend http://127.0.0.1:$((BP+78)) ' <<<\"\$1\"" _ "$OUT"
 # pid files that name someone else's process (after a reboot pids are reused): never signalled
 machine stale 1; inst --yes --port $((BP+76)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 setsid sleep 300 </dev/null >/dev/null 2>&1 & other=$!; sleep 0.3

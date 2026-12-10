@@ -413,6 +413,35 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
 
+## Reach the API from another computer
+
+Everything listens on 127.0.0.1 (this machine only) unless you chose otherwise. The installer stores your choices in
+the layout file, `~/.local/share/bline/layout` (`$BLINE_HOME/layout`), and `scripts/bline-ctl.sh` reads them from there
+at every start: its `host=` line wins over the defaults at the top of `bline-ctl.sh` (such as `HOST_L`), so editing the
+script does nothing.
+
+To open the API to your home network:
+
+1. Either run the installer again with the options you used before plus `--host 0.0.0.0` (it rewrites the layout), or
+   edit the layout: change `host=127.0.0.1` to `host=0.0.0.0`. With one copy (no `router` line in the layout) change
+   `copy_host=127.0.0.1` to `copy_host=0.0.0.0` too; with a router leave `copy_host=` as it is. (Installers before rc8
+   wrote `copy_host=127.0.0.1` for a single copy even with `--host 0.0.0.0`, so an older layout needs that edit.)
+2. Restart: `scripts/bline-ctl.sh stop && scripts/bline-ctl.sh start`, then `scripts/bline-ctl.sh status`.
+3. From the other computer, use `http://<this machine's address>:8000/v1` (your `--port`) with the key.
+
+What listens where:
+
+- **With a router** (two or more copies): only the router listens on `host`; the copies stay on 127.0.0.1, so every
+  request goes through the router's queue. The router also serves the dashboard on that port (`/ui`): the page itself
+  loads without a key, its status and model calls need the key.
+- **With one copy**: the copy itself listens on `host`. Its dashboard (`scripts/bline-ui.py` on `ui_port`, 8001 with
+  the default port 8000) stays on 127.0.0.1 whatever `host` says.
+- **The key.** A bind other than 127.0.0.1 is accepted because the installer made an API key file (`keyfile=` in the
+  layout, `~/.local/share/bline/api-key`): the copies and the router start with it and refuse requests without it.
+  Clients send `Authorization: Bearer <key>` (in an OpenAI client, the key is its `api_key`).
+- **Keep it on your home network.** The API is plain HTTP and the key is its only guard: do not forward the port on
+  your internet router.
+
 ## Updating B-Line (day-2 upgrades)
 
 `scripts/bline-ctl.sh update` upgrades an installed B-Line transactionally: either the stack runs

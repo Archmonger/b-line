@@ -1698,9 +1698,11 @@ fi
 [ "$SPILL" = 0 ] && SPILL=off
 if [ "$SPILL" = off ]; then info "KV spill: off (BLINE_SPILL_GIB=off, or less than 4 GiB per copy free at $BLINE_HOME)"
 else info "KV spill: at most $SPILL GiB per copy under $BLINE_HOME/spill (BLINE_SPILL_GIB=N or off changes it)"; fi
-# health checks: the copies listen on 127.0.0.1 behind a router; a single copy on your --host
+# the copies listen on 127.0.0.1 behind a router; a single copy listens on your --host itself (0.0.0.0 included: before
+# rc8 a single copy was given the health-check address, so --host 0.0.0.0 left it on 127.0.0.1). Health checks go to
+# reach(): 0.0.0.0 and localhost are checked at 127.0.0.1.
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
-FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$FRONT; fi
+FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$HOST; fi
 # Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
 # PCI positions when another Intel GPU (for example the CPU's) is seen by Level Zero too.
 probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MASK only (Level Zero numbers) or on all
@@ -1877,7 +1879,7 @@ if [ $DRY = 1 ]; then
 else
   deadline=$(( $(date +%s) + WAIT_S + 60*NCOP ))
   for i in "${!LAY_NAME[@]}"; do
-    until curl -fsS -m 3 -o /dev/null "http://$COPYH:${LAY_PORT[$i]}/health" 2>/dev/null; do
+    until curl -fsS -m 3 -o /dev/null "http://$(reach "$COPYH"):${LAY_PORT[$i]}/health" 2>/dev/null; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
         tail -n 15 "$BLINE_HOME/logs/${LAY_NAME[$i]}.log" 2>/dev/null >&2 || true
         die "${LAY_NAME[$i]} (cards $(ze_list "${LAY_CARDS[$i]}")) did not answer in time. Last log lines above; full log: $BLINE_HOME/logs/${LAY_NAME[$i]}.log. After fixing: run again."

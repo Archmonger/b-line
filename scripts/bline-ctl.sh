@@ -49,6 +49,8 @@ esac
 # layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
 # xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards, ui_port, no_ui)
 # and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
+# The values below are only fallbacks: the layout's lines win, so to change the listen address edit host= (and, with one
+# copy, copy_host=) in the layout, not this script (docs/install.md "Reach the API from another computer").
 REPO= SCRIPTS= MODEL_KIND_L=qwen4 MODEL= DRAFTER= SERVED_NAME_L= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L=
 HOST_L=127.0.0.1 COPY_HOST= PORT_L= UI_PORT= NO_UI_L=0 SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L= SMALL_L=
 COPIES=()

@@ -254,4 +254,7 @@ skips them, `--low-ram on` forces them. For a hand-started server set the two va
 - **Cards found.** The installer finds cards by PCI id: B70 `e223`, B65 `e222`, B60 `e211` (24 GB, accepted with a note about
   the smaller KV pool). Check: `lspci -D | grep -iE 'e223|e222|e211'`. `--pci` picks exact cards.
 - **Disk.** About 60 GB for the pre-baked 4-bit model (45 GB download plus room for the rename) plus 1 GB for the drafter.
+- **The API cannot be reached from another computer.** Everything listens on 127.0.0.1 by default, and `bline-ctl.sh`
+  takes the address from the layout file (`~/.local/share/bline/layout`, line `host=`), not from the defaults in the
+  script: [Reach the API from another computer](install.md#reach-the-api-from-another-computer).
 - **Not sure what the installer will do.** `scripts/install.sh --dry-run` shows every step and changes nothing.
