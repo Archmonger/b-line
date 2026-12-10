@@ -640,6 +640,36 @@ Power during decode about 119 W, about 1.7 tok/J.
 - **Speed is the same on the three builds:** decode, concurrency and prefill agree within the run-to-run spread (build A alone spans 248 to 261 tok/s between launches). The tester's earlier 261 vs about 310 tok/s comparison came from their own non-streaming script and is withdrawn; `xenithium-bench` shows no gap.
 - **One consistent difference, the cold TTFT of the 32K deep-decode step:** A reads 8.94 s on all four launches, B and C read 9.67 to 11.34 s. The plain 32K prefill TTFT in the same runs is the same everywhere (about 8.54 s). The B and C logs show `Tier-2 save of slot N (4096 / 7936 tokens) held the scheduler 1380-2295 ms` with the spill folder on a consumer NVMe drive. The tester has not confirmed the cause with a spill-off run. On our side the Qwen4 launch path did not turn the background spill writer on (only the Qwen3.8 one did); a fix that turns it on is queued.
 
+#### 2 x Arc Pro B70, Qwen3.8-Flash-Next on rc3 and rc7 (issue #16)
+
+A tester's own numbers from nxtlvlyt/b-line [issue #16](https://github.com/nxtlvlyt/b-line/issues/16) (jinsoojinsoo; shared with their OK and credited to the issue). Their report was drafted with an AI agent from their raw bench logs; the measurements are theirs, on their hardware. We did not repeat them. This fills the 2-card Qwen3.8 cell we had not measured.
+
+- **Host:** 2 x Arc Pro B70 (32 GB each), TP2, AMD Threadripper 3970X / TRX40, 121 GiB RAM; Ubuntu 26.04.1, kernel 7.0.0-44 (rc3 run) and 7.0.0-48 (rc7 run); runtime 26.44.40734.8 mounted via `NEO_DIR`, oneAPI 2026.2.0 in a container.
+- **Model and serving:** stock [Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) at `4c67bf68`, Inco AI's DFlash 2 drafter at `a22a1744`; the `serve-qwen38.sh` TP2 preset (16 slots, `int8-v4` KV, 524,288-token pool, 262,144 context, prefix cache on). Cold start to healthy about 80 s.
+
+**rc3** (`b72de7c`; `xenithium-bench` standard and long-context scenarios, thinking off, 0 failed requests in 7 runs):
+
+| Metric | Result |
+|---|---:|
+| One stream, closed loop | 140 tok/s per request (125 total), median TTFT 114 ms |
+| Total at 1 / 4 / 8 / 16 clients | 125 / 162 / 215 / 204 tok/s |
+| Per user at 8 / 16 clients | 30.8 / 13.8 tok/s |
+| Prompt read 8K / 32K (no prefix hit) | 3,956 / 4,131 tok/s |
+| Deep decode at 32K / 109K / 250K | 108 / 92.0 / 90.7 tok/s |
+| Needle at 80 % depth, 32K / 128K / 250K | found at all three |
+| Quality (34 checkable, greedy) / JSON | 34/34 / 3/3 |
+| Board power, clocks | 285-431 W, 2,200-2,800 MHz, no throttling |
+
+**rc7** (`2c7ca38`; the `xenithium-bench` concurrency scenario, engine corpus, seed 1, thinking off, `XEN_REQ_LOG=1`; 352 requests, 0 failed):
+
+| Clients | Total tok/s | Median decode tok/s per request | Median TTFT |
+|---:|---:|---:|---:|
+| 1 | 123.5 | 141.1 | 121 ms |
+| 16 | 204.9 | 13.8 | 822 ms |
+| 64 | 216.9 | 13.9 | 65.4 s |
+
+The 64-client row is queued load on a 16-slot server, not 64 decoding at once. The drafter averaged 2.57 tokens per speculative step over 8,755 server steps. Total throughput levels off at about 205-217 tok/s from 16 clients up while clocks and power stay well under the cap: on two cards about 15-16 GiB of cold experts per card come from host RAM, and that path, not GPU compute, sets the ceiling. The kernel was 7.0; see [DEVICE_LOST on kernel 7.0](troubleshooting.md#device_lost-after-tens-of-minutes-on-kernel-70) before long soaks on that line.
+
 #### 2 x Arc Pro B70 on an HP Z6 G4: rc2, rc3 and rc4, int8 and int4 (issue #9)
 
 A tester's own numbers from nxtlvlyt/b-line [issue #9](https://github.com/nxtlvlyt/b-line/issues/9) (mtothelee-creator; follow-up run of 9 Dec 2026, shared with their OK and credited to the issue). We did not repeat them.

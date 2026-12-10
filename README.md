@@ -177,7 +177,7 @@ complex. If they are not, the installer switches to a slower, safe mode on its o
 |---|---:|---|---:|---:|---:|---|
 | **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~250** *(normal answers; 311 pure writing)* | **746** | **935** | All 58 GiB experts in VRAM. 8 Dec 2026: 16 / 64 users from the release card gate, 1 user from the parity run (box busy, load 5-23). Quiet-box 1-user, earlier build, 7 Dec: 298 |
 | **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (auto-selected) | *pending card run* | *pending card run* | *pending card run* | Safe across PCIe root complexes (zero peer BAR writes; prevents EPYC Data Fabric CTO resets) |
-| **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — *(max 16 slots)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM |
+| **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | **141** *(community, [#16](https://github.com/nxtlvlyt/b-line/issues/16))* | **205** *(community, #16)* | 217 *(queued on 16 slots; community, #16)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM. A tester's rc7 run (Threadripper 3970X), not ours: details in the [cookbook](docs/b70-cookbook.md#2-x-arc-pro-b70-qwen38-flash-next-on-rc3-and-rc7-issue-16) |
 | **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~88.4 *(community ref)* | — *(4 slots)* | — | ~40 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 64 GiB free RAM |
 | Other engines (community reports) | 1x / 4x B70 | — | ~85 (1x) / <150 (4x) | — | — | Public community reports |
 
