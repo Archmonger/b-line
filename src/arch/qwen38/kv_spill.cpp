@@ -107,6 +107,36 @@ template <class F>
 ScopeExit(F) -> ScopeExit<F>;
 }  // namespace
 
+uint64_t Model::spill_model_tag() const {
+  // FNV-1a 64-bit over model path, architecture shape, KV format, TP width, and drafter dir so two models sharing
+  // a tokenizer (e.g. int4 vs int8 experts) or KV layout never load each other's index.bin.
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](const void *p, size_t n) {
+    const auto *b = static_cast<const uint8_t *>(p);
+    for (size_t i = 0; i < n; ++i) {
+      h ^= b[i];
+      h *= 1099511628211ull;
+    }
+  };
+  auto mix_str = [&](const std::string &s) {
+    const uint64_t len = s.size();
+    mix(&len, sizeof(len));
+    if (!s.empty()) mix(s.data(), s.size());
+  };
+  mix_str(model_dir_);
+  mix(&cfg_.vocab, sizeof(cfg_.vocab));
+  mix(&cfg_.layers, sizeof(cfg_.layers));
+  mix(&cfg_.hidden, sizeof(cfg_.hidden));
+  mix(&cfg_.experts, sizeof(cfg_.experts));
+  const uint32_t kv = static_cast<uint32_t>(opt_.kv);
+  const uint32_t kvs = static_cast<uint32_t>(opt_.kv_split);
+  mix(&kv, sizeof(kv));
+  mix(&kvs, sizeof(kvs));
+  mix(&nc_, sizeof(nc_));
+  mix_str(opt_.mtp_dir);
+  return h;
+}
+
 bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
   // a second call starts from nothing. An earlier version reopened the store under a running writer, released the staging
   // chunks that writer was still writing from, and kept a 4 MiB bounce that a later 64 MiB batched copy overran.

@@ -152,7 +152,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
                  cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
     const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
-    if (spill_idx_.load_index(idx_path, static_cast<uint64_t>(m_.vocab()))) {
+    if (spill_idx_.load_index(idx_path, m_.spill_model_tag())) {
       spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
         return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
       });
@@ -175,7 +175,7 @@ BatchEngine::~BatchEngine() {
     for (int s = 0; s < static_cast<int>(pc_.size()); ++s)
       if (!pc_[static_cast<size_t>(s)].hist.empty() && !pc_[static_cast<size_t>(s)].snaps.empty())
         pc_tier2_write(s, pc_[static_cast<size_t>(s)].hist);
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
   }
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
@@ -1793,19 +1793,19 @@ bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
   if (kv_key != 0 && snap_key != 0 && !m_.spill_has(snap_key)) {
     spill_idx_.erase(entry);
     m_.spill_drop(kv_key, snap_key);
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
     return false;
   }
   if (kv_key != 0 && !m_.kv_restore(dst, kv_key, kv_tokens)) {
     spill_idx_.erase(entry);  // the bytes are gone (the cap took the record): cold prefill
     m_.spill_drop(kv_key, snap_key);  // the dead record's files no longer leak against the cap
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
     return false;
   }
   if (!m_.snap_restore_disk(dst, snap_key)) {
     spill_idx_.erase(entry);
     m_.spill_drop(kv_key, snap_key);
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", static_cast<uint64_t>(m_.vocab()));
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
     return false;
   }
   m_.spill_drop(kv_key, snap_key);  // the bytes live on the slot now: the room they took comes back to the cap

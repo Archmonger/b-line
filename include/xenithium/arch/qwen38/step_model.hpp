@@ -233,6 +233,7 @@ class StepModelAdapter final : public core::StepModel {
   // Tier-2 spill (the server's --kv-spill-dir / --kv-spill-gib; Model's spill_init, src/arch/qwen38/kv_spill.cpp).
   // Off unless the backend opened the store: then spill_on() is false and the engine's Tier-2 paths never run.
   bool spill_on() const override { return m_.spill_on(); }
+  uint64_t spill_model_tag() const override { return m_.spill_model_tag(); }
   uint64_t snap_spill(int slot, int id) override {
     (void)slot;
     return m_.spill_snapshot(id);
