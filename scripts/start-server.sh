@@ -282,6 +282,12 @@ XEN_MTP_DEPTH=${XEN_MTP_DEPTH:-3}
 XEN_WARMUP=${XEN_WARMUP:-1}
 XEN_MAX_QUEUE=${XEN_MAX_QUEUE:-0}
 XEN_MAX_BODY_BYTES=${XEN_MAX_BODY_BYTES:-67108864}
+if [[ "$XEN_MAX_BODY_BYTES" == "-1" ]]; then
+  echo "start-server: WARNING: XEN_MAX_BODY_BYTES=-1 turns the request body cap OFF." >&2
+  echo "start-server: WARNING: the server will buffer request bodies of any size. Unauthenticated /v1/ bodies are" >&2
+  echo "start-server: WARNING: refused once the request head is parsed, but an authenticated client can still fill" >&2
+  echo "start-server: WARNING: memory with them. Set a cap in bytes, or run behind a reverse proxy that caps it." >&2
+fi
 XEN_QUEUE_POLICY=${XEN_QUEUE_POLICY:-fifo}
 XEN_QUEUE_AGING=${XEN_QUEUE_AGING:-10}
 XEN_QUEUE_TIMEOUT=${XEN_QUEUE_TIMEOUT:-0}

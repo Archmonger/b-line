@@ -846,6 +846,22 @@ struct Server::Impl final : core::EventSink {
     while (!c->closed && !c->gen && !c->preparing && !c->close_after_flush && !c->in.empty()) {
       const auto st = c->parser.feed(c->in);
       if (st == http::RequestParser::Status::need_more) {
+        // Refuse an unauthenticated /v1/ request once its head is parsed but the body is still arriving, before
+        // any more of the body is read (and before any 100-continue would tell the client to send it): with
+        // --max-body-bytes -1 the body would otherwise be buffered in full before handle()'s key check, so anyone
+        // who can reach the port could fill memory with it. The connection closes so the rest is never read;
+        // handle()'s 401 stays as the backstop for bodyless /v1/ requests (GET), which never reach this branch.
+        if (!cfg.api_key.empty() && c->parser.head_complete()) {
+          const http::Request& head = c->parser.request();
+          if (head.path.rfind("/v1/", 0) == 0 && !authorized(head)) {
+            static const std::string body401 = "{\"error\":\"Unauthorized\"}";
+            http::write_head(c->out, 401, "application/json", body401.size(), false, cors());
+            c->out += body401;
+            mark_dirty(c);
+            c->close_after_flush = true;
+            return;
+          }
+        }
         if (c->parser.wants_continue() && !c->continue_sent) {
           c->out += "HTTP/1.1 100 Continue\r\n\r\n";
           c->continue_sent = true;
