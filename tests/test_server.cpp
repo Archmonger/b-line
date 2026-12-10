@@ -3981,7 +3981,8 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t pad = -1;
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
-  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err) override {
+  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
+    (void)owner;
     if (img.w > 4000) {
       status = 400, err = "too big";
       return false;
@@ -3997,7 +3998,9 @@ struct FakeMedia final : xenithium::server::MediaHook {
   // a video = 2 frames of 3 ids each, with their timestamps
   int32_t vpad = -1, vs = -1, ve = -1;
   size_t video_bytes = 0;
-  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err) override {
+  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err,
+                 uint64_t owner) override {
+    (void)owner;
     if (bytes.size() < 4) {
       status = 400, err = "not a video";
       return false;

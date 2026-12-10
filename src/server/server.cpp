@@ -1582,6 +1582,11 @@ struct Server::Impl final : core::EventSink {
       if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
       prompt = guard_on ? tok.encode_guarded(rendered, spans) : tok.encode_spans(rendered, spans);
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
+        // Per-request owner token for the vision store: a request that fills the image rows with its own media must
+        // not wait on itself for its later images (that would only wait for itself to finish). One token for this
+        // whole request, images and videos alike; the store waits only when another request holds a row.
+        static std::atomic<uint64_t> media_owner_seq{0};
+        const uint64_t media_owner = ++media_owner_seq;
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
@@ -1595,7 +1600,7 @@ struct Server::Impl final : core::EventSink {
           }
           server::MediaHook::Tokens t;
           int status = 400;
-          if (!cfg.media->add_image(im, t, status, ierr))
+          if (!cfg.media->add_image(im, t, status, ierr, media_owner))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           imgs.push_back(std::move(t));
         }
@@ -1607,7 +1612,7 @@ struct Server::Impl final : core::EventSink {
           std::vector<server::MediaHook::Tokens> frames;
           std::vector<std::string> stamps;
           int status = 400;
-          if (!cfg.media->add_video(bytes, frames, stamps, status, verr))
+          if (!cfg.media->add_video(bytes, frames, stamps, status, verr, media_owner))
             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           std::vector<int32_t> ids;
           for (size_t f = 0; f < frames.size(); ++f) {

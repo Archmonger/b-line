@@ -275,7 +275,7 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
 // ---- the store ----------------------------------------------------------------------------------------------------
 
 VisionStore::Lease::~Lease() {
-  if (store) store->release(key);
+  if (store) store->release(key, owner);
 }
 
 VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
@@ -309,7 +309,7 @@ int64_t VisionStore::alloc_rows(int tokens) {
   return rows_ - at >= tokens ? at : -1;
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err) {
+std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, uint64_t owner) {
   const int tokens = in.tokens(vc_.merge);
   uint64_t key = fnv1a(&in.gh, sizeof(in.gh), 1469598103934665603ull);
   key = fnv1a(&in.gw, sizeof(in.gw), key);
@@ -332,6 +332,22 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
       for (auto e = by_key_.begin(); e != by_key_.end(); ++e)
         if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
       if (victim == by_key_.end()) {  // no image is evictable: wait for a request to finish and free one
+        // Do not wait on this request's own images: a row it holds is only freed when the request ends, and the
+        // request is blocked right here, so if every blocking row is held by the caller, waiting cannot free any of
+        // them. Wait only when another request holds a row (it may finish and free one). owner 0 = unknown, so the
+        // old rule (always wait) stands.
+        if (owner != 0) {
+          bool another_holds = false;
+          for (const auto &kv : by_key_)
+            if (kv.second.refs > 0 && kv.second.holders.find(owner) == kv.second.holders.end()) {
+              another_holds = true;
+              break;
+            }
+          if (!another_holds) {
+            err = "the server's image rows are all held by running requests; retry later";
+            return nullptr;
+          }
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
           err = "the server's image rows are all held by running requests; retry later";
           return nullptr;
@@ -360,9 +376,10 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
   }
   Entry &e = it->second;
   ++e.refs;
+  ++e.holders[owner];  // sum of holder counts == refs: every lease names the request that holds it
   e.used = ++tick_;
   auto lease = std::make_shared<Lease>();
-  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
+  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key, lease->owner = owner;
   return lease;
 }
 
@@ -388,11 +405,16 @@ bool VisionStore::image(int64_t id, model::MropeImage &out) const {
   return true;
 }
 
-void VisionStore::release(uint64_t key) {
+void VisionStore::release(uint64_t key, uint64_t owner) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_key_.find(key);
-    if (it != by_key_.end() && it->second.refs > 0) --it->second.refs;
+    if (it != by_key_.end()) {
+      Entry &e = it->second;
+      if (e.refs > 0) --e.refs;
+      auto h = e.holders.find(owner);
+      if (h != e.holders.end() && --h->second <= 0) e.holders.erase(h);  // this request no longer holds the image
+    }
   }
   rows_cv_.notify_all();  // the image is evictable now: an add() may be waiting for exactly that
 }
