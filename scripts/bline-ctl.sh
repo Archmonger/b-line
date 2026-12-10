@@ -7,6 +7,9 @@
 #   scripts/bline-ctl.sh start            start the supervisor: it starts every copy (and the router) and restarts any
 #                                         that dies. Safe to run twice.
 #   scripts/bline-ctl.sh stop             stop the supervisor, the router and all copies
+#   scripts/bline-ctl.sh stop --restore-clocks   the same, then put the card minimum clocks (and the PCIe power policy) back to
+#                                         the values install.sh saved (clocks.saved, aspm.saved); needs root (sudo), once
+#   scripts/bline-ctl.sh restore-clocks   only that last part, without stopping anything
 #   scripts/bline-ctl.sh restart
 #   scripts/bline-ctl.sh status           what runs, and whether each answers /health
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
@@ -39,7 +42,7 @@ cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); models and the update/settings commands work
 # without a layout too (the repo is then this script's folder); everything else needs the layout
 case $cmd in
-  stop|models|update|check-settings|reset-settings) ;;
+  stop|restore-clocks|models|update|check-settings|reset-settings) ;;
   *) [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
 esac
 
@@ -71,7 +74,35 @@ if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
-if [ "$cmd" = stop ] && [ ! -d "$RUN" ]; then echo "bline-ctl: nothing runs"; exit 0; fi
+# The card clocks install.sh raised (optional step, needs root) are NOT put back by a plain stop: restart and the systemd
+# unit stop and start again, and a restart must not slow the card down. They are put back by `stop --restore-clocks`,
+# `restore-clocks` and `install.sh --uninstall`. Same rules as the installer: only sysfs min_freq files and plain numbers.
+SYSFS=${BLINE_SYSFS:-/sys}
+clocks_pending() { [ -s "$BLINE_HOME/clocks.saved" ] || [ -s "$BLINE_HOME/aspm.saved" ]; }
+restore_clocks() {
+  clocks_pending || { echo "bline-ctl: no saved card clocks (clocks.saved / aspm.saved): nothing to restore"; return 0; }
+  local f v bad=0 left=() ok=0 pol
+  while read -r f v; do
+    if [[ $f == "$SYSFS"/* && ${f#"$SYSFS"} =~ ^/[A-Za-z0-9_./:-]+/min_freq$ && $f != *..* && $v =~ ^[0-9]+$ ]]; then
+      if printf '%s\n' "$v" | sudo tee "$f" >/dev/null 2>&1; then echo "bline-ctl: restored $f to $v"; ok=$((ok + 1))
+      else echo "bline-ctl: could not write $f (needs root): run: echo $v | sudo tee $f" >&2; left+=("$f $v"); bad=1; fi
+    else echo "bline-ctl: skipped a bad line in clocks.saved" >&2; fi
+  done < <(cat "$BLINE_HOME/clocks.saved" 2>/dev/null)
+  pol=$(cat "$BLINE_HOME/aspm.saved" 2>/dev/null || true)
+  if [[ $pol =~ ^[a-z]+$ ]]; then
+    if printf '%s\n' "$pol" | sudo tee "$SYSFS/module/pcie_aspm/parameters/policy" >/dev/null 2>&1; then echo "bline-ctl: restored the PCIe power policy to $pol"; rm -f "$BLINE_HOME/aspm.saved"
+    else echo "bline-ctl: could not set the PCIe power policy (needs root): run: echo $pol | sudo tee $SYSFS/module/pcie_aspm/parameters/policy" >&2; bad=1; fi
+  fi
+  if [ $bad = 0 ]; then rm -f "$BLINE_HOME/clocks.saved"; elif ((${#left[@]})); then printf '%s\n' "${left[@]}" > "$BLINE_HOME/clocks.saved"; fi
+  return $bad
+}
+if [ "$cmd" = restore-clocks ]; then restore_clocks; exit $?; fi
+if [ "$cmd" = stop ] && [ ! -d "$RUN" ]; then
+  echo "bline-ctl: nothing runs"
+  if [ "${2:-}" = --restore-clocks ]; then restore_clocks; exit $?; fi
+  clocks_pending && echo "bline-ctl: the card minimum clocks are still raised (saved values in $BLINE_HOME/clocks.saved): scripts/bline-ctl.sh restore-clocks puts them back (sudo)"
+  exit 0
+fi
 mkdir -p "$RUN" "$LOGS"; chmod 700 "$BLINE_HOME"
 
 env_tag() {  # env_tag PID : prints the process's BLINE_TAG (empty when it has none or is gone)
@@ -120,7 +151,16 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
                         case $SMALL_L in 12|16) script=$SCRIPTS/b70/serve-smallcard.sh; env+=("SMALL=$SMALL_L") ;; esac ;; esac
   fi
   local extra=(--api-key-file "$KEYFILE")
-  if [ -n "$SPILL_GIB" ] && [ "$SPILL_GIB" != off ]; then mkdir -p "$spill"; extra+=(--kv-spill-dir "$spill" --kv-spill-gib "$SPILL_GIB"); fi
+  if [ -n "$SPILL_GIB" ] && [ "$SPILL_GIB" != off ]; then
+    mkdir -p "$spill"; extra+=(--kv-spill-dir "$spill" --kv-spill-gib "$SPILL_GIB")
+    # The Tier-2 save writes on a background thread, so a long parked session going to disk does not hold every running
+    # request: a synchronous save held the scheduler 1.4-2.3 s per 4096-token slot on a consumer NVMe (issue 6). The engine's
+    # own default is still the synchronous save; serve-qwen38.sh already turns the writer on, the Qwen4 serve scripts did not.
+    # XEN_SPILL_ASYNC=0 (in copies.env or the environment) is the way back; 2 GiB of pinned staging is plenty for a bounded
+    # queue (a full queue makes the save wait, it never grows).
+    env+=("XEN_SPILL_BATCH=${XEN_SPILL_BATCH:-1}" "XEN_SPILL_ASYNC=${XEN_SPILL_ASYNC:-1}")
+    [ "$MODEL_KIND_L" = qwen38 ] || env+=("XEN_SPILL_STAGE_MIB=${XEN_SPILL_STAGE_MIB:-2048}")
+  fi
   # a card runs one server at a time: never start a copy while another program has one of its cards open
   held=$(holders "$nodes" | tr '\n' ' ')
   if [ -n "$held" ]; then rm -f "$RUN/$name.pid"; log "$name not started: its card(s) are open in another program (pid ${held% }; nodes $nodes)"; return 0; fi
@@ -255,6 +295,11 @@ case $cmd in
     # every pid file, also of copies an older layout had
     for f in "$RUN"/*.pid; do [ -e "$f" ] || continue; n=$(basename "$f" .pid); stop_pid "$f" "$n" || rc=1; done
     [ $rc = 0 ] && echo "bline-ctl: stopped" || echo "bline-ctl: not everything stopped (see above)" >&2
+    if [ "${2:-}" = --restore-clocks ]; then
+      if [ $rc = 0 ]; then restore_clocks || rc=1; else echo "bline-ctl: clocks not restored: something still runs" >&2; fi
+    elif [ $rc = 0 ] && [ -z "${BLINE_NO_CLOCK_NOTE:-}" ] && clocks_pending; then
+      echo "bline-ctl: the card minimum clocks are still raised (saved values in $BLINE_HOME/clocks.saved): scripts/bline-ctl.sh restore-clocks puts them back (sudo)"
+    fi
     exit $rc
     ;;
   restart) "$0" stop; "$0" start ;;
@@ -311,5 +356,5 @@ EOF
     [ -f "$REPO/scripts/bline-update.py" ] || { echo "bline-ctl: $REPO/scripts/bline-update.py is missing (an older checkout?); run scripts/install.sh again" >&2; exit 1; }
     exec python3 -I "$REPO/scripts/bline-update.py" "$cmd" --bline-home "$BLINE_HOME" --repo "$REPO" "${@:2}"
     ;;
-  *) echo "usage: bline-ctl.sh start|stop|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
+  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
 esac

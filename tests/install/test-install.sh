@@ -245,6 +245,7 @@ chk "hf_dl: hf_xet high-performance mode and no hub telemetry are set, the worke
 chk "hf-estimate.py: prints nothing and exits 0 when the hub cannot be reached" bash -c "cd '$REPO' && [ -z \"\$(HF_ENDPOINT=http://127.0.0.1:9 python3 -I scripts/hf-estimate.py a/b rev)\" ]"
 chk "bake ran once, on the downloaded files" test "$(calls bake)" = 1
 chk "copy1 on cards 0,1 (serve-2card) port $((BP+11)), key file and spill dir passed" grep -q "^serve-2card CARDS=0,1 PORT=$((BP+11)) .*--api-key-file $K --kv-spill-dir $D/home/.bline/spill/copy1" "$D/calls.log"
+chk "KV spill on: the background writer is on for the Qwen4 copies (async, batched, 2048 MiB staging)" bash -c "grep -q '^serve-2card .* SPILL=async1/batch1/stage2048 ' '$D/calls.log' && grep -q '^serve-1card .* SPILL=async1/batch1/stage2048 ' '$D/calls.log'"
 chk "copy2 on card 2 (serve-1card) port $((BP+12))" grep -q "^serve-1card CARD=2 PORT=$((BP+12)) " "$D/calls.log"
 chk "the copies got the baked model and the drafter" grep -q "MODEL=$D/home/models/qwen4-35b-a3b-w4 DRAFTER=$D/home/models-src/Qwen4-35B-A3B-Dflash2" "$D/calls.log"
 chk "several copies: each gets XEN_OTHER_SERVER_OK=1 (start-server.sh refuses a second server otherwise)" bash -c "grep '^serve-2card CARDS=0,1 ' '$D/calls.log' | grep -q ' OK=1 ' && grep '^serve-1card CARD=2 ' '$D/calls.log' | grep -q ' OK=1 '"
@@ -445,6 +446,18 @@ chk "rerun: clocks already at maximum, nothing written" bash -c "grep -q 'alread
 for f in "$D"/sys/bus/pci/devices/*/tile0/gt*/freq0/min_freq; do echo 1200 > "$f"; done   # a reboot
 inst --yes --sudo --port $((BP+84))
 chk "after a reboot: clocks set again, the saved old values not overwritten" bash -c "[ '$(mins)' = '2800 ' ] && [ \$(wc -l < '$D/home/.bline/clocks.saved') = 4 ] && ! grep -qv ' 1200$' '$D/home/.bline/clocks.saved'"
+# bline-ctl stop / restore-clocks (issue 6): a plain stop keeps the clocks raised and says so; --restore-clocks puts them back
+ctl() { OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_STOP_WAIT=2 PATH="$D/bin:$PATH" FAKE_CALLS="$D/calls.log" "$RR/scripts/bline-ctl.sh" "$@" 2>&1 </dev/null); RC=$?; }
+mkdir -p "$D/home/.bline/run"
+ctl stop
+chk "ctl stop: clocks still raised, and it says how to put them back" bash -c "[ $RC = 0 ] && [ '$(mins)' = '2800 ' ] && grep -q 'minimum clocks are still raised' <<<\"\$1\" && grep -q 'restore-clocks' <<<\"\$1\"" _ "$OUT"
+ctl stop --restore-clocks
+chk "ctl stop --restore-clocks: min clocks and PCIe policy back, saved files used up" bash -c "[ $RC = 0 ] && [ '$(mins)' = '1200 ' ] && grep -qx default '$D/sys/module/pcie_aspm/parameters/policy' && [ ! -e '$D/home/.bline/clocks.saved' ] && [ ! -e '$D/home/.bline/aspm.saved' ]"
+ctl restore-clocks
+chk "ctl restore-clocks with nothing saved: says so, exit 0" bash -c "[ $RC = 0 ] && grep -q 'nothing to restore' <<<\"\$1\"" _ "$OUT"
+printf '%s\n' '/tmp/evil/min_freq 1200' > "$D/home/.bline/clocks.saved"; ctl restore-clocks
+chk "ctl restore-clocks: a line outside sysfs is skipped, never written" bash -c "grep -q 'skipped a bad line' <<<\"\$1\" && ! grep -q '/tmp/evil' '$D/calls.log'" _ "$OUT"
+rm -f "$D/home/.bline/clocks.saved"
 inst --uninstall --yes --sudo
 chk "uninstall --sudo: clocks and PCIe policy back to the old values" bash -c "[ '$(mins)' = '1200 ' ] && grep -qx default '$D/sys/module/pcie_aspm/parameters/policy'"
 # --model-dir files of another revision: a warning, the install goes on

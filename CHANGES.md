@@ -18,6 +18,17 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## After rc7.1 (issue #6 follow-ups, unreleased)
+
+- `scripts/install-deps.sh`: a run that stops before the packages are installed (Ctrl-C, a failed fetch, a failed apt call) removes
+  what it added (the PPA / oneAPI source list and keyring, the priority-1001 pin file; an earlier pin file is put back). Once the install call has
+  finished they stay.
+- `scripts/bline-ctl.sh`: `stop --restore-clocks` and `restore-clocks` put the card minimum clocks and PCIe policy back to what
+  the installer saved (sudo). A plain `stop` (also restart, the systemd unit) leaves them raised and says so.
+- `scripts/bline-ctl.sh`: with KV spill on, the Qwen4 copies start with `XEN_SPILL_ASYNC=1`, `XEN_SPILL_BATCH=1` and 2048 MiB of staging
+  (`XEN_SPILL_STAGE_MIB`), so a Tier-2 save no longer holds the scheduler (it already did for the Qwen3.8 script). Set
+  `XEN_SPILL_ASYNC=0` in `copies.env` for the old synchronous save. Not yet measured on a card.
+
 ## rc7 (Dec 2026, Eastern, unreleased): prebuilt engine path, native downloader with import-local, community rows
 
 Nothing below changes what the server answers. Defaults: step 3 uses the prebuilt engine when the pin matches your machine (`rc7-pin`: the engine built from the tag `bline-rc7`, asset `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, sha256 `71d8f9c7ada9be7f8659c7226a4a5933d7d3e5a6a6e1046043cff023c4c9d3f2`) and compiles otherwise; the model download is still the Hugging Face tool.

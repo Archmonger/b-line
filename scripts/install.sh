@@ -627,7 +627,7 @@ uninstall() {
   if [ -d "$BLINE_HOME/run" ]; then
     # a copy that is still running keeps its pid file: removing the files below would leave it running with nothing
     # that can stop it (BLINE_STOP_KILL=0 makes stop leave one that outlives SIGTERM)
-    act "stop the servers" env BLINE_HOME="$BLINE_HOME" "$REPO/scripts/bline-ctl.sh" stop </dev/null ||
+    act "stop the servers" env BLINE_HOME="$BLINE_HOME" BLINE_NO_CLOCK_NOTE=1 "$REPO/scripts/bline-ctl.sh" stop </dev/null ||
       die "not everything stopped (named above), so nothing was removed. Stop it (scripts/bline-ctl.sh stop), then run --uninstall again."
   fi
   if [ ! -f "$ADDED" ]; then info "nothing recorded as added ($ADDED missing)"; fi
