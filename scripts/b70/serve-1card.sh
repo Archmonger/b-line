@@ -10,7 +10,7 @@
 #     scripts/b70/serve-1card.sh [extra server flags]
 #   CARD       the Level Zero device index (check with xenithium-probe devices, docs/b70-cookbook.md step 6)  default 0
 #   PORT / HOST and XEN_* overrides as in serve-2card.sh
-#   MODEL may be the 8-bit-experts bake ($HOME/models/qwen4-35b-a3b-w8): served on one card at about 142 tok/s for one user
+#   MODEL may be the 8-bit-experts bake ($HOME/models/qwen4-35b-a3b-w8): served on one card at about 152 tok/s for one user
 #   (see below).
 #
 # XEN_RESERVE=1.6 is REQUIRED on one card with vision on. With the default 0.25 GiB the auto KV pool, the experts and
@@ -26,8 +26,8 @@ DRAFTER=$(realpath -m "${DRAFTER:?DRAFTER = the downloaded RadixArk/Qwen4-35B-A3
 [ -f "$DRAFTER/config.json" ] || { echo "no drafter at $DRAFTER" >&2; exit 1; }
 # The 8-bit-experts bake (bake.sh BITS=8, docs/qwen4-quant.md "Q8 experts option") is served on one card too: its experts
 # (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps about 4,600 of the 10,240 on the card and reads the rest
-# from host RAM over PCIe. Measured on one B70: 142 tok/s for 1 user, 183 tok/s together for 4 users (16 users not
-# measured). Two cards are faster (364); the int4 bake on one card is faster still (334). XEN_W8_ONE_CARD=1 is what lets
+# from host RAM over PCIe. Measured on one B70 (10 Dec 2026): 152 tok/s for 1 user, 186 tok/s together for 4 users
+# (171 for 16). Two cards are faster (364); the int4 bake on one card is faster still (334). XEN_W8_ONE_CARD=1 is what lets
 # the engine do it; it is set here for a w8r1 model. The 8-bit preset (qwen4-35b-a3b-w8) is taken as serve-2card.sh does.
 ENV_ID=qwen4-35b-a3b
 VISION_DEFAULT=1
@@ -35,7 +35,7 @@ if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
   ENV_ID=qwen4-35b-a3b-w8
   VISION_DEFAULT=0   # as the -w8 preset and the measured one-card run (XEN_VISION=1 turns it on; less KV room then)
   export XEN_W8_ONE_CARD=1
-  echo "serve-1card: 8-bit on one card: about 142 tok/s for one user on a B70 (4-bit: 334); 2 cards: 364" >&2
+  echo "serve-1card: 8-bit on one card: about 152 tok/s for one user on a B70 (4-bit: 334); 2 cards: 364" >&2
 fi
 [ -f "models/presets/$ENV_ID.env" ] || { echo "serve-1card: no models/presets/$ENV_ID.env in this checkout" >&2; exit 1; }
 

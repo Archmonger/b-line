@@ -578,7 +578,7 @@ layout_summary() {
       fi
     else
       [ $t2 = 0 ] || info "speed: one user 364 tok/s on a 2-card 8-bit copy, 801 tok/s together at 16 users (measured on a shared host; 4-bit same session: 424 / 839)."
-      info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
+      info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 152 tok/s, 4 users together 186 tok/s, 16 users together 171 tok/s. (4-bit on one card: 334 for one user.)"
     fi
   elif [ "$N_SMALL" -gt 0 ]; then
     if [ "$SMALL_CLASS" = 12 ]; then info "speed (measured on a 32 GB B70 capped to 12 GB, with the drafter; not measured on a native 12 GB card): 101-159 tok/s for one user depending on the text, 137 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"
@@ -809,7 +809,7 @@ if [ "$MODEL_KIND" = qwen38 ]; then
 fi
 
 if [ "$MODEL_KIND" = qwen4 ] && [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ] || [ $((USE_CARDS % 2)) = 1 ]; }; then
-  warn "8-bit on one card per copy: about 142 tok/s for one user and 183 tok/s together for 4 users (measured on one Arc Pro B70; 16 users not measured). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
+  warn "8-bit on one card per copy: about 152 tok/s for one user and 186 tok/s together for 4 users (measured on one Arc Pro B70; 171 for 16 users). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
 fi
 
 # soft(): a problem that only matters when the servers start: a warning in a dry run and with --no-serve, else a stop

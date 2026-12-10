@@ -37,8 +37,8 @@ report a native card's numbers in an issue.
 | ranking | `XEN_HOT_RANK` | the hot set at load comes from a recorded ranking, then follows the traffic |
 | prompt reads | `XEN_PREFILL_COLD_STAGE`, `XEN_PREFILL_FETCH` | cold experts are staged per prompt chunk |
 
-Qwen4 on a 32 GB B70 already uses these when `XEN_W8_ONE_CARD=1` (the 8-bit experts do not fit one card: 142 tok/s for one
-user, measured). So the code path is exercised on a 32 GB card; what was missing is a way to make a 32 GB card look like a
+Qwen4 on a 32 GB B70 already uses these when `XEN_W8_ONE_CARD=1` (the 8-bit experts do not fit one card: 152 tok/s for one
+user, measured 10 Dec 2026). So the code path is exercised on a 32 GB card; what was missing is a way to make a 32 GB card look like a
 small one, a preset that budgets for it, and a way for the installer to accept such a card.
 
 ## Pieces added in this branch

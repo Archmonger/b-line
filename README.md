@@ -53,7 +53,7 @@ The images above are the 4 Dec 2026 results. Our later rc2 two-card numbers per 
 ### 8-bit experts (`--bits 8`)
 
 An optional build with the routed experts in int8 (one scale per output row, bf16 activations) instead of 4-bit:
-answers closer to the BF16 model, at some speed and half the KV room. 2 cards per copy are recommended; one card works at about 142 tok/s for one user (183 tok/s together for 4 users; 16 users not measured; 4-bit on one card: 334). The pre-baked files:
+answers closer to the BF16 model, at some speed and half the KV room. 2 cards per copy are recommended; one card works at about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16; measured 10 Dec 2026; 4-bit on one card: 334). The pre-baked files:
 [nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8) (about 60 GB).
 
 ```bash
@@ -249,7 +249,7 @@ scripts/install.sh --dry-run     # shows every step, changes nothing
 scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked — avoids
                                  # the ~106 GB BF16 download on slow lines), serve; asks before downloads and sudo.
                                  # --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
-scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~142 tok/s; ~60 GB download, sha256 checked)
+scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~152 tok/s; ~60 GB download, sha256 checked)
 ```
 
 **On Ubuntu 24.04?** Intel's oneAPI 2026.2 apt packages need `glibc 2.43` (Ubuntu 26.04; 24.04 has `glibc 2.39`). With a

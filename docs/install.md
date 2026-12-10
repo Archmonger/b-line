@@ -87,7 +87,7 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 | `--dry-run` | print every action, change nothing (it still reads the machine) |
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
-| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 142 tok/s; see "8-bit experts" below) |
+| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 152 tok/s; see "8-bit experts" below) |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
 | `--copies-of 1\|2\|4` | cards per server copy. `qwen4`: 2 (default with 2 or more cards) or 1. `qwen38`: 4 (default with 4 or more cards), 2 or 1 |
@@ -215,9 +215,9 @@ scripts/install.sh --bits 8 --from-source  # Qwen's BF16 originals + BITS=8 scri
   model; it costs some speed and half the KV room. Details: [qwen4-quant.md](qwen4-quant.md#q8-experts-option).
 - **Cards.** 2 cards per copy recommended (Arc Pro B70 / B65, 32 GB): 364 tok/s for one user. One card works too
   (1 card, `--copies-of 1`, or the odd last card of a 3-card machine becomes a 1-card copy, as with 4-bit): the int8
-  experts (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps 4,643 of the 10,240 on the card (plus 2,780
+  experts (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps 4,638 of the 10,240 on the card (plus 2,780
   lent into free KV pages; KV pool 1,048,576 tokens) and reads the rest from host RAM over PCIe. Measured on one
-  Arc Pro B70: 142 tok/s for 1 user, 183 tok/s together for 4 users; 16 users not measured. That is below 4-bit on one
+  Arc Pro B70 (10 Dec 2026): 152 tok/s for 1 user, 186 tok/s together for 4 users, 171 for 16 users. That is below 4-bit on one
   card (334 for 1 user) and above other engines' 4-bit on one B70. The installer prints one warning with these
   speeds; the 1-card copy runs with `XEN_W8_ONE_CARD=1` (set by `serve-1card.sh`) and vision off, as measured.
   With 2 or more cards the default stays 2-card copies. Not run end to end through the installer on real cards

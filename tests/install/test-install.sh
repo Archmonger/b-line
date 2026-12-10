@@ -711,7 +711,7 @@ machine b8bad 2
 inst --dry-run --bits 16
 chk "--bits 16: refused (exit 2)" bash -c "[ $RC = 2 ] && grep -q -- '--bits must be 4 or 8' <<<\"\$1\"" _ "$OUT"
 machine b8c1x 2; inst --dry-run --bits 8 --copies-of 1 --port $BP
-chk "--bits 8 --copies-of 1 on 2 cards: two 1-card copies (cards 0 and 1), serve-1card, the measured one-card speeds in a warning, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'copy2: card(s) 1 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && ! grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'warn.*8-bit on one card per copy: about 142 tok/s' <<<\"\$1\" && grep -q '183 tok/s together for 4 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "--bits 8 --copies-of 1 on 2 cards: two 1-card copies (cards 0 and 1), serve-1card, the measured one-card speeds in a warning, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'copy2: card(s) 1 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && ! grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'warn.*8-bit on one card per copy: about 152 tok/s' <<<\"\$1\" && grep -q '186 tok/s together for 4 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 # --bits 4 is byte-for-byte unchanged from the default (1, 2 and 3 cards; both placeholder and pinned revision)
 for n in 1 2 3; do
   machine "b4cmp$n" "$n"
@@ -726,7 +726,7 @@ machine b4run 2; inst --yes --no-serve --bits 4 --port $((BP+130))
 chk "--bits 4 run: bakes into -w4 without BITS=8" bash -c "[ $RC = 0 ] && grep -q '^bake SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w4 BUILD=$D/build$' '$D/calls.log'"
 # --bits 8 on one card: allowed, one 1-card copy with XEN_W8_ONE_CARD=1 and the -w8 name
 machine b8one 1; inst --dry-run --bits 8 --port $BP
-chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (142 / 183, 16 users not measured), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 142 tok/s for one user' <<<\"\$1\" && grep -q '16 users not measured' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (152 / 186, 171 for 16 users), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 152 tok/s for one user' <<<\"\$1\" && grep -q '171 for 16 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 inst --yes --bits 8 --port $((BP+136))
 chk "--bits 8 on 1 card (real run): serve-1card with XEN_W8_ONE_CARD=1 on the w8 model, the smoke test and summary use qwen4-35b-a3b-w8" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+136)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 .*W8ONE=1 ' '$D/calls.log' && ! grep -q '^serve-2card' '$D/calls.log' && grep -q 'smoke test: the model answered: \"hello from 1c-0-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
@@ -753,7 +753,7 @@ done
 machine b8dry2check 2; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 dry-run: shows BITS=8 bake into qwen4-35b-a3b-w8 and 8-bit measured speeds (364 / 801)" bash -c "grep -q 'BITS=8 SRC=.* OUT=.*/qwen4-35b-a3b-w8 .*bake.sh' <<<\"\$1\" && grep -q '1 user 364 tok/s' <<<\"\$1\" && grep -q '801 tok/s' <<<\"\$1\"" _ "$OUT"
 machine b8dry3check 3; inst --dry-run --bits 8 --port $BP
-chk "--bits 8 on 3 cards: a 2-card copy (cards 0,1) plus a 1-card copy (card 2), one router, both speeds shown" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && grep -q 'copy2: card(s) 2 ' <<<\"\$1\" && grep -q 'router: port' <<<\"\$1\" && grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && grep -q 'one user 364 tok/s' <<<\"\$1\" && grep -q 'about 142 tok/s' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8 on 3 cards: a 2-card copy (cards 0,1) plus a 1-card copy (card 2), one router, both speeds shown" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && grep -q 'copy2: card(s) 2 ' <<<\"\$1\" && grep -q 'router: port' <<<\"\$1\" && grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && grep -q 'one user 364 tok/s' <<<\"\$1\" && grep -q 'about 152 tok/s' <<<\"\$1\"" _ "$OUT"
 machine b8ram6 3 79; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 on 3 cards with 79 GiB RAM: the 2-card copy fits, the 1-card copy (needs 51 more) does not: said plainly" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'RAM allows only 1 of 2 copies' <<<\"\$1\"" _ "$OUT"
 # --bits 8 with a placeholder BAKED8_REV (BREV8 unset in these tests) falls back to from-source with BITS=8
