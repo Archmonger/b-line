@@ -40,7 +40,11 @@ answers as rc7.1.
   when `--kv-spill-dir` (or `XEN_KV_SPILL_DIR`) is given, and `bline-ctl.sh` does the same for its copies (issue #6);
   `serve-qwen38.sh` already turned the writer on. These are our production values; measured on 2 x B70: the time one
   save held the scheduler 930 -> 170 ms on average. `XEN_SPILL_ASYNC=0` is the old synchronous save. The settings are
-  now in `docs/server-env.md`.
+  now in `docs/server-env.md` and in the launcher (`xenithium-launch`, Diagnostics).
+- The prebuilt engine pin (`scripts/data/engine-release.json`) is `PLACEHOLDER` again: it named the engine built from
+  `bline-rc7`, which does not have the crash fix above, so an rc8 install or `bline-ctl.sh update` on a matching machine
+  would have downloaded the old engine. Until an engine built from rc8 is published and pinned, step 3 and the update
+  compile. The rc7 pin is kept as a test fixture (`tests/install/engine-release-rc7.json`) for the real-pin checks.
 - `scripts/install.sh --host 0.0.0.0` with a single copy: the copy now listens on 0.0.0.0. Before, it was given the
   health-check address (127.0.0.1), so the option did not open a single copy to the network (copies behind a router
   were not affected: the router listens on `--host`). Health checks still go to 127.0.0.1.

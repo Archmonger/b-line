@@ -1139,8 +1139,8 @@ machine pe5 1
 python3 -I -c "import json,sys; m=json.load(open(sys.argv[1])); m['release_tag']='PLACEHOLDER'; json.dump(m,open(sys.argv[2],'w'))" "$REPO/scripts/data/engine-release.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --yes --no-serve --port $((BP+193))
 chk "prebuilt: a PLACEHOLDER pin (nothing published) builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'PLACEHOLDER' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
 machine pe5b 1
-cp "$REPO/scripts/data/engine-release.json" "$D/data/"; BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+193))
-chk "prebuilt: the SHIPPED pin fits the fake matching machine: the dry run plans the download (no network, nothing written), no build" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && grep -q 'github.com/nxtlvlyt/b-line/releases/download/bline-rc7' <<<\"\$1\" || grep -q 'bline-engine-fetch.py fetch' <<<\"\$1\"; [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
+cp "$REPO/tests/install/engine-release-rc7.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+193))
+chk "prebuilt: a real pin (the rc7 one, a test fixture) fits the fake matching machine: the dry run plans the download (no network, nothing written), no build" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && grep -q 'github.com/nxtlvlyt/b-line/releases/download/bline-rc7' <<<\"\$1\" || grep -q 'bline-engine-fetch.py fetch' <<<\"\$1\"; [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
 machine pe6 1
 BLINE_ENGINE_URL=https://127.0.0.1:$EP/bad/$EN inst --yes --no-serve --port $((BP+194))
 chk "prebuilt: a tampered tarball stops step 3 with a plain message and the way out, build dir untouched" bash -c "[ $RC != 0 ] && grep -q 'sha256 mismatch' <<<\"\$1\" && grep -q -- '--build-from-source' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
