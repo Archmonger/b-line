@@ -354,6 +354,8 @@ class StepModel {
   //   snap_restore_disk(slot, key): the snapshot's bytes come back from the store and the slot stands at its position,
   //     as after snap_restore. false = gone; the caller takes the cold path.
   virtual bool spill_on() const { return false; }
+  virtual uint64_t spill_model_tag() const { return static_cast<uint64_t>(vocab()); }
+  virtual void spill_clear() {}
   virtual uint64_t snap_spill(int slot, int id) { (void)slot, (void)id; return 0; }
   virtual uint64_t kv_spill(int slot, int64_t tokens) { (void)slot, (void)tokens; return 0; }
   virtual bool kv_restore(int slot, uint64_t key, int64_t tokens) { (void)slot, (void)key, (void)tokens; return false; }
@@ -861,7 +863,7 @@ class BatchEngine final : public Engine {
   // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and every token it emitted: what its next request will ask for).
-  void pc_tier2_write(int slot, const std::vector<int32_t> &hist);
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
   // The record at spill_idx_[entry] comes back onto dst (its pages reserved by the caller): the position it resumes
   // from. false = the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path is taken.
   bool pc_tier2_in(int entry, int dst, int64_t &start);

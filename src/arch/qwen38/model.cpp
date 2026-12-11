@@ -99,7 +99,7 @@ struct Model::Graphs {
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
-    : loader_(&loader), fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
+    : loader_(&loader), fab_(fab), opt_(opt), model_dir_(dir), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
   if (fab.size() != 1 && fab.size() != 2 && fab.size() != static_cast<size_t>(kMaxCards))
     throw std::runtime_error("qwen38 model: runs on one card (TP1), two (TP2 + EP2) or four (TP4)");

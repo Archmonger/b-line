@@ -148,15 +148,61 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   // Tier-2 spill: only with a directory named and a model that has the store open. Off, nothing below runs.
   spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
   spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
-  if (spill_on_)
+  if (spill_on_) {
     std::fprintf(stderr, "engine: Tier-2 KV spill on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
                  cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
+    const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+    const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
+    if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
+      std::fprintf(stderr,
+                   "engine: Tier-2 KV spill index %s belongs to another model or configuration; dropping index and sweeping old records\n",
+                   idx_path.c_str());
+      ::unlink(idx_path.c_str());
+      m_.spill_clear();
+      stats_.spill_bytes = m_.spill_disk_bytes();
+    } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
+      spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+        return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
+      });
+      spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+      for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
+      if (spill_idx_.size() > 0) {
+        std::fprintf(stderr, "engine: Tier-2 KV spill restored %zu persistent sequence(s) from %s\n", spill_idx_.size(),
+                     idx_path.c_str());
+        stats_.spill_bytes = m_.spill_disk_bytes();
+      }
+    }
+  }
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
 }
 
 BatchEngine::~BatchEngine() {
   stop();
+  // Flush parked slots to Tier-2 NVMe before freeing their snapshots so active sessions survive restarts.
+  // Runs before Model's destructor closes the spill writer, bounded by a 20 s cap so service shutdown stays within SIGKILL timeouts.
+  if (spill_on_) {
+    constexpr double kFlushLimitS = 20.0;
+    const auto t0 = clock::now();
+    int flushed = 0;
+    bool timed_out = false;
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      if (dsec(clock::now() - t0).count() >= kFlushLimitS) {
+        timed_out = true;
+        break;
+      }
+      const SlotCache &sc = pc_[static_cast<size_t>(s)];
+      if (!sc.hist.empty() && !sc.snaps.empty()) {
+        const size_t n0 = spill_idx_.size();
+        pc_tier2_write(s, sc.hist, /*save_idx=*/false);
+        if (spill_idx_.size() > n0) ++flushed;
+      }
+    }
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+    if (flushed > 0 || timed_out)
+      std::fprintf(stderr, "engine: Tier-2 KV spill shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed,
+                   dsec(clock::now() - t0).count(), timed_out ? " (20 s cap reached)" : "");
+  }
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -244,6 +290,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
     const uint32_t slots = stats_.slots;
     stats_ = Stats{};
     stats_.slots = slots;
+    if (spill_on_) stats_.spill_bytes = m_.spill_disk_bytes();  // the disk keeps what the warm-up's reset does not see
   }
   kv_stats();
   pf_samples_.clear();
@@ -1719,7 +1766,7 @@ void BatchEngine::pc_evict(int slot) {
 //
 // Nothing here runs unless spill_on_: a directory in the config and the model's store open.
 
-void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
   if (!spill_on_ || hist.empty()) return;
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
@@ -1746,6 +1793,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
+  if (save_idx) spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");

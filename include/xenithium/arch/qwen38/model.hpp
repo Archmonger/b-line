@@ -540,6 +540,8 @@ class Model {
   // without Tier-2. err carries the refusal, or on success a one-line note on the cap it applied.
   bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
   bool spill_on() const { return spill_.is_open(); }
+  uint64_t spill_model_tag() const;
+  void spill_clear();
   const std::string &spill_dir() const { return spill_.dir(); }
   uint64_t spill_disk_bytes() const { return spill_.stats().bytes; }  // what the directory holds now
   uint64_t spill_evictions() const { return spill_.stats().evictions; }  // records the cap or the record bound removed
@@ -1106,6 +1108,7 @@ class Model {
   W *wire_of(W &w) const { return nc_ > 1 ? &w : nullptr; }  // the cards' wire, or none at TP1
   Config cfg_;
   ModelOptions opt_;
+  std::string model_dir_;
   ModelLoadStats ls_;
   StepTimes t_;
   model::Checkpoint ck_;
