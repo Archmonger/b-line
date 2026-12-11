@@ -245,6 +245,7 @@ chk "hf_dl: hf_xet high-performance mode and no hub telemetry are set, the worke
 chk "hf-estimate.py: prints nothing and exits 0 when the hub cannot be reached" bash -c "cd '$REPO' && [ -z \"\$(HF_ENDPOINT=http://127.0.0.1:9 python3 -I scripts/hf-estimate.py a/b rev)\" ]"
 chk "bake ran once, on the downloaded files" test "$(calls bake)" = 1
 chk "copy1 on cards 0,1 (serve-2card) port $((BP+11)), key file and spill dir passed" grep -q "^serve-2card CARDS=0,1 PORT=$((BP+11)) .*--api-key-file $K --kv-spill-dir $D/home/.bline/spill/copy1" "$D/calls.log"
+chk "KV spill on: the background writer is on for the Qwen4 copies (async, batched, 2048 MiB staging)" bash -c "grep -q '^serve-2card .* SPILL=async1/batch1/stage2048 ' '$D/calls.log' && grep -q '^serve-1card .* SPILL=async1/batch1/stage2048 ' '$D/calls.log'"
 chk "copy2 on card 2 (serve-1card) port $((BP+12))" grep -q "^serve-1card CARD=2 PORT=$((BP+12)) " "$D/calls.log"
 chk "the copies got the baked model and the drafter" grep -q "MODEL=$D/home/models/qwen4-35b-a3b-w4 DRAFTER=$D/home/models-src/Qwen4-35B-A3B-Dflash2" "$D/calls.log"
 chk "several copies: each gets XEN_OTHER_SERVER_OK=1 (start-server.sh refuses a second server otherwise)" bash -c "grep '^serve-2card CARDS=0,1 ' '$D/calls.log' | grep -q ' OK=1 ' && grep '^serve-1card CARD=2 ' '$D/calls.log' | grep -q ' OK=1 '"
@@ -379,6 +380,8 @@ BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine host1 1; inst --yes --port $((BP+74)) --host 127.0.0.2
 chk "--host 127.0.0.2, 1 card: the copy listens there and is checked there" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+74)) HOST=127.0.0.2 ' '$D/calls.log'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine hostany1 1; inst --dry-run --port $((BP+78)) --host 0.0.0.0
+chk "--host 0.0.0.0, 1 card (dry-run): the copy itself listens on 0.0.0.0 (not 127.0.0.1), the dashboard stays on 127.0.0.1 and reaches the copy at 127.0.0.1" bash -c "[ $RC = 0 ] && grep -q 'copy1: CARD=0 PORT=$((BP+78)) HOST=0.0.0.0 ' <<<\"\$1\" && grep -q 'bline-ui.py --listen 127.0.0.1:[0-9]* --backend http://127.0.0.1:$((BP+78)) ' <<<\"\$1\"" _ "$OUT"
 # pid files that name someone else's process (after a reboot pids are reused): never signalled
 machine stale 1; inst --yes --port $((BP+76)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 setsid sleep 300 </dev/null >/dev/null 2>&1 & other=$!; sleep 0.3
@@ -445,6 +448,18 @@ chk "rerun: clocks already at maximum, nothing written" bash -c "grep -q 'alread
 for f in "$D"/sys/bus/pci/devices/*/tile0/gt*/freq0/min_freq; do echo 1200 > "$f"; done   # a reboot
 inst --yes --sudo --port $((BP+84))
 chk "after a reboot: clocks set again, the saved old values not overwritten" bash -c "[ '$(mins)' = '2800 ' ] && [ \$(wc -l < '$D/home/.bline/clocks.saved') = 4 ] && ! grep -qv ' 1200$' '$D/home/.bline/clocks.saved'"
+# bline-ctl stop / restore-clocks (issue 6): a plain stop keeps the clocks raised and says so; --restore-clocks puts them back
+ctl() { OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_STOP_WAIT=2 PATH="$D/bin:$PATH" FAKE_CALLS="$D/calls.log" "$RR/scripts/bline-ctl.sh" "$@" 2>&1 </dev/null); RC=$?; }
+mkdir -p "$D/home/.bline/run"
+ctl stop
+chk "ctl stop: clocks still raised, and it says how to put them back" bash -c "[ $RC = 0 ] && [ '$(mins)' = '2800 ' ] && grep -q 'minimum clocks are still raised' <<<\"\$1\" && grep -q 'restore-clocks' <<<\"\$1\"" _ "$OUT"
+ctl stop --restore-clocks
+chk "ctl stop --restore-clocks: min clocks and PCIe policy back, saved files used up" bash -c "[ $RC = 0 ] && [ '$(mins)' = '1200 ' ] && grep -qx default '$D/sys/module/pcie_aspm/parameters/policy' && [ ! -e '$D/home/.bline/clocks.saved' ] && [ ! -e '$D/home/.bline/aspm.saved' ]"
+ctl restore-clocks
+chk "ctl restore-clocks with nothing saved: says so, exit 0" bash -c "[ $RC = 0 ] && grep -q 'nothing to restore' <<<\"\$1\"" _ "$OUT"
+printf '%s\n' '/tmp/evil/min_freq 1200' > "$D/home/.bline/clocks.saved"; ctl restore-clocks
+chk "ctl restore-clocks: a line outside sysfs is skipped, never written" bash -c "grep -q 'skipped a bad line' <<<\"\$1\" && ! grep -q '/tmp/evil' '$D/calls.log'" _ "$OUT"
+rm -f "$D/home/.bline/clocks.saved"
 inst --uninstall --yes --sudo
 chk "uninstall --sudo: clocks and PCIe policy back to the old values" bash -c "[ '$(mins)' = '1200 ' ] && grep -qx default '$D/sys/module/pcie_aspm/parameters/policy'"
 # --model-dir files of another revision: a warning, the install goes on
@@ -696,7 +711,7 @@ machine b8bad 2
 inst --dry-run --bits 16
 chk "--bits 16: refused (exit 2)" bash -c "[ $RC = 2 ] && grep -q -- '--bits must be 4 or 8' <<<\"\$1\"" _ "$OUT"
 machine b8c1x 2; inst --dry-run --bits 8 --copies-of 1 --port $BP
-chk "--bits 8 --copies-of 1 on 2 cards: two 1-card copies (cards 0 and 1), serve-1card, the measured one-card speeds in a warning, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'copy2: card(s) 1 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && ! grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'warn.*8-bit on one card per copy: about 142 tok/s' <<<\"\$1\" && grep -q '183 tok/s together for 4 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "--bits 8 --copies-of 1 on 2 cards: two 1-card copies (cards 0 and 1), serve-1card, the measured one-card speeds in a warning, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'copy2: card(s) 1 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && ! grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'warn.*8-bit on one card per copy: about 152 tok/s' <<<\"\$1\" && grep -q '186 tok/s together for 4 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 # --bits 4 is byte-for-byte unchanged from the default (1, 2 and 3 cards; both placeholder and pinned revision)
 for n in 1 2 3; do
   machine "b4cmp$n" "$n"
@@ -711,7 +726,7 @@ machine b4run 2; inst --yes --no-serve --bits 4 --port $((BP+130))
 chk "--bits 4 run: bakes into -w4 without BITS=8" bash -c "[ $RC = 0 ] && grep -q '^bake SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w4 BUILD=$D/build$' '$D/calls.log'"
 # --bits 8 on one card: allowed, one 1-card copy with XEN_W8_ONE_CARD=1 and the -w8 name
 machine b8one 1; inst --dry-run --bits 8 --port $BP
-chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (142 / 183, 16 users not measured), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 142 tok/s for one user' <<<\"\$1\" && grep -q '16 users not measured' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (152 / 186, 171 for 16 users), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 152 tok/s for one user' <<<\"\$1\" && grep -q '171 for 16 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 inst --yes --bits 8 --port $((BP+136))
 chk "--bits 8 on 1 card (real run): serve-1card with XEN_W8_ONE_CARD=1 on the w8 model, the smoke test and summary use qwen4-35b-a3b-w8" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+136)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 .*W8ONE=1 ' '$D/calls.log' && ! grep -q '^serve-2card' '$D/calls.log' && grep -q 'smoke test: the model answered: \"hello from 1c-0-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
@@ -738,7 +753,7 @@ done
 machine b8dry2check 2; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 dry-run: shows BITS=8 bake into qwen4-35b-a3b-w8 and 8-bit measured speeds (364 / 801)" bash -c "grep -q 'BITS=8 SRC=.* OUT=.*/qwen4-35b-a3b-w8 .*bake.sh' <<<\"\$1\" && grep -q '1 user 364 tok/s' <<<\"\$1\" && grep -q '801 tok/s' <<<\"\$1\"" _ "$OUT"
 machine b8dry3check 3; inst --dry-run --bits 8 --port $BP
-chk "--bits 8 on 3 cards: a 2-card copy (cards 0,1) plus a 1-card copy (card 2), one router, both speeds shown" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && grep -q 'copy2: card(s) 2 ' <<<\"\$1\" && grep -q 'router: port' <<<\"\$1\" && grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && grep -q 'one user 364 tok/s' <<<\"\$1\" && grep -q 'about 142 tok/s' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8 on 3 cards: a 2-card copy (cards 0,1) plus a 1-card copy (card 2), one router, both speeds shown" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && grep -q 'copy2: card(s) 2 ' <<<\"\$1\" && grep -q 'router: port' <<<\"\$1\" && grep -q 'serve-2card.sh' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\" && grep -q 'one user 364 tok/s' <<<\"\$1\" && grep -q 'about 152 tok/s' <<<\"\$1\"" _ "$OUT"
 machine b8ram6 3 79; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 on 3 cards with 79 GiB RAM: the 2-card copy fits, the 1-card copy (needs 51 more) does not: said plainly" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'RAM allows only 1 of 2 copies' <<<\"\$1\"" _ "$OUT"
 # --bits 8 with a placeholder BAKED8_REV (BREV8 unset in these tests) falls back to from-source with BITS=8
@@ -1124,8 +1139,8 @@ machine pe5 1
 python3 -I -c "import json,sys; m=json.load(open(sys.argv[1])); m['release_tag']='PLACEHOLDER'; json.dump(m,open(sys.argv[2],'w'))" "$REPO/scripts/data/engine-release.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --yes --no-serve --port $((BP+193))
 chk "prebuilt: a PLACEHOLDER pin (nothing published) builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'PLACEHOLDER' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
 machine pe5b 1
-cp "$REPO/scripts/data/engine-release.json" "$D/data/"; BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+193))
-chk "prebuilt: the SHIPPED pin fits the fake matching machine: the dry run plans the download (no network, nothing written), no build" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && grep -q 'github.com/nxtlvlyt/b-line/releases/download/bline-rc7' <<<\"\$1\" || grep -q 'bline-engine-fetch.py fetch' <<<\"\$1\"; [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
+cp "$REPO/tests/install/engine-release-rc7.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+193))
+chk "prebuilt: a real pin (the rc7 one, a test fixture) fits the fake matching machine: the dry run plans the download (no network, nothing written), no build" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && grep -q 'github.com/nxtlvlyt/b-line/releases/download/bline-rc7' <<<\"\$1\" || grep -q 'bline-engine-fetch.py fetch' <<<\"\$1\"; [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
 machine pe6 1
 BLINE_ENGINE_URL=https://127.0.0.1:$EP/bad/$EN inst --yes --no-serve --port $((BP+194))
 chk "prebuilt: a tampered tarball stops step 3 with a plain message and the way out, build dir untouched" bash -c "[ $RC != 0 ] && grep -q 'sha256 mismatch' <<<\"\$1\" && grep -q -- '--build-from-source' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"

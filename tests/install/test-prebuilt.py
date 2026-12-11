@@ -52,20 +52,25 @@ os.makedirs(work)
 
 # ---- 1 the pin and the manifest rules ----------------------------------------------------------------------------
 pin = json.load(open(os.path.join(REPO, "scripts", "data", "engine-release.json")))
+# the last published pin (the engine built from the tag bline-rc7), kept as a fixture: rc8 changed the engine source, so
+# the shipped pin is PLACEHOLDER again until an engine built from rc8 is published (installs and updates compile meanwhile)
+rel = json.load(open(os.path.join(REPO, "tests", "install", "engine-release-rc7.json")))
 check("shipped pin: well formed (shape, 64-hex sha256 fields), credit exact",
       bef.validate_manifest(pin, allow_placeholder=True) == [] and pin["credit"] == "B-Line, built on Niluthon's Xenithium",
       bef.validate_manifest(pin, allow_placeholder=True))
-check("shipped pin: a real release (strictly valid: 64-hex everywhere, https GitHub asset of bline-rc7, NEO 26.44.40734.8, oneAPI 2026.2)",
-      bef.validate_manifest(pin) == [] and pin["release_tag"] != "PLACEHOLDER" and pin["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/bline-rc7/")
-      and pin["requirements"]["compute_runtime"] == "26.44.40734.8" and pin["requirements"]["oneapi_runtime"] == "2026.2", bef.validate_manifest(pin))
-ph = copy.deepcopy(pin)
+check("shipped pin: PLACEHOLDER (the rc7 engine lacks rc8's engine fix), so strict loading refuses it and install.sh compiles",
+      pin["release_tag"] == "PLACEHOLDER" and any("PLACEHOLDER" in e for e in bef.validate_manifest(pin)))
+check("the last published pin (rc7 fixture): a real release (strictly valid: 64-hex everywhere, https GitHub asset of bline-rc7, NEO 26.44.40734.8, oneAPI 2026.2)",
+      bef.validate_manifest(rel) == [] and rel["release_tag"] != "PLACEHOLDER" and rel["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/bline-rc7/")
+      and rel["requirements"]["compute_runtime"] == "26.44.40734.8" and rel["requirements"]["oneapi_runtime"] == "2026.2", bef.validate_manifest(rel))
+ph = copy.deepcopy(rel)
 ph["release_tag"] = "PLACEHOLDER"
 check("a PLACEHOLDER pin is refused by strict loading and accepted for shape only", any("PLACEHOLDER" in e for e in bef.validate_manifest(ph)) and bef.validate_manifest(ph, allow_placeholder=True) == [])
 check("the pin lists no manifest.json and no SHA256SUMS (the files list is exactly what the packer emits)",
-      sorted(f["path"] for f in pin["files"]) == sorted(
+      sorted(f["path"] for f in pin["files"]) == sorted(f["path"] for f in rel["files"]) == sorted(
           ["xenithium-server", "xenithium-bake", "xenithium-inspect", "xenithium-probe", "xenithium-bench",
            "xenithium-render-tokens", "xenithium-launch", "libxenithium_kernels_xl.so", "LICENSE", "NOTICE"]))
-good = copy.deepcopy(pin)
+good = copy.deepcopy(rel)
 good["release_tag"] = "v0.2.0"
 good["tarball"]["url"] = "https://example.invalid/x.tar.gz"
 check("validator accepts a published-looking manifest", bef.validate_manifest(good) == [], bef.validate_manifest(good))
@@ -214,8 +219,11 @@ json.dump(ph, open(phf, "w"))
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", phf], env=HOSTENV)
 check("compat: a PLACEHOLDER pin is a manifest error (exit 1), so install.sh compiles", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", os.path.join(REPO, "scripts", "data", "engine-release.json")], env=HOSTENV)
-check("compat: the shipped pin fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2) and not another NEO", r.returncode == 0 and
-      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", os.path.join(REPO, "scripts", "data", "engine-release.json")], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3, r.stdout + r.stderr)
+check("compat: the shipped PLACEHOLDER pin is a manifest error (exit 1), so install.sh and bline-update compile", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
+RELF = os.path.join(REPO, "tests", "install", "engine-release-rc7.json")
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", RELF], env=HOSTENV)
+check("compat: a real pin (rc7 fixture) fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2) and not another NEO", r.returncode == 0 and
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", RELF], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3, r.stdout + r.stderr)
 
 # ---- 4 fetch over https -------------------------------------------------------------------------------------------
 cert, key = fakeserver.make_cert(work)

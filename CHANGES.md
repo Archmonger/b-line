@@ -18,6 +18,41 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## rc8 (Dec 2026, Eastern, unreleased): the oversized-prefill crash fix, issue #6 follow-ups, background spill saves by default
+
+With KV spill off (the default of the serve scripts) and no request hitting the new error path, rc8 gives the same
+answers as rc7.1.
+
+- Engine: a prefill call that the model refuses because the slot's KV would pass its capacity no longer ends the
+  server. Before, the exception left the engine thread and the process exited (`server: qwen38 model: the prompt
+  outgrew the KV capacity`), taking every running request with it. Now only that request is handled: when its prompt
+  fits a slot it runs again from token 0 with the prefix cache off for it; when it cannot fit it fails alone with
+  HTTP 400 naming the capacity and the prompt's tokens (an SSE error event for a stream). The admission refusal says
+  the counts too and carries 400. New `/metrics` counters `xenithium:kv_state_retries_total` and
+  `xenithium:kv_capacity_errors_total`. Host gate `kv-outgrew-host`.
+- `scripts/install-deps.sh`: a run that stops before the packages are installed (Ctrl-C, a failed fetch, a failed apt call) removes
+  what it added (the PPA / oneAPI source list and keyring, the priority-1001 pin file; an earlier pin file is put back). Once the install call has
+  finished they stay. (issue #6)
+- `scripts/bline-ctl.sh`: `stop --restore-clocks` and `restore-clocks` put the card minimum clocks and PCIe policy back to what
+  the installer saved (sudo). A plain `stop` (also restart, the systemd unit) leaves them raised and says so. (issue #6)
+- Tier-2 KV spill saves run on the background writer by default wherever spill is on: `scripts/b70/serve-1card.sh`,
+  `serve-2card.sh` and `serve-smallcard.sh` set `XEN_SPILL_BATCH=1`, `XEN_SPILL_ASYNC=1` and `XEN_SPILL_STAGE_MIB=2048`
+  when `--kv-spill-dir` (or `XEN_KV_SPILL_DIR`) is given, and `bline-ctl.sh` does the same for its copies (issue #6);
+  `serve-qwen38.sh` already turned the writer on. These are our production values; measured on 2 x B70: the time one
+  save held the scheduler 930 -> 170 ms on average. `XEN_SPILL_ASYNC=0` is the old synchronous save. The settings are
+  now in `docs/server-env.md` and in the launcher (`xenithium-launch`, Diagnostics).
+- The prebuilt engine pin (`scripts/data/engine-release.json`) is `PLACEHOLDER` again: it named the engine built from
+  `bline-rc7`, which does not have the crash fix above, so an rc8 install or `bline-ctl.sh update` on a matching machine
+  would have downloaded the old engine. Until an engine built from rc8 is published and pinned, step 3 and the update
+  compile. The rc7 pin is kept as a test fixture (`tests/install/engine-release-rc7.json`) for the real-pin checks.
+- `scripts/install.sh --host 0.0.0.0` with a single copy: the copy now listens on 0.0.0.0. Before, it was given the
+  health-check address (127.0.0.1), so the option did not open a single copy to the network (copies behind a router
+  were not affected: the router listens on `--host`). Health checks still go to 127.0.0.1.
+- Docs: "Reach the API from another computer" in `docs/install.md` (the layout file's `host=` / `copy_host=` lines win
+  over the script defaults) and a pointer in `docs/troubleshooting.md`; the one-card 8-bit numbers measured on rc7.1
+  (10 Dec 2026: 152 tok/s for 1 user, 186 for 4 users, 171 for 16; 4,638 experts on the card) in README,
+  `docs/qwen4-quant.md`, `docs/install.md`, `docs/SMALLCARD.md`, the installer's messages and the model catalog.
+
 ## rc7 (Dec 2026, Eastern, unreleased): prebuilt engine path, native downloader with import-local, community rows
 
 Nothing below changes what the server answers. Defaults: step 3 uses the prebuilt engine when the pin matches your machine (`rc7-pin`: the engine built from the tag `bline-rc7`, asset `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, sha256 `71d8f9c7ada9be7f8659c7226a4a5933d7d3e5a6a6e1046043cff023c4c9d3f2`) and compiles otherwise; the model download is still the Hugging Face tool.

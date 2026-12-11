@@ -53,7 +53,7 @@ The images above are the 4 Dec 2026 results. Our later rc2 two-card numbers per 
 ### 8-bit experts (`--bits 8`)
 
 An optional build with the routed experts in int8 (one scale per output row, bf16 activations) instead of 4-bit:
-answers closer to the BF16 model, at some speed and half the KV room. 2 cards per copy are recommended; one card works at about 142 tok/s for one user (183 tok/s together for 4 users; 16 users not measured; 4-bit on one card: 334). The pre-baked files:
+answers closer to the BF16 model, at some speed and half the KV room. 2 cards per copy are recommended; one card works at about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16; measured 10 Dec 2026; 4-bit on one card: 334). The pre-baked files:
 [nxtlvltech/Qwen4-35B-A3B-B-Line-int8](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8) (about 60 GB).
 
 ```bash
@@ -177,7 +177,7 @@ complex. If they are not, the installer switches to a slower, safe mode on its o
 |---|---:|---|---:|---:|---:|---|
 | **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~250** *(normal answers; 311 pure writing)* | **746** | **935** | All 58 GiB experts in VRAM. 8 Dec 2026: 16 / 64 users from the release card gate, 1 user from the parity run (box busy, load 5-23). Quiet-box 1-user, earlier build, 7 Dec: 298 |
 | **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (auto-selected) | *pending card run* | *pending card run* | *pending card run* | Safe across PCIe root complexes (zero peer BAR writes; prevents EPYC Data Fabric CTO resets) |
-| **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — *(max 16 slots)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM |
+| **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | **141** *(community, [#16](https://github.com/nxtlvlyt/b-line/issues/16))* | **205** *(community, #16)* | 217 *(queued on 16 slots; community, #16)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM. A tester's rc7 run (Threadripper 3970X), not ours: details in the [cookbook](docs/b70-cookbook.md#2-x-arc-pro-b70-qwen38-flash-next-on-rc3-and-rc7-issue-16) |
 | **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~88.4 *(community ref)* | — *(4 slots)* | — | ~40 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 64 GiB free RAM |
 | Other engines (community reports) | 1x / 4x B70 | — | ~85 (1x) / <150 (4x) | — | — | Public community reports |
 
@@ -249,7 +249,7 @@ scripts/install.sh --dry-run     # shows every step, changes nothing
 scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked — avoids
                                  # the ~106 GB BF16 download on slow lines), serve; asks before downloads and sudo.
                                  # --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
-scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~142 tok/s; ~60 GB download, sha256 checked)
+scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~152 tok/s; ~60 GB download, sha256 checked)
 ```
 
 **On Ubuntu 24.04?** Intel's oneAPI 2026.2 apt packages need `glibc 2.43` (Ubuntu 26.04; 24.04 has `glibc 2.39`). With a

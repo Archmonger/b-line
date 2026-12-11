@@ -68,6 +68,19 @@ fi
 # Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
 ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
 
+# Tier-2 KV spill (--kv-spill-dir among the flags, or XEN_KV_SPILL_DIR): a save to disk goes through the background writer,
+# so a long parked session being written does not hold every running request (a synchronous save held the scheduler
+# 1.4-2.3 s per 4,096-token slot on a consumer NVMe, issue #6). These are our production values since 10 Dec 2026 (mean
+# hold per save 930 -> 170 ms, docs/server-env.md). The engine's own default is still the synchronous save:
+# XEN_SPILL_ASYNC=0 goes back to it. The 2 GiB staging is pinned host RAM; when it is full a save waits, it never grows.
+_spill_on=0
+[ -z "${XEN_KV_SPILL_DIR:-}" ] || _spill_on=1
+for _a in "$@"; do case $_a in --kv-spill-dir|--kv-spill-dir=*) _spill_on=1 ;; esac; done
+if [ "$_spill_on" = 1 ]; then
+  export XEN_SPILL_BATCH=${XEN_SPILL_BATCH:-1} XEN_SPILL_ASYNC=${XEN_SPILL_ASYNC:-1} XEN_SPILL_STAGE_MIB=${XEN_SPILL_STAGE_MIB:-2048}
+fi
+unset _spill_on _a
+
 # --drafter-feat-tap 1 : feed the drafter the input the next layer's attention reads (docs/drafting.md)
 # --step-rows 32       : with 8-16 users each stream verifies 2-3 drafts per step instead of ~1
 # --decode-wire bf16   : the two cards exchange decode partial sums in bf16 (half the bytes; KL 0.0445 vs 0.0443)

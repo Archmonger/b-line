@@ -17,8 +17,11 @@ echo "apt-get $*" >> "$FAKE/calls.log"
 X
 cat > "$W/bin/apt-cache" <<'X'
 #!/bin/sh
+# INDEX=1: every locked version is "in the index" (so no .deb fetch is needed)
+[ -n "${INDEX:-}" ] && awk -v p="$2" '$1==p{print " "p" | "$2" | x"}' "$FAKE/lock"
 exit 0
 X
+sed 's/^ *//' "$R/docker/deps.lock" > "$W/lock"
 cat > "$W/bin/curl" <<'X'
 #!/bin/sh
 echo "curl $*" >> "$FAKE/calls.log"
@@ -67,8 +70,8 @@ chk "newer runtime installed: not pinned back to 26.35" bash -c '! grep -q "26.3
 chk "newer runtime installed: the rest is still pinned (oneAPI)" bash -c 'grep -q "^Package: intel-oneapi" "$1"' _ "$W/etc/apt/preferences.d/xenithium-deps.pref"
 
 # 2 --allow-downgrade is the explicit way back: the locked build is fetched and apt may downgrade
-run --allow-downgrade; cp "$W/etc/apt/preferences.d/xenithium-deps.pref" "$W/pins.dg" 2>/dev/null
-chk "--allow-downgrade: the locked (older) file is requested" grep -q "intel-ocloc_26.35.39758.17" "$W/calls.log"
+INDEX=1 run --allow-downgrade; cp "$W/etc/apt/preferences.d/xenithium-deps.pref" "$W/pins.dg" 2>/dev/null
+chk "--allow-downgrade: apt is told it may downgrade" grep -q -- "--allow-downgrades" "$W/calls.log"
 chk "--allow-downgrade: pinned to the lock again" grep -q 26.35.39758.17 "$W/pins.dg"
 
 # 3 nothing installed, PPA file store down: bounded tries, then stops with the apt route
@@ -81,6 +84,53 @@ chk "PPA down: names Intel's apt repository route" bash -c 'grep -q "intel-oneap
 chk "PPA down: apt install never ran" bash -c '! grep -q "^apt-get install.* libze1" "$1/calls.log"' _ "$W"
 XEN_DEPS_FETCH_BUDGET=0 run
 chk "budget 0: no download is attempted at all" bash -c '[ "$(grep -c "^curl" "$1/calls.log")" = 0 ] && [ "$2" != 0 ]' _ "$W" "$RC"
+
+# 4 stopped mid-run (PPA down, then Ctrl-C): what this run added is removed; what was there before stays
+# 4a fresh machine: no sources yet; the run adds the sources, the keyrings and the pin file, then the fetch fails
+W2=$W/fresh; mkdir -p "$W2/etc/apt/sources.list.d" "$W2/etc/apt/preferences.d"
+: > "$W/installed"
+cat > "$W/bin/gpg" <<'X'
+#!/bin/sh
+cat
+X
+cat > "$W/bin/tee" <<'X'
+#!/bin/sh
+# keyrings would land in /usr/share/keyrings: redirect them into the test folder
+f=$1; case "$f" in /usr/share/keyrings/*) f=$FAKE/keyrings/$(basename "$f");; esac
+mkdir -p "$FAKE/keyrings"; exec /usr/bin/tee "$f"
+X
+chmod +x "$W/bin/gpg" "$W/bin/tee"
+: > "$W/calls.log"
+OUT=$(FAKE=$W PATH="$W/bin:$PATH" VERSION_CODENAME=resolute XEN_DEPS_ETC=$W2/etc XEN_DEPS_RETRY_SLEEP=0 XEN_DEPS_FETCH_BUDGET=0 "$R/scripts/install-deps.sh" 2>&1); RC=$?
+chk "stopped run (fetch fails): non-zero" test $RC != 0
+chk "stopped run: added kobuk PPA source removed" bash -c '! ls "$1"/etc/apt/sources.list.d/*.list >/dev/null 2>&1' _ "$W2"
+chk "stopped run: pin file removed" test ! -e "$W2/etc/apt/preferences.d/xenithium-deps.pref"
+chk "stopped run: says what it removed" grep -q "removed the apt sources / pin file this run added" <<<"$OUT"
+# 4b a pin file that existed before is put back as it was; a source that existed before is not touched
+echo "Package: keepme" > "$W2/etc/apt/preferences.d/xenithium-deps.pref"
+echo "deb https://ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu x main" > "$W2/etc/apt/sources.list.d/mine.list"
+OUT=$(FAKE=$W PATH="$W/bin:$PATH" VERSION_CODENAME=resolute XEN_DEPS_ETC=$W2/etc XEN_DEPS_RETRY_SLEEP=0 XEN_DEPS_FETCH_BUDGET=0 "$R/scripts/install-deps.sh" 2>&1); RC=$?
+chk "stopped run: earlier pin file restored" grep -qx "Package: keepme" "$W2/etc/apt/preferences.d/xenithium-deps.pref"
+chk "stopped run: a source that was already there stays" test -s "$W2/etc/apt/sources.list.d/mine.list"
+chk "stopped run: only the oneAPI source this run added is gone" bash -c '[ "$(ls "$1"/etc/apt/sources.list.d | wc -l)" = 1 ]' _ "$W2"
+# 4c SIGTERM mid-run: a slow fake apt-get lets us interrupt after the pins are written
+rm -rf "$W2"; mkdir -p "$W2/etc/apt/sources.list.d" "$W2/etc/apt/preferences.d"
+cat > "$W/bin/apt-get" <<'X'
+#!/bin/sh
+echo "apt-get $*" >> "$FAKE/calls.log"
+[ -n "${SLOW:-}" ] && case "$*" in install*libze1*) echo started > "$FAKE/slow.started"; sleep 1;; esac
+exit 0
+X
+chmod +x "$W/bin/apt-get"; rm -f "$W/slow.started"
+INDEX=1 SLOW=1 FAKE=$W PATH="$W/bin:$PATH" VERSION_CODENAME=resolute XEN_DEPS_ETC=$W2/etc "$R/scripts/install-deps.sh" >"$W/int.out" 2>&1 &
+pid=$!
+for i in $(seq 1 50); do [ -e "$W/slow.started" ] && break; sleep 0.1; done
+chk "interrupt: pins were written before the interrupt" test -s "$W2/etc/apt/preferences.d/xenithium-deps.pref"
+kill -TERM $pid 2>/dev/null
+wait $pid; irc=$?
+chk "interrupt: exits 143 (SIGTERM; a background shell ignores SIGINT, a terminal Ctrl-C runs the same trap)" test $irc = 143
+chk "interrupt: pin file gone" test ! -e "$W2/etc/apt/preferences.d/xenithium-deps.pref"
+chk "interrupt: sources gone" bash -c '! ls "$1"/etc/apt/sources.list.d/*.list >/dev/null 2>&1' _ "$W2"
 
 echo; [ $fail = 0 ] && echo "install-deps tests: all passed" || echo "install-deps tests: FAILURES"
 exit $fail

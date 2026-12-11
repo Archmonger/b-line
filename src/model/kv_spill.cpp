@@ -476,6 +476,14 @@ bool KvSpill::has(uint64_t key) const {
   return cat_.count(key) != 0;
 }
 
+std::vector<uint64_t> KvSpill::keys() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<uint64_t> out;
+  out.reserve(cat_.size());
+  for (const auto &[k, _] : cat_) out.push_back(k);
+  return out;
+}
+
 bool KvSpill::meta(uint64_t key, Meta *m) const {
   std::lock_guard<std::mutex> lk(mu_);
   const auto it = cat_.find(key);

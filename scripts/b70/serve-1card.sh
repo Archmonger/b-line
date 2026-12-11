@@ -10,7 +10,7 @@
 #     scripts/b70/serve-1card.sh [extra server flags]
 #   CARD       the Level Zero device index (check with xenithium-probe devices, docs/b70-cookbook.md step 6)  default 0
 #   PORT / HOST and XEN_* overrides as in serve-2card.sh
-#   MODEL may be the 8-bit-experts bake ($HOME/models/qwen4-35b-a3b-w8): served on one card at about 142 tok/s for one user
+#   MODEL may be the 8-bit-experts bake ($HOME/models/qwen4-35b-a3b-w8): served on one card at about 152 tok/s for one user
 #   (see below).
 #
 # XEN_RESERVE=1.6 is REQUIRED on one card with vision on. With the default 0.25 GiB the auto KV pool, the experts and
@@ -26,8 +26,8 @@ DRAFTER=$(realpath -m "${DRAFTER:?DRAFTER = the downloaded RadixArk/Qwen4-35B-A3
 [ -f "$DRAFTER/config.json" ] || { echo "no drafter at $DRAFTER" >&2; exit 1; }
 # The 8-bit-experts bake (bake.sh BITS=8, docs/qwen4-quant.md "Q8 experts option") is served on one card too: its experts
 # (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps about 4,600 of the 10,240 on the card and reads the rest
-# from host RAM over PCIe. Measured on one B70: 142 tok/s for 1 user, 183 tok/s together for 4 users (16 users not
-# measured). Two cards are faster (364); the int4 bake on one card is faster still (334). XEN_W8_ONE_CARD=1 is what lets
+# from host RAM over PCIe. Measured on one B70 (10 Dec 2026): 152 tok/s for 1 user, 186 tok/s together for 4 users
+# (171 for 16). Two cards are faster (364); the int4 bake on one card is faster still (334). XEN_W8_ONE_CARD=1 is what lets
 # the engine do it; it is set here for a w8r1 model. The 8-bit preset (qwen4-35b-a3b-w8) is taken as serve-2card.sh does.
 ENV_ID=qwen4-35b-a3b
 VISION_DEFAULT=1
@@ -35,7 +35,7 @@ if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
   ENV_ID=qwen4-35b-a3b-w8
   VISION_DEFAULT=0   # as the -w8 preset and the measured one-card run (XEN_VISION=1 turns it on; less KV room then)
   export XEN_W8_ONE_CARD=1
-  echo "serve-1card: 8-bit on one card: about 142 tok/s for one user on a B70 (4-bit: 334); 2 cards: 364" >&2
+  echo "serve-1card: 8-bit on one card: about 152 tok/s for one user on a B70 (4-bit: 334); 2 cards: 364" >&2
 fi
 [ -f "models/presets/$ENV_ID.env" ] || { echo "serve-1card: no models/presets/$ENV_ID.env in this checkout" >&2; exit 1; }
 
@@ -59,6 +59,19 @@ export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096} XEN_SAMPLE_THREADS=${XEN_SAM
 
 # Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
 ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
+
+# Tier-2 KV spill (--kv-spill-dir among the flags, or XEN_KV_SPILL_DIR): a save to disk goes through the background writer,
+# so a long parked session being written does not hold every running request (a synchronous save held the scheduler
+# 1.4-2.3 s per 4,096-token slot on a consumer NVMe, issue #6). These are our production values since 10 Dec 2026 (mean
+# hold per save 930 -> 170 ms, docs/server-env.md). The engine's own default is still the synchronous save:
+# XEN_SPILL_ASYNC=0 goes back to it. The 2 GiB staging is pinned host RAM; when it is full a save waits, it never grows.
+_spill_on=0
+[ -z "${XEN_KV_SPILL_DIR:-}" ] || _spill_on=1
+for _a in "$@"; do case $_a in --kv-spill-dir|--kv-spill-dir=*) _spill_on=1 ;; esac; done
+if [ "$_spill_on" = 1 ]; then
+  export XEN_SPILL_BATCH=${XEN_SPILL_BATCH:-1} XEN_SPILL_ASYNC=${XEN_SPILL_ASYNC:-1} XEN_SPILL_STAGE_MIB=${XEN_SPILL_STAGE_MIB:-2048}
+fi
+unset _spill_on _a
 
 # same extra flags as our 1-card run (--decode-wire only changes anything with two cards)
 exec scripts/start-server.sh --drafter-feat-tap 1 --step-rows 32 --decode-wire bf16 "$@"

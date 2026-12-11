@@ -87,7 +87,7 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 | `--dry-run` | print every action, change nothing (it still reads the machine) |
 | `--yes` | yes to downloads and disk questions; never to sudo |
 | `--sudo` | allow the root steps (oneAPI via `install-deps.sh`, build tools, card clocks) without asking each time |
-| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 142 tok/s; see "8-bit experts" below) |
+| `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 152 tok/s; see "8-bit experts" below) |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
 | `--copies-of 1\|2\|4` | cards per server copy. `qwen4`: 2 (default with 2 or more cards) or 1. `qwen38`: 4 (default with 4 or more cards), 2 or 1 |
@@ -136,9 +136,10 @@ before anything is downloaded:
   against (26.44), and the oneAPI release is the one it was built with (2026.2): an unknown or different version means
   "compile";
 - the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match;
-- the pin is a real release: rc7 ships the pin for the engine built from the tag `bline-rc7` (release asset
-  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2). A checkout whose pin says
-  `PLACEHOLDER` (no release published) compiles instead.
+- the pin is a real release. rc8 ships the pin as `PLACEHOLDER`: rc8 changes the engine (the prefill crash fix), so the
+  published rc7 engine would be the wrong one, and until an engine built from rc8 is published every install and every
+  `bline-ctl.sh update` compiles. (rc7.1 pinned the engine built from the tag `bline-rc7`, release asset
+  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2.)
 
 If any of it fails the installer says why in one line (`engine: no usable prebuilt engine (...): compiling from source`)
 and compiles. Step 2 still wants oneAPI 2026.2: the prebuilt path saves the compile, not the toolchain check.
@@ -215,9 +216,9 @@ scripts/install.sh --bits 8 --from-source  # Qwen's BF16 originals + BITS=8 scri
   model; it costs some speed and half the KV room. Details: [qwen4-quant.md](qwen4-quant.md#q8-experts-option).
 - **Cards.** 2 cards per copy recommended (Arc Pro B70 / B65, 32 GB): 364 tok/s for one user. One card works too
   (1 card, `--copies-of 1`, or the odd last card of a 3-card machine becomes a 1-card copy, as with 4-bit): the int8
-  experts (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps 4,643 of the 10,240 on the card (plus 2,780
+  experts (30.1 GiB) do not all fit a 31.3 GiB card, so the engine keeps 4,638 of the 10,240 on the card (plus 2,780
   lent into free KV pages; KV pool 1,048,576 tokens) and reads the rest from host RAM over PCIe. Measured on one
-  Arc Pro B70: 142 tok/s for 1 user, 183 tok/s together for 4 users; 16 users not measured. That is below 4-bit on one
+  Arc Pro B70 (10 Dec 2026): 152 tok/s for 1 user, 186 tok/s together for 4 users, 171 for 16 users. That is below 4-bit on one
   card (334 for 1 user) and above other engines' 4-bit on one B70. The installer prints one warning with these
   speeds; the 1-card copy runs with `XEN_W8_ONE_CARD=1` (set by `serve-1card.sh`) and vision off, as measured.
   With 2 or more cards the default stays 2-card copies. Not run end to end through the installer on real cards
@@ -306,7 +307,9 @@ on the machine is one of them. Behind the router they listen on `127.0.0.1` only
 
 **KV spill** (`--kv-spill-dir`, the prefix cache's disk tier) is not part of the measured runs. It is capped per copy:
 by default half the free disk at `BLINE_HOME`, shared by the copies, at most 64 GiB each, and off when that is under
-4 GiB. `BLINE_SPILL_GIB=N` sets the cap, `BLINE_SPILL_GIB=off` turns it off.
+4 GiB. `BLINE_SPILL_GIB=N` sets the cap, `BLINE_SPILL_GIB=off` turns it off. The directory stores `index.bin` (which
+holds token IDs of user prompts so sessions survive restarts) alongside the spilled KV records, and the directory is
+safe to clear at any time.
 
 | Cards | Default: copies of 2 | Total, 16 users per copy | With `--copies-of 1` | Total, 16 users per copy |
 |---:|---|---:|---|---:|
@@ -414,6 +417,35 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
+
+## Reach the API from another computer
+
+Everything listens on 127.0.0.1 (this machine only) unless you chose otherwise. The installer stores your choices in
+the layout file, `~/.local/share/bline/layout` (`$BLINE_HOME/layout`), and `scripts/bline-ctl.sh` reads them from there
+at every start: its `host=` line wins over the defaults at the top of `bline-ctl.sh` (such as `HOST_L`), so editing the
+script does nothing.
+
+To open the API to your home network:
+
+1. Either run the installer again with the options you used before plus `--host 0.0.0.0` (it rewrites the layout), or
+   edit the layout: change `host=127.0.0.1` to `host=0.0.0.0`. With one copy (no `router` line in the layout) change
+   `copy_host=127.0.0.1` to `copy_host=0.0.0.0` too; with a router leave `copy_host=` as it is. (Installers before rc8
+   wrote `copy_host=127.0.0.1` for a single copy even with `--host 0.0.0.0`, so an older layout needs that edit.)
+2. Restart: `scripts/bline-ctl.sh stop && scripts/bline-ctl.sh start`, then `scripts/bline-ctl.sh status`.
+3. From the other computer, use `http://<this machine's address>:8000/v1` (your `--port`) with the key.
+
+What listens where:
+
+- **With a router** (two or more copies): only the router listens on `host`; the copies stay on 127.0.0.1, so every
+  request goes through the router's queue. The router also serves the dashboard on that port (`/ui`): the page itself
+  loads without a key, its status and model calls need the key.
+- **With one copy**: the copy itself listens on `host`. Its dashboard (`scripts/bline-ui.py` on `ui_port`, 8001 with
+  the default port 8000) stays on 127.0.0.1 whatever `host` says.
+- **The key.** A bind other than 127.0.0.1 is accepted because the installer made an API key file (`keyfile=` in the
+  layout, `~/.local/share/bline/api-key`): the copies and the router start with it and refuse requests without it.
+  Clients send `Authorization: Bearer <key>` (in an OpenAI client, the key is its `api_key`).
+- **Keep it on your home network.** The API is plain HTTP and the key is its only guard: do not forward the port on
+  your internet router.
 
 ## Updating B-Line (day-2 upgrades)
 

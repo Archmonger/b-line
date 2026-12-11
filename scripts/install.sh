@@ -578,7 +578,7 @@ layout_summary() {
       fi
     else
       [ $t2 = 0 ] || info "speed: one user 364 tok/s on a 2-card 8-bit copy, 801 tok/s together at 16 users (measured on a shared host; 4-bit same session: 424 / 839)."
-      info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 142 tok/s, 4 users together 183 tok/s; 16 users not measured. (4-bit on one card: 334 for one user.)"
+      info "speed on a 1-card 8-bit copy (measured on one Arc Pro B70): 1 user about 152 tok/s, 4 users together 186 tok/s, 16 users together 171 tok/s. (4-bit on one card: 334 for one user.)"
     fi
   elif [ "$N_SMALL" -gt 0 ]; then
     if [ "$SMALL_CLASS" = 12 ]; then info "speed (measured on a 32 GB B70 capped to 12 GB, with the drafter; not measured on a native 12 GB card): 101-159 tok/s for one user depending on the text, 137 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"
@@ -627,7 +627,7 @@ uninstall() {
   if [ -d "$BLINE_HOME/run" ]; then
     # a copy that is still running keeps its pid file: removing the files below would leave it running with nothing
     # that can stop it (BLINE_STOP_KILL=0 makes stop leave one that outlives SIGTERM)
-    act "stop the servers" env BLINE_HOME="$BLINE_HOME" "$REPO/scripts/bline-ctl.sh" stop </dev/null ||
+    act "stop the servers" env BLINE_HOME="$BLINE_HOME" BLINE_NO_CLOCK_NOTE=1 "$REPO/scripts/bline-ctl.sh" stop </dev/null ||
       die "not everything stopped (named above), so nothing was removed. Stop it (scripts/bline-ctl.sh stop), then run --uninstall again."
   fi
   if [ ! -f "$ADDED" ]; then info "nothing recorded as added ($ADDED missing)"; fi
@@ -809,7 +809,7 @@ if [ "$MODEL_KIND" = qwen38 ]; then
 fi
 
 if [ "$MODEL_KIND" = qwen4 ] && [ "$BITS" = 8 ] && { [ "$USE_CARDS" -lt 2 ] || [ "$COPIES_OF" = 1 ] || [ $((USE_CARDS % 2)) = 1 ]; }; then
-  warn "8-bit on one card per copy: about 142 tok/s for one user and 183 tok/s together for 4 users (measured on one Arc Pro B70; 16 users not measured). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
+  warn "8-bit on one card per copy: about 152 tok/s for one user and 186 tok/s together for 4 users (measured on one Arc Pro B70; 171 for 16 users). A 2-card copy: 364 tok/s for one user (4-bit on one card: 334). Most of the 8-bit experts then stay in host RAM and are read over PCIe."
 fi
 
 # soft(): a problem that only matters when the servers start: a warning in a dry run and with --no-serve, else a stop
@@ -1698,9 +1698,11 @@ fi
 [ "$SPILL" = 0 ] && SPILL=off
 if [ "$SPILL" = off ]; then info "KV spill: off (BLINE_SPILL_GIB=off, or less than 4 GiB per copy free at $BLINE_HOME)"
 else info "KV spill: at most $SPILL GiB per copy under $BLINE_HOME/spill (BLINE_SPILL_GIB=N or off changes it)"; fi
-# health checks: the copies listen on 127.0.0.1 behind a router; a single copy on your --host
+# the copies listen on 127.0.0.1 behind a router; a single copy listens on your --host itself (0.0.0.0 included: before
+# rc8 a single copy was given the health-check address, so --host 0.0.0.0 left it on 127.0.0.1). Health checks go to
+# reach(): 0.0.0.0 and localhost are checked at 127.0.0.1.
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
-FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$FRONT; fi
+FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$HOST; fi
 # Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
 # PCI positions when another Intel GPU (for example the CPU's) is seen by Level Zero too.
 probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MASK only (Level Zero numbers) or on all
@@ -1877,7 +1879,7 @@ if [ $DRY = 1 ]; then
 else
   deadline=$(( $(date +%s) + WAIT_S + 60*NCOP ))
   for i in "${!LAY_NAME[@]}"; do
-    until curl -fsS -m 3 -o /dev/null "http://$COPYH:${LAY_PORT[$i]}/health" 2>/dev/null; do
+    until curl -fsS -m 3 -o /dev/null "http://$(reach "$COPYH"):${LAY_PORT[$i]}/health" 2>/dev/null; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
         tail -n 15 "$BLINE_HOME/logs/${LAY_NAME[$i]}.log" 2>/dev/null >&2 || true
         die "${LAY_NAME[$i]} (cards $(ze_list "${LAY_CARDS[$i]}")) did not answer in time. Last log lines above; full log: $BLINE_HOME/logs/${LAY_NAME[$i]}.log. After fixing: run again."

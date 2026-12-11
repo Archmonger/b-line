@@ -44,6 +44,34 @@ ONEAPI_KEY_SHA256=db932ba032a71f732dc415eef5f4f185fc7ae768487d7a357bc2772746b6c4
 GRAPHICS_KEY_SHA256=42502b2402f28f3ed5a66bef8c29618f16bdb6e8f5a706eeef1ddcae49c56955
 sudo=""
 [[ $(id -u) == 0 ]] || sudo=sudo
+# Undo on interrupt or failure: what THIS run added to apt (a source list, its keyring, the pin file) is removed again when
+# the run stops before the packages are installed (Ctrl-C, a failed fetch, a failed apt call), so a stopped run leaves no
+# PPA and no priority-1001 pins behind. Only files this run created are removed; a pin file that was there before is put
+# back as it was. Once the install call has finished, the sources and pins stay (they are what the install used).
+added_files=()
+pins_backup=
+pins_touched=0
+install_done=0
+debs=
+cleanup() {
+  local rc=$?
+  [[ -n $debs ]] && rm -rf "$debs"
+  if ((rc != 0 && ! install_done)); then
+    if ((pins_touched)); then
+      if [[ -n $pins_backup ]]; then $sudo cp "$pins_backup" "$pins"; else $sudo rm -f "$pins"; fi
+    fi
+    if ((${#added_files[@]})); then $sudo rm -f "${added_files[@]}"; fi
+    if ((pins_touched || ${#added_files[@]})); then
+      echo "install-deps: stopped before the install finished: removed the apt sources / pin file this run added" >&2
+    fi
+  fi
+  [[ -n $pins_backup ]] && rm -f "$pins_backup"
+  return $rc
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 export DEBIAN_FRONTEND=noninteractive
 
 . /etc/os-release
@@ -90,6 +118,8 @@ configured() { grep -rqs -- "$1" $etc/apt/sources.list $etc/apt/sources.list.d/;
 add_source() {  # key file, its sha256, keyring name, list name, deb line ({KEYRING} = the keyring path)
   local key=$1 sum=$2 ring=/usr/share/keyrings/$3.gpg list=$etc/apt/sources.list.d/$4.list line=$5
   echo "$sum  $key" | sha256sum -c --quiet - || { echo "install-deps: $key does not match its sha256" >&2; exit 1; }
+  [[ -e $ring ]] || added_files+=("$ring")
+  [[ -e $list ]] || added_files+=("$list")
   gpg --dearmor < "$key" | $sudo tee "$ring" > /dev/null
   echo "${line//\{KEYRING\}/$ring}" | $sudo tee "$list" > /dev/null
   echo "install-deps: added $list"
@@ -109,6 +139,8 @@ fi
 
 # The pins: priority 1001 holds a package at its locked version against newer ones in the index, for the packages
 # named below and for everything they depend on.
+if [[ -e $pins ]]; then pins_backup=$(mktemp); cp "$pins" "$pins_backup"; fi
+pins_touched=1
 if [[ $deps == locked ]]; then
   for name in $(printf '%s\n' "${!want[@]}" | sort); do
     printf 'Explanation: scripts/install-deps.sh, from docker/deps.lock: the version the engine is tested with.\n'
@@ -142,7 +174,6 @@ in_index() {
 # lock's sha256. Where from, in order: a folder that holds the files (XEN_DEPS_DEBS=DIR), a mirror of them
 # (XEN_DEPS_MIRROR=URL, the file name is appended), the PPA's file store.
 debs=$(mktemp -d)
-trap 'rm -rf "$debs"' EXIT
 chmod 755 "$debs"
 budget=${XEN_DEPS_FETCH_BUDGET:-120}   # seconds in all, over every file and every try; the PPA's file store is often down
 fetch_start=
@@ -189,6 +220,7 @@ for p in "${pkgs[@]}"; do
 done
 dg=(); ((downgrade)) && dg=(--allow-downgrades)
 $sudo apt-get install -y -q --no-install-recommends "${dg[@]}" "${args[@]}"
+install_done=1
 
 # What is installed must be what the lock says.
 bad=0

@@ -79,8 +79,8 @@
       "measured": true,
       "measured_speeds": {
         "2_cards": "364 tok/s (1u), 801 tok/s (16u, shared host)",
-        "1_card": "142 tok/s (1u), 183 tok/s (4u); 16 users not measured",
-        "source": "README.md '8-bit experts' table and docs/install.md '8-bit experts' (2 x Arc Pro B70, 5 Dec 2026, both builds in one session while other servers ran on the box's other cards)"
+        "1_card": "152 tok/s (1u), 186 tok/s (4u), 171 tok/s (16u); one B70, 10 Dec 2026",
+        "source": "README.md '8-bit experts' table and docs/install.md '8-bit experts' (2 cards: 2 x Arc Pro B70, 5 Dec 2026, both builds in one session while other servers ran on the box's other cards; 1 card: one Arc Pro B70, rc7.1, 10 Dec 2026)"
       },
       "size_source": "docs/install.md: 'about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter' = 66 GiB; scripts/install.sh BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65.",
       "ram_source": "scripts/install.sh RAM rule, drift-checked by check-catalog.py: a 1-card 8-bit copy keeps the experts that do not fit its card in host RAM, so W8_NEED = ENGRAM_GIB (21) + W8_ONE_CARD_EXPERTS_GIB (30) + RAM_MARGIN_GIB (8) = 59 GiB; a 2-card copy needs only the 29 GiB. docs/install.md: 'the installer wants 59 GiB free for the first 1-card copy and 51 GiB more for each further one'.",
@@ -93,7 +93,7 @@
       "verbatim_cites": [
         {"file": "README.md", "text": "364 tok/s"},
         {"file": "README.md", "text": "801 tok/s"},
-        {"file": "README.md", "text": "about 142 tok/s for one user (183 tok/s together for 4 users; 16 users not measured; 4-bit on one card: 334)"},
+        {"file": "README.md", "text": "about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16; measured 10 Dec 2026; 4-bit on one card: 334)"},
         {"file": "docs/install.md", "text": "about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter"},
         {"file": "docs/install.md", "text": "the installer wants 59 GiB free for the first 1-card copy and 51 GiB more for each further one"},
         {"file": "scripts/install.sh", "text": "W8_ONE_CARD_EXPERTS_GIB=30"},

@@ -215,7 +215,7 @@ def section2(lib, entries):
     fit = lib.evaluate_fit(e8, hw, None)
     check("1x B70 / 64 GiB / int8 -> fits-slower at tp 1",
           fit["status"] == "fits-slower" and fit["recommended_tp"] == 1, str(fit))
-    check("  ...names the measured 142 tok/s", any("142 tok/s" in n for n in fit["notes"]), str(fit["notes"]))
+    check("  ...names the measured 152 tok/s", any("152 tok/s" in n for n in fit["notes"]), str(fit["notes"]))
     hw = hw_env(lib, s2, m2, ram=32, disk=500)
     fit = lib.evaluate_fit(e8, hw, None)
     check("2x B70 / 32 GiB / int8 -> fits at tp 2 (29 GiB)",

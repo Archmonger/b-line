@@ -97,10 +97,10 @@ Same harness and windows as the table above (8 held-out chat windows, 5,464 posi
 | KV pool, prompt-read switches off | 3.96M tokens (measured) | ~2.27M tokens (estimate) |
 | Baked folder on disk | ~57 GiB | ~86 GiB |
 
-**One card works, slower**: the int8 experts alone take 30.1 GiB of the B70's 31.3 GiB, so on one card 4,643 of the
+**One card works, slower**: the int8 experts alone take 30.1 GiB of the B70's 31.3 GiB, so on one card 4,638 of the
 10,240 stay on it (2,780 more are lent into free KV pages) and the rest are read from host RAM over PCIe. The engine
-needs `XEN_W8_ONE_CARD=1` for that (`serve-1card.sh` sets it for an 8-bit model): measured 142 tok/s for 1 user and
-183 tok/s together for 4 users on one B70 (16 users not measured), against 364 on two cards and 334 for the int4 bake
+needs `XEN_W8_ONE_CARD=1` for that (`serve-1card.sh` sets it for an 8-bit model): measured 10 Dec 2026 (rc7.1) 152 tok/s for 1 user,
+186 tok/s together for 4 users and 171 for 16 users on one B70 (5 Dec: 142 and 183), against 364 on two cards and 334 for the int4 bake
 on one card. Host RAM: about 30 GB of experts + the 21 GB table. Two 24 GB cards (B60) are not measured.
 
 ### Expected speed, two cards (estimate)
@@ -172,6 +172,6 @@ above; compare the two columns with each other.
 5. Answers (temperature 0.6, effort `xhigh`, thinking budget 6,144, 0 errors): question bank 253 / 315 (int4 253),
    coding set 86 / 108 (int4 87). The same within run-to-run noise: closer to BF16 on the numbers, not measurably better
    on these tests.
-6. One card, tried with `XEN_W8_ONE_CARD=1`: 4,643 of the 10,240 experts fit on the card, 1 user 142 tok/s, 4 users together 183 tok/s (`XEN_Q38_TP=1 XEN_W8_ONE_CARD=1 XEN_RESERVE=1.6 XEN_PREFILL_CHUNK=4096`, which `serve-1card.sh` sets). Supported; two cards are faster (364).
+6. One card, tried with `XEN_W8_ONE_CARD=1`: 4,638 of the 10,240 experts fit on the card, 1 user 152 tok/s, 4 users together 186 tok/s, 16 users together 171 tok/s (measured 10 Dec 2026 on rc7.1; 5 Dec: 142 / 183; `XEN_Q38_TP=1 XEN_W8_ONE_CARD=1 XEN_RESERVE=1.6 XEN_PREFILL_CHUNK=4096`, which `serve-1card.sh` sets). Supported; two cards are faster (364).
 
 Raw logs: not published.
