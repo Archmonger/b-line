@@ -415,7 +415,10 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
     if (!run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
       if (perr.find("deadline") != std::string::npos)
         return err = "probing the image took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s", false;
-      return err = "the image could not be probed" + (ptail.empty() ? std::string() : ": " + last_line(ptail)), false;
+      // the reason: the child's stderr tail, or — when no child ever ran — the spawn failure itself, as the decode
+      // phase carries run()'s error through
+      const std::string reason = ptail.empty() ? perr : last_line(ptail);
+      return err = "the image could not be probed" + (reason.empty() ? std::string() : ": " + reason), false;
     }
     json::Value v;
     if (!pok || !json::parse(text, v)) return err = "the image could not be probed: the stream is unreadable", false;

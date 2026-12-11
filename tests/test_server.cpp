@@ -3981,6 +3981,22 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t pad = -1;
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
+  // The two gates the /v1/models declaration and the merged 400 message read: video_on() (what the entry declares)
+  // and decode_image_aux (the ffmpeg fallback: aux_fails refuses with aux_err; off = no ffmpeg on this server,
+  // false with no reason, and the native decoder's message stands).
+  bool video = true;
+  bool aux_fails = false;
+  std::string aux_err;
+  bool video_on(std::string &why) const override {
+    why = video ? std::string() : "video input is off on this server";
+    return video;
+  }
+  bool decode_image_aux(const std::string &bytes, xenithium::util::Image &out, std::string &err) override {
+    (void)bytes, (void)out;
+    if (!aux_fails) return false;
+    err = aux_err;
+    return false;
+  }
   bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
     (void)owner;
     if (img.w > 4000) {
@@ -5148,9 +5164,8 @@ void test_server(const std::string &tokdir) {
              "server: /v1/models/<id> carries the same build, drafter, cards, machine and launch as the list");
     }
     {
-      // The declaration follows the media gate: the hook is what image_url and video_url parts pass, so a server
-      // started with one reports all three input modalities — what litellm and the DSH video adapter read to decide
-      // whether media may be routed here.
+      // The declaration follows the media gate: the hook is what image_url parts pass, so a server started with one
+      // reports image too — what litellm and the DSH video adapter read to decide whether media may be routed here.
       FakeMedia media;
       core::StubEngine stub2(sc);
       Running rv;
@@ -5161,7 +5176,57 @@ void test_server(const std::string &tokdir) {
       const json::Value *march = (md && md->arr.size() == 1) ? md->arr[0].get_object("architecture") : nullptr;
       const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
       expect(mims && mims->arr.size() == 3 && mims->arr[0].str == "text" && mims->arr[1].str == "image" && mims->arr[2].str == "video",
-             "server: /v1/models declares text, image and video input with the media hook");
+             "server: /v1/models declares text, image and video input with the media hook (video on: its ffmpeg was found)");
+    }
+    {
+      // video joins the declaration only when the hook takes video_url parts: a server whose ffmpeg was not found
+      // at startup refuses video with a 400, so its entry declares text and image only.
+      FakeMedia media;
+      media.video = false;
+      core::StubEngine stub2(sc);
+      Running rv;
+      start_server(rv, stub2, tok, chat.get(), 0, {}, 2, &media, 0, nullptr);
+      json::Value mm;
+      json::parse(xenithium::http::request("GET", rv.base + "/v1/models", "", 10).body, mm);
+      const json::Value *md = mm.get_array("data");
+      const json::Value *march = (md && md->arr.size() == 1) ? md->arr[0].get_object("architecture") : nullptr;
+      const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
+      expect(mims && mims->arr.size() == 2 && mims->arr[0].str == "text" && mims->arr[1].str == "image",
+             "server: /v1/models declares text and image, not video, when the hook has no ffmpeg (video parts are refused there)");
+    }
+    {
+      // The merged 400 when both decoders refuse: the native decoder's "PNG and JPEG are accepted" would understate
+      // what the server takes once the ffmpeg fallback ran and refused too — the opening names what it really takes
+      // and the parenthetical the fallback's reason. Without a fallback (no ffmpeg: the hook answers false with no
+      // reason) the native message stands.
+      const std::string gif = "data:image/gif;base64," + xenithium::util::base64_encode(std::string("GIF89a\x01\x02\x03\x04"));
+      const std::string req =
+          "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + gif + "\"}}]}],\"max_tokens\":4}";
+      FakeMedia media;
+      media.aux_fails = true;
+      media.aux_err = "the image cannot be decoded: fake ffprobe said no";
+      core::StubEngine stub2(sc);
+      Running rv;
+      start_server(rv, stub2, tok, chat.get(), 0, {}, 2, &media, 0, nullptr);
+      int st = 0;
+      const auto v = post(rv.base + "/v1/chat/completions", req, &st);
+      const json::Value *e = v.get("error");
+      const std::string *msg = e ? e->get_string("message") : nullptr;
+      expect(st == 400 && msg &&
+                 *msg == "image 1: unsupported image format (PNG / JPEG natively, any format ffmpeg reads elsewhere) (the image cannot be decoded: fake ffprobe said no)",
+             "server: both decoders refuse -> the 400 says what the server takes and names the fallback's reason (" + std::to_string(st) +
+                 (msg ? ": " + *msg : std::string()) + ")");
+      FakeMedia media2;  // no ffmpeg on this server: the hook has no reason to give
+      core::StubEngine stub3(sc);
+      Running rv2;
+      start_server(rv2, stub3, tok, chat.get(), 0, {}, 2, &media2, 0, nullptr);
+      int st2 = 0;
+      const auto v2 = post(rv2.base + "/v1/chat/completions", req, &st2);
+      const json::Value *e2 = v2.get("error");
+      const std::string *msg2 = e2 ? e2->get_string("message") : nullptr;
+      expect(st2 == 400 && msg2 && *msg2 == "image 1: unsupported image format (PNG and JPEG are accepted)",
+             "server: without the ffmpeg fallback the 400 keeps the native decoder's message (" + std::to_string(st2) +
+                 (msg2 ? ": " + *msg2 : std::string()) + ")");
     }
     {
       std::istringstream good("MemFree: 1 kB\nMemTotal:       48234496 kB\n"), bad("MemTotal: lots\n"), huge("MemTotal: 99999999999999999999999 kB\n"),

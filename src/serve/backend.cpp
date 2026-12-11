@@ -231,7 +231,7 @@ class VisionHook final : public server::MediaHook {
     if (o.vision_ffmpeg.empty()) why_ = "video input is off on this server (--vision-ffmpeg is empty)";
     else if (util::find_video_tools(o.vision_ffmpeg, tools_, why_)) video_ = true;
   }
-  bool video_on(std::string &why) const {
+  bool video_on(std::string &why) const override {
     why = why_;
     return video_;
   }

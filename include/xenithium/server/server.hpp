@@ -77,6 +77,12 @@ class MediaHook {
     err = "video input is not supported by this server";
     return false;
   }
+  // Whether video_url parts are taken (ffmpeg resolved at startup, video enabled). GET /v1/models declares video
+  // from this: a hook without video answers false, and its entry declares text and image only.
+  virtual bool video_on(std::string &why) const {
+    why = "video input is not supported by this server";
+    return false;
+  }
   virtual int32_t video_token() const { return -1; }
   virtual int32_t vision_start() const { return -1; }
   virtual int32_t vision_end() const { return -1; }

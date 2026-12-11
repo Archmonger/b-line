@@ -1073,9 +1073,12 @@ struct Server::Impl final : core::EventSink {
     // What the wire takes per part, for the clients that route media here (litellm normalizes it into its model info,
     // the DSH video adapter reads architecture.input_modalities to decide what may be sent): the media hook is the
     // gate the request path enforces for image and video parts — without it both are refused with a 400, so the
-    // server is text only.
+    // server is text only. video joins only when the hook takes video_url parts (ffmpeg resolved at startup, video
+    // enabled — the gate add_video itself enforces), so a server whose ffmpeg was not found declares text and image.
     s += ",\"architecture\":{\"input_modalities\":[";
-    s += cfg.media ? "\"text\",\"image\",\"video\"" : "\"text\"";
+    s += cfg.media ? "\"text\",\"image\"" : "\"text\"";
+    std::string vwhy;
+    if (cfg.media && cfg.media->video_on(vwhy)) s += ",\"video\"";
     s += "]}";
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
@@ -1624,8 +1627,15 @@ struct Server::Impl final : core::EventSink {
           if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr)) {
             // a format the native decoders do not read (WebP, GIF, BMP, ...): the media hook's ffmpeg gets it
             std::string aerr;
-            if (!cfg.media->decode_image_aux(bytes, im, aerr))
-              return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr + (aerr.empty() ? std::string() : " (" + aerr + ")"), "BadRequestError", "messages"});
+            if (!cfg.media->decode_image_aux(bytes, im, aerr)) {
+              // both refused. When the fallback ran and refused the bytes (a corrupt WebP, an image past the cap),
+              // the native decoder's "PNG and JPEG are accepted" understates what this server takes: the opening is
+              // the boot line's wording and the parenthetical names the fallback's real reason. A hook without
+              // ffmpeg answers false with no reason — there the native message stands, it is accurate.
+              std::string opening = ierr;
+              if (ierr == util::kFormatRejectMsg && !aerr.empty()) opening = "unsupported image format (PNG / JPEG natively, any format ffmpeg reads elsewhere)";
+              return send_error({400, "image " + std::to_string(k + 1) + ": " + opening + (aerr.empty() ? std::string() : " (" + aerr + ")"), "BadRequestError", "messages"});
+            }
           }
           server::MediaHook::Tokens t;
           int status = 400;

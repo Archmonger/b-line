@@ -1082,7 +1082,7 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Note: the shipped models give the same prompts either way."},
       {"XEN_VISION",
-       "qwen38 and the 27B: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or `input_image` parts.\n"
+       "qwen38 and the 27B: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or `input_image` parts; other formats ffmpeg reads (WebP, GIF, BMP, TIFF, ...) go through the same ffmpeg when one is installed (XEN_VISION_FFMPEG).\n"
        "\n"
        "`on`  load the model's image encoder\n"
        "`off`  text only: image parts are refused\n"
@@ -1117,7 +1117,7 @@ const char *brief_of(std::string_view key) {
       {"XEN_MEDIA_TIMEOUT",
        "Seconds one image download may take: connect, redirects and body. A slower link gets HTTP 400."},
       {"XEN_VISION_FFMPEG",
-       "With image input on: requests may also include videos (`video_url` parts: mp4, webm, mov, ... as `data:` or http(s) URLs). This ffmpeg program decodes them.\n"
+       "With image input on: requests may also include videos (`video_url` parts: mp4, webm, mov, ... as `data:` or http(s) URLs). This ffmpeg program decodes them, and images in formats the native decoders do not read (WebP, GIF, BMP, ...).\n"
        "\n"
        "`ffmpeg`  the one on PATH, else the first of /usr/bin, /usr/local/bin, /opt/ffmpeg/bin, /snap/bin, ~/bin, ~/.local/bin, ~/.hermes/tools/*/bin\n"
        "`empty`  videos are refused; so is a program that is not found (the log says why)\n"
