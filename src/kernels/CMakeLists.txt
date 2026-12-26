@@ -34,7 +34,7 @@ xenithium_kernel_family(drafter
           dspine2/entry_conv_esimd.cpp dspine2/clsm_qsa_esimd.cpp dspine2/clsm_gdn_esimd.cpp
           dspine2/sdcb_esimd.cpp dspine2/tail_esimd.cpp)
 xenithium_kernel_family(comm
-  SOURCES wire.cpp)
+  SOURCES wire.cpp l2_ahead.cpp)
 xenithium_kernel_family(encoder
   SOURCES vit.cpp
   XL      vit_onednn.cpp
