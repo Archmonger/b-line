@@ -18,6 +18,15 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+### B-Line `v1.5.10` — B-Line Ops Console Web UI (`5`-Tab Layout, Arc-Native Telemetry, Scalable Multi-Copy Fleet, Hardware-Fit Models, Visual Benchmarks & Sandboxed Chat Live Preview) (26 Dec 2026)
+
+- **Self-Contained B-Line Ops Console Web UI (`scripts/ui/*`, `scripts/bline-ui.py`, `scripts/bline_ui_lib.py`):**
+  - **Clean `5`-Tab Ops Console Shell + Top Status Bar:** Streamlined `Chat · Models · Monitor · Benchmark · Connect` navigation (preserving legacy `#status`/`#metrics`/`#setup` routes & DOM IDs), dark primary Arc theme with Light mode toggle preserved, `Clean | Pro` density switch, live health pill, active model & decode `tok/s`, `Stop`, and `Lock`.
+  - **Monitor Tab — Arc-Native Telemetry, Scalable Fleet (`1–12+` Copies) & Per-Card GPU Hardware:** Dedicated 4-column above-the-fold Arc Telemetry hero (`DBlaze / DFly`, `Expert Cache Hit`, `KV Prefix Hit`, `RAM / NVMe Spill`) with `Expand Live History` 4-sparkline pure-SVG drawer; scalable Fleet Copies view with status summary, filter pills (`All | Healthy | Pressure | Down`), sort (`Name | Decode tok/s | Queue | Status`), color-coded left status edges, auto-Table above `4` copies (`Cards | Table` toggle), and clickable inline detail rows; per-card GPU Hardware grid (temp, power/cap, clock/busy %, fan, `P2P`, VRAM/thermal bars).
+  - **Models, Benchmark & Connect Tabs + Footer Links:** Hardware-aware `Models` fit badges (`Fits your cards` / `Hybrid VRAM+RAM` / `Needs more VRAM`), tighter `Clean`-mode cards with `Details` toggle, and direct Hugging Face link; pure-SVG `Benchmark` decode/prefill comparison charts + 1-click `Copy X Post`; prominent `Connect` Copy-Paste Client Settings Card (file path only, never raw keys) + subtle static community links (`GitHub · Hugging Face · X (@nxtlvltech) · Sponsor`).
+  - **Upgraded `Chat`:** Collapsible Pro Inspector, XSS-safe `<think>` splitting, `Fork` conversation branching, and optional side-by-side Live Preview pane (`<iframe sandbox="" referrerpolicy="no-referrer">` + `script-src 'none'`, thin vertical minimize rail, clean `Close` & `Lock` reset).
+- **Verification Gate:** `node --check` `5/5`, `py_compile` `2/2`, `928` UI/agent/doc tests (`test-ui` `538`, `test-agent-web` `306`, `test-ui-phase1/2/3` `45`, `test-docs` `39`) + `1,367` catalog assertions PASS, `0` unsafe DOM sinks, Playwright `sandbox=""` script-blocking & `0` overflow verified across desktop (`1440×900`) and mobile (`390×844`).
+
 ### B-Line `v1.5.9` — Automatic `Hy4.1-Flash` Engram `92,620` Self-Fix (`#148`), `P5-D` Shared-KV Verify, `+33.1%` Opt-In Muse Decode (`#131–#134`), `+23%` Muse Prefill (`#135`) & Shared `1M` KV Pool (`#147`) (26 Dec 2026)
 
 - **Automatic `Hy4.1-Flash` Engram `92,620` Self-Fix (`src/arch/hy41/engram.cpp`, fixes `#148`) + `P5-D` Long-Context Shared-KV Verify (`0` Weight Re-Downloads, `141/141` Host `ctest` PASS, `FAULT_DELTA = 0`):**
