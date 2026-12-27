@@ -3,8 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cerrno>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
@@ -12,6 +17,7 @@
 
 #include "xenithium/arch/hy41/engram.hpp"
 #include "xenithium/arch/hy41/host_ops.hpp"
+#include "xenithium/rt/dyn_expert_cache.hpp"  // rt::read_mem_available_bytes (the worker pool's RAM cap)
 
 namespace xenithium::arch::hy41 {
 
@@ -488,7 +494,8 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
   }
 
   out.layers.resize(static_cast<size_t>(cfg.layers));
-  for (int lid = 0; lid < cfg.layers; ++lid) {
+  std::mutex stats_mu;
+  auto load_layer = [&](int lid) {
     LayerWeights &lw = out.layers[static_cast<size_t>(lid)];
     const std::string p = "model.layers." + std::to_string(lid);
 
@@ -686,6 +693,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                                (hot_ranker->layer_total(moe_lid) > 0ull);
       if (ep_balanced) {
         ep_perm = hot_ranker->build_balanced_ep_perm(moe_lid, tp);
+        std::lock_guard<std::mutex> lk(stats_mu);
         ep_skew_before_sum += hot_ranker->ep_max_to_mean_skew(moe_lid, tp, nullptr);
         ep_skew_after_sum += hot_ranker->ep_max_to_mean_skew(moe_lid, tp, &ep_perm);
         ep_balance_cnt += 1;
@@ -826,7 +834,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
               static_cast<int>(place.slot_to_global.size()) != e_local) {
             throw std::runtime_error("hy41: hot_ranker placement size mismatch");
           }
-          hit_rate_sum += hot_ranker->hot_hit_rate(moe_lid, place);
+          const double hr = hot_ranker->hot_hit_rate(moe_lid, place);
+          {  // (the same lock as the EP-balance counters: layers load on several threads)
+            std::lock_guard<std::mutex> lk(stats_mu);
+            hit_rate_sum += hr;
+          }
         } else {
           // Under EP-balanced permutation, rank local experts by their mapped checkpoint route frequency.
           place.e_begin = er.begin;
@@ -849,11 +861,19 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
             tot_c += c;
             if (s < hot_e) hot_c += c;
           }
-          hit_rate_sum += (tot_c > 0ull) ? (static_cast<double>(hot_c) / static_cast<double>(tot_c)) : 1.0;
+          const double hr = (tot_c > 0ull) ? (static_cast<double>(hot_c) / static_cast<double>(tot_c)) : 1.0;
+          {  // (the same lock as the EP-balance counters: layers load on several threads)
+            std::lock_guard<std::mutex> lk(stats_mu);
+            hit_rate_sum += hr;
+          }
         }
         lw.local_to_slot = place.local_global_to_slot;
         out.used_hot_ranker = true;
-        hit_rate_cnt += 1;
+        {
+          // (the same lock as the EP-balance counters: layers load on several threads)
+          std::lock_guard<std::mutex> lk(stats_mu);
+          hit_rate_cnt += 1;
+        }
       } else {
         lw.local_to_slot.resize(static_cast<size_t>(e_local));
         place.slot_to_global.resize(static_cast<size_t>(e_local));
@@ -974,7 +994,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
               }
             }
           }
-          continue;
+          return;
         }
         if (hot_e > 0) {
           std::vector<int32_t> hot_ids(static_cast<size_t>(hot_e));
@@ -1046,7 +1066,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
             std::memcpy(lw.dn_scale_host, cold_exp.dn_int4_scale.data(), cold_exp.dn_int4_scale.size() * 2);
           }
         }
-        continue;
+        return;
       }
 
       // Load this rank's contiguous expert slice [er.begin .. er.begin + e_local) sequentially,
@@ -1203,7 +1223,45 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         }
       }
     }
-  }
+  };
+  // Layers are independent, so a card loads up to 4 at once: reads overlap, and unpacking and quantizing use several
+  // cores. Allocations and uploads stay one at a time per card. A worker holds about 1 GiB of host RAM, so there is
+  // only one when experts stay in host RAM.
+  //
+  // The core count is not a memory budget: the per-layer buffers of load_layer overlap across workers, and the
+  // int4_xmx repack holds the raw and the repacked copy of the experts at once (twice the footprint). So the pool is
+  // also capped by MemAvailable, which keeps a 32-64 GB host from OOMing on 4 concurrent layers.
+  const int workers = [&]() {
+    if (cold_e > 0) return 1;  // experts stay in host RAM: one layer at a time
+    int w = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / (3 * tp), 1, 4);
+    const uint64_t avail = rt::read_mem_available_bytes();
+    if (avail > 0) {  // (0 = /proc/meminfo unreadable: leave the core-count choice alone)
+      if (avail < (uint64_t{24} << 30)) w = 1;
+      else if (avail < (uint64_t{48} << 30)) w = std::min(w, 2);
+    }
+    if (const char *v = std::getenv("XEN_HY41_LOAD_WORKERS"); v && *v) {  // operator override, 1..4
+      const int o = std::atoi(v);
+      if (o >= 1) w = std::min(o, 4);
+    }
+    return w;
+  }();
+  std::atomic<int> next_lid{0};
+  std::exception_ptr err;
+  auto work = [&]() {
+    ScopedTlsFdCache fds(active_fds);
+    try {
+      for (int lid; (lid = next_lid.fetch_add(1)) < cfg.layers;) load_layer(lid);
+    } catch (...) {
+      next_lid.store(cfg.layers);
+      std::lock_guard<std::mutex> lk(stats_mu);
+      if (!err) err = std::current_exception();
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int i = 1; i < workers; ++i) pool.emplace_back(work);
+  work();
+  for (auto &t : pool) t.join();
+  if (err) std::rethrow_exception(err);
   if (hit_rate_cnt > 0) out.avg_hot_hit_rate = hit_rate_sum / static_cast<double>(hit_rate_cnt);
   if (ep_balance_cnt > 0) {
     out.ep_skew_before = ep_skew_before_sum / static_cast<double>(ep_balance_cnt);
