@@ -233,7 +233,7 @@ cmake --build build --target bline-server xenithium-muse-engine xenithium-test-c
 
 ```bash
 git clone https://github.com/nxtlvlyt/b-line && cd b-line
-docker pull ghcr.io/nxtlvlyt/b-line:v1.5.8     # or ghcr.io/nxtlvlyt/b-line:latest (compose.yaml default)
+docker pull ghcr.io/nxtlvlyt/b-line:v1.5.9     # or ghcr.io/nxtlvlyt/b-line:latest (compose.yaml default)
 scripts/bline-ctl.sh setup                      # guided interview writes server.env.wizard & launches cleanly
 ```
 ---
