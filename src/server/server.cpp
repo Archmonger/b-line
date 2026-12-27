@@ -398,6 +398,7 @@ struct Server::Impl final : core::EventSink {
     std::string pending_lp;  // streaming: logprob entries not yet attached to an output_text delta
     // The last time a chunk went to the client (a stream's head, a delta): a long silence gets an SSE comment.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point t_submit = last_write;  // progress_chunk's time_ms
   };
 
   // A generation request between the loop and a prepare thread: the body in,
@@ -411,6 +412,7 @@ struct Server::Impl final : core::EventSink {
     double prep_s = 0;
     int n = 1;
     bool stream = false, include_usage = false;
+    bool return_progress = false;  // prompt_progress chunks while the prompt is read (chat streams)
     std::vector<int32_t> prompt;
     std::string prompt_text;
     bool thinking = false, tools_on = false, no_tool_parse = false, parallel_calls = true;
@@ -458,6 +460,7 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<uint64_t, std::pair<Gen*, size_t>> slots;  // engine id -> group, choice
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
+  std::atomic<uint64_t> progress_requests{0};  // chat streams with return_progress
 
   // WSL2 idle keep-alive (Config::idle_touch_ms) and the garbage-reply guard (util/wsl.hpp). Loop thread only, but for
   // the counters /metrics reads.
@@ -1425,6 +1428,9 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:request_slots", "gauge", "Requests the engine runs at once (0 = unlimited).", st.slots);
     metric("xenithium:requests_rejected_total", "counter", "Requests refused with 429 because the queue was full.",
            static_cast<double>(rejected.load(std::memory_order_relaxed)));
+    // (a client can also read from its presence that this server knows return_progress)
+    metric("xenithium:prompt_progress_requests_total", "counter", "Chat streams that asked for their prompt's progress (return_progress).",
+           static_cast<double>(progress_requests.load(std::memory_order_relaxed)));
     metric("xenithium:garbage_replies_total", "counter", "Replies with one punctuation token 32 times in a row (memory that came back wrong; docs/wsl.md).",
            static_cast<double>(garbage_replies.load(std::memory_order_relaxed)));
     if (cfg.idle_touch_ms > 0) {  // the WSL2 idle keep-alive
@@ -1710,6 +1716,7 @@ struct Server::Impl final : core::EventSink {
     if (const Value* so = r.get_object("stream_options")) {
       if (!read_bool(*so, "include_usage", include_usage, err)) return send_error(err);
     }
+    if (chat && stream && !p.responses && !p.messages && !read_bool(r, "return_progress", p.return_progress, err)) return send_error(err);
 
     // Structured output: the grammar is compiled once per schema and shared between
     // requests; each choice gets its own walk through it.
@@ -2255,13 +2262,37 @@ struct Server::Impl final : core::EventSink {
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;
-      const core::SamplingParams& csp = sp;
+      core::SamplingParams csp = sp;
+      csp.report_progress = p.return_progress && i == 0;  // one prompt, one progress: the first choice's
       slots.emplace(ch->engine_id, std::make_pair(gp, static_cast<size_t>(i)));
       const uint64_t id = ch->engine_id;
       gp->choices.push_back(std::move(ch));
       engine.submit(id, prompt, csp);
     }
     gp->remaining = gp->choices.size();
+    if (p.return_progress) progress_requests.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // `return_progress` (llama.cpp's field and chunk): how much of this request's prompt is read. processed includes cache;
+  // time_ms counts from when the request went to the engine. Nothing once a choice has output (n > 1: a later choice that
+  // continues from the prefix cache can start before the first).
+  void progress_chunk(Gen& g, const core::Event& ev) {
+    Conn* c = g.conn;
+    if (!c || std::any_of(g.choices.begin(), g.choices.end(), [](const auto& ch) { return ch->completion_tokens > 0; })) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::string sse = g.chunk_head.substr(0, g.chunk_head.size() - std::strlen("[{\"index\":"));
+    sse += "[],\"prompt_progress\":{\"total\":";
+    append_int(sse, g.prompt_tokens);
+    sse += ",\"cache\":";
+    append_int(sse, ev.prompt_cached);
+    sse += ",\"processed\":";
+    append_int(sse, ev.prompt_done);
+    sse += ",\"time_ms\":";
+    append_int(sse, std::chrono::duration_cast<std::chrono::milliseconds>(now - g.t_submit).count());
+    sse += "}}\n\n";
+    http::write_chunk(c->out, sse);
+    g.last_write = now;
+    mark_dirty(c);
   }
 
   // ---- streaming pieces (per choice)
@@ -2740,6 +2771,10 @@ struct Server::Impl final : core::EventSink {
       return;
     }
 
+    if (ev.prompt_done >= 0) {
+      progress_chunk(g, ev);
+      return;
+    }
     if (ev.cached_tokens >= 0) ch.cached_tokens = ev.cached_tokens;
     if (g.prompt_lp >= 0 && g.prompt_lp_json.empty() && !ev.prompt_logprobs.empty())
       g.prompt_lp_json = prompt_lp_list(g.prompt_ids, ev.prompt_logprobs, ch.token_ids);

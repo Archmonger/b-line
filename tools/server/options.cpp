@@ -137,7 +137,7 @@
 // --wsl-keepalive-s S [-1] after S seconds without a request the server sends itself a 1-token greedy request and
 //   compares its answer with the first one (a loud warning when it changes: the card's memory came back wrong after a
 //   Windows page-out); -1 = 30 in WSL2 mode, off elsewhere; 0 = off (XEN_WSL_KEEPALIVE_S)
-// --stub-step-ms MS [2] --stub-tokens-per-step N [1] (stub only)
+// --stub-step-ms MS [2] --stub-tokens-per-step N [1] --stub-prefill-step N [0: the whole prompt in one step] (stub only)
 //
 // The dense Qwen3.8-27B (arch qwen35) serves --slots sequences with its checkpoint's own MTP layer:
 // --drafter 0|1 [1] (MTP-3 speculative steps), --draft-vocab K [98304] (the drafter's lm_head rows: token ids [0, K) +
@@ -326,6 +326,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--report-launch", "", [&o](const std::string &) { o.report_launch = true; }},
       {"--stub-step-ms", "MS", f64(o.stub_step_ms)},
       {"--stub-tokens-per-step", "N", i32(o.stub_tokens_per_step)},
+      {"--stub-prefill-step", "N", i32(o.stub_prefill_step)},
       // sequences, KV, cards
       {"--slots", "N", i32(o.slots)},
       {"--context", "N", i64(o.context)},

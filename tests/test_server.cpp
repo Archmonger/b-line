@@ -1881,6 +1881,102 @@ void test_early_events() {
   }
 }
 
+// SamplingParams::report_progress: a request that asks gets its own prompt's position while others read and decode beside it,
+// from its cached tokens up, never after its first token; asking changes no output, and nobody else gets a report.
+void test_prompt_progress() {
+  struct Sink final : core::EventSink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<uint64_t, std::vector<int32_t>> toks;
+    std::map<uint64_t, std::vector<std::pair<int32_t, int32_t>>> at;  // (prompt_done, prompt_cached)
+    std::map<uint64_t, int32_t> cached;
+    size_t finished = 0;
+    int late = 0, mixed = 0, beside = 0;  // after the first token / with tokens or a finish / while another request decodes
+    std::set<uint64_t> decoding;
+    void on_events(const core::Event *e, size_t n) override {
+      std::lock_guard<std::mutex> lk(mu);
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t id = e[i].id;
+        if (e[i].prompt_done >= 0) {
+          at[id].push_back({e[i].prompt_done, e[i].prompt_cached});
+          late += !toks[id].empty();
+          mixed += e[i].n > 0 || e[i].finish != core::Finish::none || e[i].cached_tokens >= 0;
+          beside += !decoding.empty();
+          continue;
+        }
+        if (e[i].cached_tokens >= 0) cached[id] = e[i].cached_tokens;
+        toks[id].insert(toks[id].end(), e[i].tokens, e[i].tokens + e[i].n);
+        decoding.insert(id);
+        if (e[i].finish != core::Finish::none) decoding.erase(id), ++finished;
+      }
+      cv.notify_all();
+    }
+    bool wait(size_t n) {
+      std::unique_lock<std::mutex> lk(mu);
+      return cv.wait_for(lk, std::chrono::seconds(30), [&] { return finished >= n; });
+    }
+  };
+  const int N = 6;
+  const int lens[N] = {200, 40, 17, 300, 9, 120};
+  for (const int depth : {0, 3}) {
+    for (const bool pool : {false, true}) {
+      const std::string tag = std::string("prompt progress (") + (depth ? "drafter" : "plain") + (pool ? ", tight pool): " : "): ");
+      auto run = [&](Sink &c, bool ask, uint64_t &preemptions) {
+        FakeModel fm(pool ? 3 : 4, 1024, 16, kVocab);  // 4: the slot request 4 continues from is still there when it comes
+        fm.depth = depth;
+        fm.snap_cap = pool ? 0 : 64;
+        fm.pool_pages = pool ? 70 : 0;
+        core::BatchConfig bc;
+        bc.eos_ids = {0};
+        bc.log_interval_s = 0;
+        bc.prefix_cache = !pool;
+        bc.prefix_min_tokens = 16;
+        bc.prefix_mark_min = 16;
+        core::BatchEngine e(fm, bc);
+        e.start(&c);
+        auto submit = [&](uint64_t id, std::vector<int32_t> prompt, bool report, int max_tokens) {
+          core::SamplingParams p;
+          p.temperature = 0;
+          p.ignore_eos = true;
+          p.max_tokens = max_tokens;
+          p.report_progress = report;
+          e.submit(id, std::move(prompt), p);
+        };
+        submit(100, prompt_of(3, 100), false, 4);  // request 4 starts with this prompt
+        bool ok = c.wait(1);
+        for (int i = 0; i < N; ++i) submit(static_cast<uint64_t>(i + 1), prompt_of(i, lens[i]), ask && i != 1, 60 + 20 * i);
+        ok &= c.wait(1 + N);
+        e.stop();
+        preemptions = e.stats().preemptions;
+        return ok && fm.errors == 0;
+      };
+      Sink off, on;
+      uint64_t p0 = 0, p1 = 0;
+      const bool ok0 = run(off, false, p0), ok1 = run(on, true, p1);
+      expect(ok0 && ok1 && on.toks == off.toks, tag + "asking changes no output");
+      expect(off.at.empty() && on.at.count(2) == 0 && on.at.count(100) == 0, tag + "only requests that asked get reports");
+      expect(on.late == 0 && on.mixed == 0, tag + "a report is an event of its own, before the first token");
+      expect(on.beside > 0, tag + std::to_string(on.beside) + " reports while another request decoded");
+      if (pool) {
+        expect(p1 > 0, tag + "the pool preempted running requests (" + std::to_string(p1) + ")");
+        continue;
+      }
+      bool own = true;
+      for (int i = 0; i < N; ++i) {
+        if (i == 1) continue;
+        const auto &a = on.at[static_cast<uint64_t>(i + 1)];
+        const int32_t cached = on.cached[static_cast<uint64_t>(i + 1)];
+        own &= !a.empty() && a.front().first == cached;  // the first: it got its slot
+        for (size_t k = 0; k < a.size(); ++k)
+          own &= a[k].second == cached && a[k].first < lens[i] && (k == 0 || (a[k].first > a[k - 1].first && a[k].first <= a[k - 1].first + 16));
+        own &= !a.empty() && lens[i] - a.back().first <= 16;  // the last: one call before its end
+      }
+      expect(own, tag + "each from its own cached tokens to its last prefill call, one report per call");
+      expect(on.cached[4] > 0, tag + "one of them continued from the prefix cache (" + std::to_string(on.cached[4]) + " tokens)");
+    }
+  }
+}
+
 // A request whose prompt completes while another decodes joins the step of the same iteration:
 // between its first token and the event of its first step the model ran exactly one step.
 void test_join_step() {
@@ -5582,6 +5678,99 @@ void test_cached_usage(const std::string &tokdir) {
   }
 }
 
+// `return_progress` (llama.cpp's field): prompt_progress chunks in the request's own stream, several requests at once
+void test_return_progress(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("The answer is 4.");
+  sc.step_ms = 2;
+  sc.slots = 4;
+  sc.prefix_cache = true;
+  sc.prefill_step = 5;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  auto body = [](int words, const std::string &rest) {
+    std::string text;
+    for (int i = 0; i < words; ++i) text += "word" + std::to_string(i * words) + " ";
+    return "{\"messages\":[{\"role\":\"user\",\"content\":\"" + text + "\"}],\"max_tokens\":6,\"temperature\":0" + rest + "}";
+  };
+  const std::string on = ",\"stream\":true,\"stream_options\":{\"include_usage\":true}";
+  const std::string ask = on + ",\"return_progress\":true";
+  auto num = [](const json::Value *o, const char *k) {
+    const json::Value *v = o ? o->get(k) : nullptr;
+    return v && v->is_number() ? static_cast<int>(v->num) : -1;
+  };
+  struct Got {
+    int status = 0, chunks = 0, first = -1, last = -1, total = -1, cache = -1, prompt = -1, ms = 0;
+    bool ok = true, done = false, text = false;
+  };
+  auto stream = [&](const std::string &b, const std::string &base = {}) {
+    Got g;
+    const auto res = xenithium::http::request("POST", (base.empty() ? r.base : base) + "/v1/chat/completions", b, 30);
+    g.status = res.status;
+    for (const auto &e : sse(res.body, g.done)) {
+      const json::Value *pp = e.get_object("prompt_progress"), *ch = e.get("choices");
+      if (const json::Value *u = e.get_object("usage")) g.prompt = num(u, "prompt_tokens");
+      if (!pp) {
+        if (ch && !ch->arr.empty())
+          if (const json::Value *d = ch->arr[0].get_object("delta"))
+            for (const char *k : {"content", "reasoning_content", "reasoning"})
+              if (const std::string *s = d->get_string(k); s && !s->empty()) g.text = true;
+        continue;
+      }
+      const int done = num(pp, "processed"), ms = num(pp, "time_ms");
+      g.ok &= ch && ch->arr.empty() && e.get_string("id") && e.get_string("object") && !g.text;
+      g.ok &= g.chunks == 0 ? done == num(pp, "cache") : done > g.last && num(pp, "total") == g.total && num(pp, "cache") == g.cache;
+      g.ok &= ms >= g.ms;
+      if (g.chunks++ == 0) g.first = done;
+      g.last = done, g.total = num(pp, "total"), g.cache = num(pp, "cache"), g.ms = ms;
+    }
+    return g;
+  };
+  const int words[4] = {40, 90, 15, 60};
+  Got got[4];
+  {
+    std::vector<std::thread> th;
+    for (int i = 0; i < 4; ++i) th.emplace_back([&, i] { got[i] = stream(body(words[i], i == 3 ? on : ask)); });
+    for (auto &t : th) t.join();
+  }
+  bool own = true;
+  for (int i = 0; i < 3; ++i)
+    own &= got[i].ok && got[i].done && got[i].text && got[i].chunks >= 2 && got[i].total == got[i].prompt && got[i].last < got[i].total && got[i].total - got[i].last <= 5;
+  expect(own && got[0].total != got[1].total && got[1].total != got[2].total,
+         "server: return_progress: three streams at once, each with its own prompt's progress (" + std::to_string(got[0].chunks) + ", " +
+             std::to_string(got[1].chunks) + ", " + std::to_string(got[2].chunks) + " chunks)");
+  expect(got[3].done && got[3].text && got[3].chunks == 0, "server: no prompt_progress in a stream that did not ask");
+  const Got warm = stream(body(40, ask));
+  expect(warm.ok && warm.cache == warm.total - 1 && warm.first == warm.cache && warm.total == got[0].total,
+         "server: return_progress: a cached prompt starts at its cached tokens (" + std::to_string(warm.cache) + " of " + std::to_string(warm.total) + ")");
+  const Got two = stream(body(33, ask + ",\"n\":2"));
+  expect(two.ok && two.done && two.text, "server: return_progress with n = 2: nothing after the first output of a choice that started from the cache");
+  {
+    core::StubConfig cold = sc;
+    cold.prefix_cache = false;  // both choices read the prompt, step by step together
+    core::StubEngine stub2(cold);
+    Running r2;
+    start_server(r2, stub2, tok, chat.get());
+    const Got both = stream(body(33, ask + ",\"n\":2"), r2.base);
+    expect(both.ok && both.done && both.text && both.chunks == (both.total + 4) / 5, "server: return_progress with n = 2: one progress for the one prompt (" +
+                                                                                      std::to_string(both.chunks) + " chunks for " + std::to_string(both.total) + " tokens)");
+  }
+  int st = 0;
+  post(r.base + "/v1/chat/completions", body(3, ",\"stream\":true,\"return_progress\":1"), &st);
+  expect(st == 400, "server: return_progress must be a boolean");
+  const auto plain = post(r.base + "/v1/chat/completions", body(3, ",\"return_progress\":true"), &st);
+  expect(st == 200 && plain.get("choices") && !plain.get("prompt_progress"), "server: return_progress without stream changes nothing");
+  const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 10);
+  expect(m.body.find("\nxenithium:prompt_progress_requests_total") != std::string::npos, "server: /metrics counts the requests that asked (its presence: the server can)");
+}
+
 // A prompt longer than the window with no max_tokens is a context-length error, not "max_tokens must be at least 1":
 // the default (the room left) is negative there. A sent max_tokens < 1 is still the max_tokens error.
 void test_context_error(const std::string &tokdir) {
@@ -8087,6 +8276,7 @@ int main() {
   test_verify_fetch();
   test_tree_spec();
   test_early_events();
+  test_prompt_progress();
   test_join_step();
   test_prefill_merge();
   test_prefill_merge_qwen38();
@@ -8117,6 +8307,7 @@ int main() {
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_cached_usage(dir);
+  test_return_progress(dir);
   test_prepare(dir);
   test_sse_keepalive(dir);
   std::filesystem::remove_all(dir);

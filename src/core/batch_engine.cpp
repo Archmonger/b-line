@@ -723,6 +723,16 @@ void BatchEngine::publish_early(std::vector<Event> &evs) {
   if (sink_) sink_->on_events(evs.data(), evs.size());
 }
 
+// Handed over at once and not through events_: a request with an event there sits out the decode step of the iteration.
+void BatchEngine::report_prompt(const Req &r) {
+  if (!r.params.report_progress || r.resumed || !sink_) return;  // resumed: its output has started
+  Event e;
+  e.id = r.id;
+  e.prompt_done = static_cast<int32_t>(r.prefilled);
+  e.prompt_cached = static_cast<int32_t>(r.cached);
+  sink_->on_events(&e, 1);
+}
+
 void BatchEngine::device_lps(const std::vector<const Req *> &reqs, const int32_t *toks, std::vector<TokenLogprob> &lps) {
   std::vector<int32_t> t(reqs.size(), -1);
   int top = -1;
@@ -3054,6 +3064,7 @@ void BatchEngine::loop() {
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
+      report_prompt(r);
       active_.push_back(std::move(resume_.front()));
       resume_.pop_front();
       std::lock_guard<std::mutex> lk(stats_mu_);
@@ -3202,6 +3213,7 @@ void BatchEngine::loop() {
       }
       r->t_submit = s.t_submit;
       r->t_admit = now;
+      report_prompt(*r);
       active_.push_back(std::move(r));
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.running = static_cast<uint32_t>(active_.size());
@@ -3282,6 +3294,7 @@ void BatchEngine::loop() {
           prompt_add += static_cast<uint64_t>(hi - r.prompt_counted);
           r.prompt_counted = hi;
         }
+        if (r.prefilled < r.prompt.size()) report_prompt(r);
         if (r.prefilled == r.prompt.size()) {  // the prompt's last row gives the first token
           Event e;
           e.id = r.id;

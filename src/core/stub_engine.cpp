@@ -194,6 +194,19 @@ void StubEngine::loop() {
       Req& r = it->second;
       Event e;
       e.id = it->first;
+      if (!r.prefilled && cfg_.prefill_step > 0) {
+        r.read = r.placed ? r.read + static_cast<size_t>(cfg_.prefill_step) : r.cached;
+        r.placed = true;
+        if (r.read < r.prompt_len) {
+          if (r.params.report_progress) {
+            e.prompt_done = static_cast<int32_t>(r.read);
+            e.prompt_cached = static_cast<int32_t>(r.cached);
+            events.push_back(std::move(e));
+          }
+          ++it;
+          continue;
+        }
+      }
       const int want = r.prefilled ? cfg_.tokens_per_step : 1;
       const int room = r.params.max_tokens - r.generated;
       const int n = std::min(want, room);

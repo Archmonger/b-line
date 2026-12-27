@@ -32,6 +32,16 @@ For CLI tools that read the key from an environment variable, load it from the f
 export BLINE_API_KEY="$(cat ~/.local/share/bline/api-key)"
 ```
 
+### Progress while a long prompt is read
+
+A streaming `/v1/chat/completions` request with `"return_progress": true` (llama.cpp's field) gets extra chunks until its
+first token: `"choices": []` and `"prompt_progress": {"total", "cache", "processed", "time_ms"}`. The numbers are this
+request's own prompt tokens, also when several requests run at once; `processed` includes the `cache` tokens the prefix
+cache held. The first chunk comes when the request gets its slot, then one after each prefill call but the last. `time_ms`
+counts from when the request went to the engine, so a wait for a slot is in it (llama.cpp counts from the start of prompt
+processing). A server that supports the field lists `xenithium:prompt_progress_requests_total` in `/metrics`. Engines in
+another process (`RemoteGenEngine`) send no such chunks.
+
 ---
 
 ## Quick CLI (`bline-ctl.sh connect`)

@@ -76,6 +76,8 @@ struct SamplingParams {
   // this request's reasoning-token budget: -2 = the engine-wide BatchConfig::thinking_budget, -1 = no budget for it,
   // >= 0 = that many (the server sets it per request from the effort table / the request's own thinking_token_budget).
   int32_t thinking_budget = -2;
+  // Report where the reading of the prompt is (Event::prompt_done). An engine that cannot ignores it.
+  bool report_progress = false;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -126,6 +128,10 @@ struct Event {
   // Once, on the request's first event: the prompt tokens its prefill continued from the
   // prefix cache instead of computing (0 on a cold start); -1 on every other event.
   int32_t cached_tokens = -1;
+  // Only when the request asked (SamplingParams::report_progress): an event of its own, without tokens, when the request
+  // gets its slot and after every prefill call that leaves some of its prompt unread. The prompt tokens on the model, those
+  // from the prefix cache (prompt_cached) included; -1 on every other event.
+  int32_t prompt_done = -1, prompt_cached = 0;
 };
 
 class EventSink {

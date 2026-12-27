@@ -369,6 +369,7 @@ int server_main(int argc, char **argv) {
     sc.eos_ids = eos;
     sc.step_ms = o.stub_step_ms;
     sc.tokens_per_step = o.stub_tokens_per_step;
+    sc.prefill_step = o.stub_prefill_step;
     sc.slots = o.slots;
     sc.admission = adm;
     engine = std::make_unique<core::StubEngine>(sc);

@@ -987,6 +987,7 @@ class BatchEngine final : public Engine {
   // not finish their request: a finish still goes out at the iteration's end, after retire and the stats. A prompt's
   // first token does not keep its request out of the step that follows it.
   void publish_early(std::vector<Event> &evs);
+  void report_prompt(const Req &r);  // Event::prompt_done, for a request that asked
   std::vector<float> logits_;
   std::vector<int32_t> cand_ids_;  // the step's candidate rows (StepModel:logits_cands)
   std::vector<float> cand_vals_;

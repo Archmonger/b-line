@@ -34,6 +34,8 @@ struct StubConfig {
   // A prefix cache: a request continues the longest prefix it shares with an earlier admitted prompt
   // (up to its last token), reported on its first event and counted in the prefix-cache stats
   bool prefix_cache = false;
+  // > 0: a request reads this many prompt tokens per step before its first token (0: the whole prompt in its first step)
+  int prefill_step = 0;
   AdmissionConfig admission;
 };
 
@@ -54,6 +56,8 @@ class StubEngine final : public Engine {
     SamplingParams params;
     size_t prompt_len = 0;
     size_t cached = 0;  // prompt tokens continued from the prefix cache
+    size_t read = 0;  // prompt tokens read, from its first step on (StubConfig::prefill_step)
+    bool placed = false;
     size_t pos = 0;  // into the script
     int32_t generated = 0;
     bool prefilled = false;

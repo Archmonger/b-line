@@ -24,6 +24,7 @@ struct Options {
   bool report_launch = false;  // --report-launch: GET /v1/models shows the command line and XEN_ variables (benchmarks: run this yourself)
   double stub_step_ms = 2;
   int stub_tokens_per_step = 1;
+  int stub_prefill_step = 0;
 
   // ---- sequences, KV, cards ----
   int slots = 4;
