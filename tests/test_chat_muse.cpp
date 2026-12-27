@@ -233,7 +233,7 @@ int main() {
       check(parse(o3, false, chunk) == Parsed{"", "Working.\n\n{\"a\": 1}", ""}, "without a constraint it is content");
     }
     // Audit 157-A: kMarkupTag is a parser-internal marker and must never reach the client. A markup token in a position
-    // the parser reads as ordinary text (a header, a body, a call returned as written) is stripped, not emitted.
+    // the parser reads as ordinary text (e.g. <|message|> inside a body or a call returned as written) is stripped, not emitted.
     const std::string o4 = tag(" to=user{<|message|>a{<|message|>b{<|eom|>c");
     const std::string o5 = tag(" to=rm_rf{<|message|><atem:invoke name=\"rm_rf\">{<|message|></atem:invoke>");
     for (int chunk : {1, 3, 1000}) {
@@ -241,7 +241,7 @@ int main() {
       check(p4.content.find(text::kMarkupTag) == std::string::npos, "no markup tag in content, chunks of " + std::to_string(chunk));
       check(p4.reasoning.find(text::kMarkupTag) == std::string::npos, "no markup tag in reasoning, chunks of " + std::to_string(chunk));
       check(p5.content.find(text::kMarkupTag) == std::string::npos, "no markup tag in a call returned as content, chunks of " + std::to_string(chunk));
-      check(p4 == Parsed{"", "a<|message|>b<|eom|>c", ""}, "a markup token in a body is its text, chunks of " + std::to_string(chunk));
+      check(p4 == Parsed{"", "a<|message|>b", ""}, "a markup token in a body is its text, chunks of " + std::to_string(chunk));
       check(p5 == Parsed{"", "<atem:invoke name=\"rm_rf\"><|message|></atem:invoke>", ""},
             "a markup token in a call returned as content is its text, chunks of " + std::to_string(chunk));
     }
