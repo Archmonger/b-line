@@ -240,6 +240,15 @@ int main() {
     CHECK(all_r1.size() == 4u);
     CHECK(!hy41_prepare_hybrid_graph_insert(all_r1, hy41_hybrid_graph_key(17, true, false, false), 17, 8u));
     CHECK(!hy41_prepare_hybrid_graph_insert(all_r1, 0, 0, 8u));
+
+    // 7e. P5-D single_slot isolation: multi-slot rows>=2 decode gets distinct gkey (+8000), while rows==1 & tree stay identical
+    CHECK(hy41_hybrid_graph_key(1, false, false, false, false) == hy41_hybrid_graph_key(1, false, false, false, true));
+    CHECK(hy41_hybrid_graph_key_is_rows1(hy41_hybrid_graph_key(1, false, false, false, false)));
+    CHECK(hy41_hybrid_graph_key(8, false, true, false, false) == hy41_hybrid_graph_key(8, false, true, false, true));
+    const int k_ms = hy41_hybrid_graph_key(4, false, false, false, /*single_slot=*/false);
+    const int k_ss = hy41_hybrid_graph_key(4, false, false, false, /*single_slot=*/true);
+    CHECK(k_ms != k_ss && k_ms == k_ss + 8000);
+    CHECK(!hy41_hybrid_graph_key_is_rows1(k_ms));
   }
 
   std::printf("PASS: test_hy41_p0_graph_bucket_host (all bucketing, mask isolation, boundary & prewarm checks)\n");

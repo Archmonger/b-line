@@ -1224,9 +1224,207 @@ void test_carbon_audit_p1_fixes() {
   fs::remove_all(base_dir, ec);
 }
 
+void test_engram_pcg64_and_autofix() {
+  // 1) Exact bit-for-bit verification of C++ NumPy SeedSequence + PCG64 + Lemire bounded_uint64
+  //    against ALL 12 true compressed_vocab=92,620 multipliers AND ALL 12 legacy raw_vocab=120,818 multipliers!
+  const int lids_1b[4] = {2, 12, 22, 32};
+  const std::vector<int64_t> want_true_92620[4] = {
+      {81853575799317LL, 39690085502883LL, 24229915018165LL},
+      {19457948045719LL, 44729556510419LL, 84779352922315LL},
+      {72974230057307LL, 21530602121221LL, 55998057243097LL},
+      {29128509562787LL, 16745155128523LL, 22474588302733LL},
+  };
+  const std::vector<int64_t> want_legacy_120818[4] = {
+      {62749575316035LL, 30426722171175LL, 18574837598557LL},
+      {14916611332703LL, 34290019069965LL, 64992498366675LL},
+      {55942601167937LL, 16505523750331LL, 42928537650479LL},
+      {22330137526737LL, 12836963598171LL, 17229190754683LL},
+  };
+  for (int s = 0; s < 4; ++s) {
+    const auto got_true = compute_engram_hash_multipliers(0, lids_1b[s], 92620, 3);
+    const auto got_legacy = compute_engram_hash_multipliers(0, lids_1b[s], 120818, 3);
+    CHECK(got_true == want_true_92620[s], ("PCG64 bit-exact true 92620 multipliers slot " + std::to_string(s)).c_str());
+    CHECK(got_legacy == want_legacy_120818[s], ("PCG64 bit-exact legacy 120818 multipliers slot " + std::to_string(s)).c_str());
+  }
+
+  // 2) Edge cases: seed > 2^32, 32-bit buffered Lemire (half_bound <= UINT32_MAX), near-INT64_MAX bound, bound==1
+  {
+    const std::vector<int64_t> exp_bigseed = {15370192835171LL, 24715805655713LL, 88871327425337LL};
+    CHECK(compute_engram_hash_multipliers((int64_t{1} << 33) + 42, 2, 92620, 3) == exp_bigseed,
+          "PCG64 bit-exact with 64-bit seed > 2^32");
+    const std::vector<int64_t> exp_u32path = {2755590489LL, 3530307759LL, 3887164987LL};
+    CHECK(compute_engram_hash_multipliers(0, 2, 2147483648LL, 3) == exp_u32path,
+          "PCG64 bit-exact with 32-bit buffered Lemire path");
+    const std::vector<int64_t> exp_v1 = {7581278190532787371LL, 3676095719277115165LL, 2244174728982398957LL};
+    CHECK(compute_engram_hash_multipliers(0, 2, 1LL, 3) == exp_v1,
+          "PCG64 bit-exact with vocab=1 (values > 2^53)");
+    const std::vector<int64_t> exp_hb1 = {1LL, 1LL, 1LL};
+    CHECK(compute_engram_hash_multipliers(0, 2, std::numeric_limits<int64_t>::max(), 3) == exp_hb1,
+          "PCG64 bit-exact with half_bound == 1");
+  }
+
+  // 3) Synthetic EngramStore auto-fix verification (raw_vocab=256 -> compressed_vocab=192)
+  namespace fs = std::filesystem;
+  const fs::path tmp = "/tmp/xenithium_test_hy41_eng_autofix";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  std::vector<int32_t> lut(256);
+  for (int i = 0; i < 256; ++i) lut[static_cast<size_t>(i)] = (i < 192) ? i : (i % 192);
+  uint8_t hdr[64] = {};
+  std::memcpy(hdr, "HY41ENG1", 8);
+  auto put_u32 = [&](int off, uint32_t v) { std::memcpy(hdr + off, &v, 4); };
+  auto put_u64 = [&](int off, uint64_t v) { std::memcpy(hdr + off, &v, 8); };
+  put_u32(8, 1); put_u32(12, 1); put_u64(20, 32); put_u32(28, 96); put_u32(32, 100);
+  std::vector<uint8_t> rows(32 * 100, 0);
+  const int lids[4] = {1, 11, 21, 31};
+  for (int s = 0; s < 4; ++s) {
+    put_u32(16, static_cast<uint32_t>(lids[s]));
+    std::ofstream lf(tmp / ("lookup_table_L" + std::to_string(lids[s]) + ".bin"), std::ios::binary);
+    lf.write(reinterpret_cast<const char *>(lut.data()), static_cast<std::streamsize>(lut.size() * 4));
+    std::ofstream bf(tmp / ("engram_L" + std::to_string(lids[s]) + ".bin"), std::ios::binary);
+    bf.write(reinterpret_cast<const char *>(hdr), 64);
+    bf.write(reinterpret_cast<const char *>(rows.data()), static_cast<std::streamsize>(rows.size()));
+  }
+
+  auto write_meta = [&](bool include_comp_field, bool use_true_mults) {
+    std::ostringstream mj;
+    mj << "{\n  \"engram_seed\": 0,\n  \"engram_pad_id\": 0,\n  \"layers\": {\n";
+    for (int s = 0; s < 4; ++s) {
+      const int lid = lids[s];
+      const auto m = compute_engram_hash_multipliers(0, lid + 1, use_true_mults ? 192 : 256, 3);
+      mj << "    \"" << lid << "\": {\"layer_id_1based\": " << (lid + 1)
+         << ", \"file\": \"engram_L" << lid << ".bin\", \"lookup_table_file\": \"lookup_table_L" << lid << ".bin\""
+         << ", \"head_vocab_sizes\": [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]"
+         << ", \"head_offsets\": [0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30]"
+         << ", \"hash_multipliers\": [" << m[0] << ", " << m[1] << ", " << m[2] << "]";
+      if (include_comp_field) mj << ", \"compressed_vocab_size\": 192";
+      mj << "}" << (s < 3 ? ",\n" : "\n");
+    }
+    mj << "  }\n}\n";
+    std::ofstream mf(tmp / "engram_meta.json");
+    mf << mj.str();
+  };
+
+  unsetenv("XEN_HY41_ENGRAM_LEGACY_HASH");
+  // (a) Legacy meta missing compressed_vocab_size -> auto-corrects to compressed_vocab=192!
+  write_meta(/*include_comp_field=*/false, /*use_true_mults=*/false);
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::pread, 0, false);
+    CHECK(st.auto_corrected_hash_multipliers(), "Auto-fix triggers on legacy engram_meta.json missing compressed_vocab_size");
+    for (int s = 0; s < 4; ++s) {
+      CHECK(st.layer(s).compressed_vocab_size() == 192, "compressed_vocab_size == 192");
+      CHECK(st.layer(s).hash_multipliers() == compute_engram_hash_multipliers(0, lids[s] + 1, 192, 3),
+            ("Auto-fixed multipliers match exact compressed_vocab=192 slot " + std::to_string(s)).c_str());
+    }
+  }
+  // (b) Mislabelled meta HAS compressed_vocab_size yet still holds legacy multipliers -> STILL auto-corrects!
+  write_meta(/*include_comp_field=*/true, /*use_true_mults=*/false);
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::pread, 0, false);
+    CHECK(st.auto_corrected_hash_multipliers(), "Auto-fix catches legacy multipliers even when compressed_vocab_size key exists");
+    for (int s = 0; s < 4; ++s) {
+      CHECK(st.layer(s).hash_multipliers() == compute_engram_hash_multipliers(0, lids[s] + 1, 192, 3),
+            ("Auto-fixed mislabelled multipliers match exact compressed_vocab=192 slot " + std::to_string(s)).c_str());
+    }
+  }
+  // (c) Opt-out XEN_HY41_ENGRAM_LEGACY_HASH=1 keeps legacy raw-vocab multipliers for forensic A/B tests
+  write_meta(/*include_comp_field=*/false, /*use_true_mults=*/false);
+  setenv("XEN_HY41_ENGRAM_LEGACY_HASH", "1", 1);
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::pread, 0, false);
+    CHECK(!st.auto_corrected_hash_multipliers(), "XEN_HY41_ENGRAM_LEGACY_HASH=1 opts out of auto-fix");
+    for (int s = 0; s < 4; ++s) {
+      CHECK(st.layer(s).hash_multipliers() == compute_engram_hash_multipliers(0, lids[s] + 1, 256, 3),
+            ("Opt-out keeps exact legacy raw_vocab=256 multipliers slot " + std::to_string(s)).c_str());
+    }
+  }
+  unsetenv("XEN_HY41_ENGRAM_LEGACY_HASH");
+  // (d) Already-fixed meta (compressed_vocab_size + true multipliers) stays untouched with auto_corrected==false
+  write_meta(/*include_comp_field=*/true, /*use_true_mults=*/true);
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::pread, 0, false);
+    CHECK(!st.auto_corrected_hash_multipliers(), "Already-fixed engram_meta.json does not trigger auto-correction");
+    for (int s = 0; s < 4; ++s) {
+      CHECK(st.layer(s).hash_multipliers() == compute_engram_hash_multipliers(0, lids[s] + 1, 192, 3),
+            ("Fixed multipliers preserved bit-exact slot " + std::to_string(s)).c_str());
+    }
+  }
+  // (e) Custom/synthetic multipliers (neither legacy nor true) on comp_vocab < raw_vocab MUST NOT be clobbered!
+  {
+    std::ostringstream mj;
+    mj << "{\n  \"engram_seed\": 0,\n  \"engram_pad_id\": 0,\n  \"layers\": {\n";
+    for (int s = 0; s < 4; ++s) {
+      const int lid = lids[s];
+      mj << "    \"" << lid << "\": {\"layer_id_1based\": " << (lid + 1)
+         << ", \"file\": \"engram_L" << lid << ".bin\", \"lookup_table_file\": \"lookup_table_L" << lid << ".bin\""
+         << ", \"head_vocab_sizes\": [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]"
+         << ", \"head_offsets\": [0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30]"
+         << ", \"hash_multipliers\": [101, 211, 307]}" << (s < 3 ? ",\n" : "\n");
+    }
+    mj << "  }\n}\n";
+    std::ofstream mf(tmp / "engram_meta.json");
+    mf << mj.str();
+  }
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::pread, 0, false);
+    CHECK(!st.auto_corrected_hash_multipliers(), "Custom synthetic multipliers with comp_vocab < raw_vocab NOT clobbered");
+    const std::vector<int64_t> want_custom = {101, 211, 307};
+    for (int s = 0; s < 4; ++s) {
+      CHECK(st.layer(s).hash_multipliers() == want_custom, "Custom synthetic multipliers preserved");
+    }
+  }
+  // (f) Move ctor / move assign preserve auto_corrected_hash_multipliers_ and clear moved-from flag
+  write_meta(/*include_comp_field=*/false, /*use_true_mults=*/false);
+  {
+    EngramStore s1;
+    s1.open(tmp.string(), EngramBackend::pread, 0, false);
+    CHECK(s1.auto_corrected_hash_multipliers(), "s1 auto-corrected before move");
+    EngramStore s2(std::move(s1));
+    CHECK(s2.auto_corrected_hash_multipliers() && !s1.auto_corrected_hash_multipliers(),
+          "Move ctor transfers auto_corrected_hash_multipliers_");
+    EngramStore s3;
+    s3 = std::move(s2);
+    CHECK(s3.auto_corrected_hash_multipliers() && !s2.auto_corrected_hash_multipliers(),
+          "Move assign transfers auto_corrected_hash_multipliers_");
+  }
+  // (g) Invalid input guards: vocab_size <= 0, negative seed, extreme int64 seed overflow, ngram_size <= 0
+  {
+    bool threw_vocab = false;
+    try { (void)compute_engram_hash_multipliers(0, 2, 0, 3); } catch (const std::invalid_argument &) { threw_vocab = true; }
+    CHECK(threw_vocab, "vocab_size == 0 throws invalid_argument");
+    bool threw_neg = false;
+    try { (void)compute_engram_hash_multipliers(-100000, 2, 92620, 3); } catch (const std::invalid_argument &) { threw_neg = true; }
+    CHECK(threw_neg, "negative effective seed throws invalid_argument");
+    const auto big_ok = compute_engram_hash_multipliers(std::numeric_limits<int64_t>::max(), 2, 92620, 3);
+    CHECK(big_ok.size() == 3u, "INT64_MAX + 10007*2 handled via uint128 without signed overflow UB");
+    CHECK(compute_engram_hash_multipliers(0, 2, 92620, 0).empty(), "ngram_size == 0 returns empty vector");
+  }
+  fs::remove_all(tmp, ec);
+
+  // 4) If real live engram-fp8 exists on host, verify opening unmodified old dir yields all 12 true 92,620 multipliers!
+  const std::string live_dir = "/mnt/kvssd/hy41-flash/packs/engram-fp8";
+  if (fs::exists(fs::path(live_dir) / "engram_meta.json")) {
+    EngramStore st;
+    st.open(live_dir, EngramBackend::pread, 0, false);
+    for (int s = 0; s < 4; ++s) {
+      CHECK(st.layer(s).compressed_vocab_size() == 92620, "Live engram-fp8 compressed_vocab_size == 92620");
+      CHECK(st.layer(s).hash_multipliers() == want_true_92620[s],
+            ("Live engram-fp8 resolves to exact 92620 multipliers slot " + std::to_string(s)).c_str());
+    }
+  }
+}
+
 int main() {
   test_config_and_sharding();
   test_engram_fp8_and_store();
+  test_engram_pcg64_and_autofix();
   test_engram_nf4_g32();
   test_engram_pread_row_cache();
   test_engram_background_prefault();

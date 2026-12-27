@@ -43,6 +43,18 @@ struct EngramCacheStats {
 // Parse XEN_HY41_ENGRAM_CACHE_MB (default 256 MiB across 4 layers; 0/off/false disables; clamped to [0, 65536]).
 size_t parse_engram_cache_mb_env(const char *env);
 
+// Parse XEN_HY41_ENGRAM_LEGACY_HASH ("1"/"on"/"true" -> true; default false).
+// Opt-out strictly for forensic A/B tests comparing legacy raw-vocab (120,818) vs compressed-vocab (92,620) hashes.
+bool parse_engram_legacy_hash_env(const char *env);
+
+// Exact NumPy SeedSequence + PCG64 + Lemire bounded_uint64 hash multipliers matching:
+//   half_bound = max(1, (INT64_MAX // vocab_size) // 2)
+//   rng = np.random.default_rng(seed + 10007 * layer_id_1based)
+//   drawn = rng.integers(0, half_bound, size=ngram_size, dtype=np.int64)
+//   return drawn * 2 + 1
+std::vector<int64_t> compute_engram_hash_multipliers(int64_t seed, int layer_id_1based, int64_t vocab_size,
+                                                     int ngram_size = 3);
+
 // Parse XEN_HY41_ENGRAM_BACKEND ("mmap" or "pread"). Sets `*is_explicit = true` ONLY when `env` parses to a valid
 // backend name; unrecognized/empty strings default to EngramBackend::mmap with `*is_explicit = false`.
 inline EngramBackend parse_engram_backend_env(const char *env, bool *is_explicit = nullptr) {
@@ -97,6 +109,9 @@ class EngramLayerReader {
   uint64_t n_rows() const { return n_rows_; }
   int head_dim() const { return head_dim_; }
   int num_heads() const { return static_cast<int>(head_vocab_sizes_.size()); }
+  int64_t raw_vocab_size() const { return static_cast<int64_t>(lut_.size()); }
+  int64_t compressed_vocab_size() const;
+  const std::vector<int64_t> &hash_multipliers() const { return hash_multipliers_; }
   EngramBackend backend() const { return backend_; }
   uint64_t total_bytes() const {
     return (file_bytes_ > 0) ? file_bytes_ : static_cast<uint64_t>(mm_len_);
@@ -167,6 +182,7 @@ class EngramStore {
   bool prefault_started() const;
   bool prefault_done() const;
   uint64_t prefault_bytes_touched() const;
+  bool auto_corrected_hash_multipliers() const { return auto_corrected_hash_multipliers_; }
   bool is_open() const { return !layers_.empty(); }
   EngramBackend backend() const { return backend_; }
   bool is_mmap() const { return backend_ == EngramBackend::mmap; }
@@ -214,6 +230,7 @@ class EngramStore {
   struct PrefaultState;
   std::string dir_;
   EngramBackend backend_ = EngramBackend::mmap;
+  bool auto_corrected_hash_multipliers_ = false;
   std::vector<EngramLayerReader> layers_;
   std::unique_ptr<AsyncState> async_;
   // Declared LAST so C++ reverse member destruction joins prefault_ strictly BEFORE layers_ munmap()!

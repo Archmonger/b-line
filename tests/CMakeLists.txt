@@ -443,3 +443,8 @@ xenithium_test(hy41-nvfp4-dense-gpu GPU SOURCE test_hy41_nvfp4_dense_gpu.cpp TIM
 target_include_directories(xenithium-test-hy41-nvfp4-dense-gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(xenithium-test-hy41-nvfp4-dense-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(xenithium-test-hy41-nvfp4-dense-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg" -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})
+
+xenithium_test(hy41-shared-kv-verify-gpu GPU SOURCE test_hy41_shared_kv_verify_gpu.cpp TIMEOUT 300 LIBS xenithium_arch xenithium_rt xenithium_model Threads::Threads)
+target_include_directories(xenithium-test-hy41-shared-kv-verify-gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium-test-hy41-shared-kv-verify-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(xenithium-test-hy41-shared-kv-verify-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg" -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})

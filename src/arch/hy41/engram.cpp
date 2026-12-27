@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -329,6 +330,145 @@ inline int64_t floor_mod(int64_t a, int64_t m) {
   return r;
 }
 
+// Exact NumPy SeedSequence + PCG64 (XSL-RR-128/64) + Lemire bounded_uint64 implementation
+// (zero external dependencies; bit-exact with np.random.default_rng(seed).integers(0, bound, dtype=np.int64)).
+struct NumpyPcg64 {
+  using u128 = unsigned __int128;
+
+  u128 state = 0;
+  u128 inc = 0;
+  bool has_uint32 = false;
+  uint32_t uinteger = 0;
+
+  static inline uint32_t hashmix(uint32_t value, uint32_t &hc) noexcept {
+    value ^= hc;
+    hc *= 0x931E8875U;
+    value *= hc;
+    value ^= (value >> 16);
+    return value;
+  }
+
+  static inline uint32_t mix(uint32_t x, uint32_t y) noexcept {
+    uint32_t r = 0xCA01F9DDU * x - 0x4973F715U * y;
+    r ^= (r >> 16);
+    return r;
+  }
+
+  explicit NumpyPcg64(uint64_t seed) noexcept {
+    const uint32_t ent[2] = {static_cast<uint32_t>(seed & 0xFFFFFFFFULL),
+                             static_cast<uint32_t>(seed >> 32)};
+    const size_t ent_len = (ent[1] != 0u) ? 2u : 1u;
+
+    uint32_t hc = 0x43B0D7E5U;
+    uint32_t pool[4] = {};
+    for (size_t i = 0; i < 4; ++i) {
+      pool[i] = hashmix((i < ent_len) ? ent[i] : 0u, hc);
+    }
+    for (size_t i_src = 0; i_src < 4; ++i_src) {
+      for (size_t i_dst = 0; i_dst < 4; ++i_dst) {
+        if (i_src != i_dst) {
+          pool[i_dst] = mix(pool[i_dst], hashmix(pool[i_src], hc));
+        }
+      }
+    }
+
+    uint32_t hc_b = 0x8B51F9DDU;
+    uint32_t out32[8] = {};
+    for (size_t i = 0; i < 8; ++i) {
+      uint32_t v = pool[i & 3u];
+      v ^= hc_b;
+      hc_b *= 0x58F38DEDU;
+      v *= hc_b;
+      v ^= (v >> 16);
+      out32[i] = v;
+    }
+
+    uint64_t st[4] = {};
+    for (size_t i = 0; i < 4; ++i) {
+      st[i] = static_cast<uint64_t>(out32[2 * i]) | (static_cast<uint64_t>(out32[2 * i + 1]) << 32);
+    }
+
+    const u128 initstate = (static_cast<u128>(st[0]) << 64) | static_cast<u128>(st[1]);
+    const u128 initseq = (static_cast<u128>(st[2]) << 64) | static_cast<u128>(st[3]);
+    state = 0;
+    inc = (initseq << 1) | u128{1};
+    step();
+    state += initstate;
+    step();
+  }
+
+  inline void step() noexcept {
+    static constexpr u128 kMult =
+        (static_cast<u128>(2549297995355413924ULL) << 64) | static_cast<u128>(4865540595714422341ULL);
+    state = state * kMult + inc;
+  }
+
+  inline uint64_t next64() noexcept {
+    step();
+    const uint64_t x = static_cast<uint64_t>(state >> 64) ^ static_cast<uint64_t>(state);
+    const unsigned rot = static_cast<unsigned>(state >> 122);
+    return (rot == 0u) ? x : ((x >> rot) | (x << (64u - rot)));
+  }
+
+  inline uint32_t next32() noexcept {
+    if (has_uint32) {
+      has_uint32 = false;
+      return uinteger;
+    }
+    const uint64_t v = next64();
+    has_uint32 = true;
+    uinteger = static_cast<uint32_t>(v >> 32);
+    return static_cast<uint32_t>(v & 0xFFFFFFFFULL);
+  }
+
+  inline uint64_t bounded_lemire(uint64_t bound) noexcept {
+    if (bound <= 1u) return 0u;
+    const uint64_t rng = bound - 1u;
+    if (rng <= 0xFFFFFFFFULL) {
+      if (rng == 0xFFFFFFFFULL) return static_cast<uint64_t>(next32());
+      uint64_t m = static_cast<uint64_t>(next32()) * bound;
+      uint32_t lo = static_cast<uint32_t>(m);
+      if (lo < static_cast<uint32_t>(bound)) {
+        const uint32_t b32 = static_cast<uint32_t>(bound);
+        const uint32_t thresh = static_cast<uint32_t>(uint32_t{0} - b32) % b32;
+        while (lo < thresh) {
+          m = static_cast<uint64_t>(next32()) * bound;
+          lo = static_cast<uint32_t>(m);
+        }
+      }
+      return static_cast<uint64_t>(m >> 32);
+    }
+    u128 m = static_cast<u128>(next64()) * static_cast<u128>(bound);
+    uint64_t lo = static_cast<uint64_t>(m);
+    if (lo < bound) {
+      const uint64_t thresh = (uint64_t{0} - bound) % bound;
+      while (lo < thresh) {
+        m = static_cast<u128>(next64()) * static_cast<u128>(bound);
+        lo = static_cast<uint64_t>(m);
+      }
+    }
+    return static_cast<uint64_t>(m >> 64);
+  }
+};
+
+int64_t json_value_to_i64(const json::Value &v) {
+  if (!v.str.empty()) {
+    errno = 0;
+    char *end = nullptr;
+    const long long parsed = std::strtoll(v.str.c_str(), &end, 10);
+    if (end != v.str.c_str() && *end == '\0') {
+      if (errno == ERANGE) {
+        throw std::out_of_range("hy41::EngramStore: integer out of int64 range in engram_meta.json");
+      }
+      return static_cast<int64_t>(parsed);
+    }
+  }
+  if (!std::isfinite(v.num) || v.num < -9223372036854775808.0 || v.num >= 9223372036854775808.0) {
+    throw std::out_of_range("hy41::EngramStore: numeric value out of int64 range in engram_meta.json");
+  }
+  return static_cast<int64_t>(v.num);
+}
+
 }  // namespace
 
 float fp8_e4m3fn_to_f32(uint8_t b) { return fp8_e4m3fn_table()[b]; }
@@ -425,6 +565,38 @@ void decode_engram_row_bf16(const uint8_t *row, uint32_t mode, uint16_t out96_bf
       out96_bf16[i] = f32_to_bf16_rne(q * scale_f32);
     }
   }
+}
+
+bool parse_engram_legacy_hash_env(const char *env) {
+  if (!env) return false;
+  std::string s(env);
+  size_t b = 0, e = s.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  s = s.substr(b, e - b);
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return (s == "1" || s == "on" || s == "true" || s == "yes");
+}
+
+std::vector<int64_t> compute_engram_hash_multipliers(int64_t seed, int layer_id_1based, int64_t vocab_size,
+                                                     int ngram_size) {
+  if (vocab_size <= 0) {
+    throw std::invalid_argument("hy41::compute_engram_hash_multipliers: vocab_size must be positive");
+  }
+  if (ngram_size <= 0) return {};
+  const __int128 raw_seed128 =
+      static_cast<__int128>(seed) + static_cast<__int128>(10007) * static_cast<__int128>(layer_id_1based);
+  if (raw_seed128 < 0 || raw_seed128 > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) {
+    throw std::invalid_argument("hy41::compute_engram_hash_multipliers: seed out of uint64 range");
+  }
+  const int64_t half_bound = std::max<int64_t>(1, (std::numeric_limits<int64_t>::max() / vocab_size) / 2);
+  NumpyPcg64 rng(static_cast<uint64_t>(raw_seed128));
+  std::vector<int64_t> out(static_cast<size_t>(ngram_size));
+  for (int i = 0; i < ngram_size; ++i) {
+    const uint64_t drawn = rng.bounded_lemire(static_cast<uint64_t>(half_bound));
+    out[static_cast<size_t>(i)] = static_cast<int64_t>(drawn) * 2 + 1;
+  }
+  return out;
 }
 
 size_t parse_engram_cache_mb_env(const char *env) {
@@ -730,6 +902,15 @@ void EngramLayerReader::open(const std::string &bin_path, const std::string &lut
   }
 }
 
+int64_t EngramLayerReader::compressed_vocab_size() const {
+  if (lut_.empty()) return 0;
+  int32_t mx = 0;
+  for (int32_t v : lut_) {
+    if (v > mx) mx = v;
+  }
+  return static_cast<int64_t>(mx) + 1;
+}
+
 void EngramLayerReader::hash_token(int32_t tok_t, int32_t tok_tm1, int32_t tok_tm2, int64_t out_flat_idx[16]) const {
   const int tsize = static_cast<int>(lut_.size());
   auto map_tok = [&](int32_t tid) -> int64_t {
@@ -1013,6 +1194,10 @@ void EngramStore::open(const std::string &engram_dir, EngramBackend backend, siz
   const int pad_id = root.get("engram_pad_id") && root.get("engram_pad_id")->is_number()
                          ? static_cast<int>(root.get("engram_pad_id")->num)
                          : 120002;
+  const int64_t engram_seed = root.get("engram_seed") && root.get("engram_seed")->is_number()
+                                  ? json_value_to_i64(*root.get("engram_seed"))
+                                  : int64_t{0};
+  const bool legacy_hash_opt_out = parse_engram_legacy_hash_env(std::getenv("XEN_HY41_ENGRAM_LEGACY_HASH"));
   const json::Value *layers_obj = root.get_object("layers");
   if (!layers_obj) throw std::runtime_error("hy41::EngramStore: missing 'layers' in engram_meta.json");
 
@@ -1025,6 +1210,10 @@ void EngramStore::open(const std::string &engram_dir, EngramBackend backend, siz
   }
 
   static constexpr int kLayerIds[4] = {1, 11, 21, 31};
+  auto_corrected_hash_multipliers_ = false;
+  int n_corrected = 0;
+  int n_kept_legacy = 0;
+  int64_t corrected_vocab = 0;
   layers_.clear();
   layers_.resize(4);
   for (int slot = 0; slot < 4; ++slot) {
@@ -1040,17 +1229,56 @@ void EngramStore::open(const std::string &engram_dir, EngramBackend backend, siz
       if (!a) throw std::runtime_error(std::string("hy41::EngramStore: missing ") + k);
       std::vector<int64_t> out;
       out.reserve(a->arr.size());
-      for (const auto &v : a->arr) out.push_back(static_cast<int64_t>(v.num));
+      for (const auto &v : a->arr) out.push_back(json_value_to_i64(v));
       return out;
     };
     const auto hvs = read_i64_arr("head_vocab_sizes");
     const auto offs = read_i64_arr("head_offsets");
     const auto mults = read_i64_arr("hash_multipliers");
+    const int lid_1based = lo->get("layer_id_1based") && lo->get("layer_id_1based")->is_number()
+                               ? static_cast<int>(json_value_to_i64(*lo->get("layer_id_1based")))
+                               : (kLayerIds[slot] + 1);
+    const bool has_compressed_vocab =
+        lo->get("compressed_vocab_size") != nullptr && lo->get("compressed_vocab_size")->is_number();
 
-    layers_[static_cast<size_t>(slot)].open(
-        (fs::path(engram_dir) / *fn).string(),
-        (fs::path(engram_dir) / *lfn).string(),
-        kLayerIds[slot], hvs, offs, mults, pad_id, backend, per_layer_cache_bytes);
+    auto &lr = layers_[static_cast<size_t>(slot)];
+    lr.open((fs::path(engram_dir) / *fn).string(), (fs::path(engram_dir) / *lfn).string(), kLayerIds[slot], hvs, offs,
+            mults, pad_id, backend, per_layer_cache_bytes);
+
+    // Issue #148: upstream HF transformers PR #50903 passed raw lut_.size() (120,818) to draw_hash_multipliers
+    // instead of compressed_vocab = max(lut_) + 1 (92,620, used by official vLLM and SGLang).
+    // Automatically override legacy raw-vocab multipliers so every existing downloaded Engram pack works out of the box.
+    const int64_t raw_vocab = lr.raw_vocab_size();
+    const int64_t comp_vocab = lr.compressed_vocab_size();
+    if (raw_vocab > 0 && comp_vocab > 0) {
+      const auto legacy_mults = compute_engram_hash_multipliers(engram_seed, lid_1based, raw_vocab, 3);
+      const auto true_mults = compute_engram_hash_multipliers(engram_seed, lid_1based, comp_vocab, 3);
+      const bool matches_legacy = (mults == legacy_mults);
+      const bool matches_true = (mults == true_mults);
+      // Only auto-correct when multipliers explicitly match the buggy raw-vocab formula, OR on an untagged
+      // Hy4.1 pack (raw_vocab=120818, compressed_vocab=92620) missing compressed_vocab_size — never clobber
+      // arbitrary custom/synthetic multipliers!
+      const bool is_untagged_hy41 = !has_compressed_vocab && raw_vocab == 120818 && comp_vocab == 92620;
+      const bool need_fix = !matches_true && (matches_legacy || is_untagged_hy41);
+      if (need_fix) {
+        if (legacy_hash_opt_out) {
+          ++n_kept_legacy;
+        } else {
+          lr.hash_multipliers_ = true_mults;
+          ++n_corrected;
+          corrected_vocab = comp_vocab;
+        }
+      }
+    }
+  }
+  if (n_corrected > 0) {
+    auto_corrected_hash_multipliers_ = true;
+    std::fprintf(stderr,
+                 "hy41::engram: auto-corrected legacy raw-vocab hash_multipliers -> compressed_vocab=%lld (vLLM/SGLang parity)\n",
+                 static_cast<long long>(corrected_vocab));
+  } else if (n_kept_legacy > 0) {
+    std::fprintf(stderr,
+                 "hy41::engram: XEN_HY41_ENGRAM_LEGACY_HASH=1 active — keeping legacy raw-vocab hash_multipliers (forensic mode)\n");
   }
   dir_ = engram_dir;
   backend_ = backend;
@@ -1200,6 +1428,8 @@ EngramStore::EngramStore(EngramStore &&o) noexcept {
   }
   dir_ = std::move(o.dir_);
   backend_ = o.backend_;
+  auto_corrected_hash_multipliers_ = o.auto_corrected_hash_multipliers_;
+  o.auto_corrected_hash_multipliers_ = false;
   layers_ = std::move(o.layers_);
   async_ = std::move(o.async_);
   if (async_) {
@@ -1219,6 +1449,8 @@ EngramStore &EngramStore::operator=(EngramStore &&o) noexcept {
     }
     dir_ = std::move(o.dir_);
     backend_ = o.backend_;
+    auto_corrected_hash_multipliers_ = o.auto_corrected_hash_multipliers_;
+    o.auto_corrected_hash_multipliers_ = false;
     layers_ = std::move(o.layers_);
     async_ = std::move(o.async_);
     if (async_) {

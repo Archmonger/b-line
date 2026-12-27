@@ -8,6 +8,7 @@
 //                    host reference & SOA-16 round-trip + opt-in live GPU parity (XEN_HY41_PERF_GPU=1)
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
+#include "hy41/kernels.hpp"
 #include "nemochonk/iq_grids.hpp"
 
 #include <algorithm>
@@ -1112,6 +1113,58 @@ int main() {
     check(hy41_pf64_supports_fmt(Hy41MatrixFmt::int4) && hy41_pf64_supports_fmt(Hy41MatrixFmt::iq3s),
           "mixed (int4, iq3s) / (iq3s, int4) supported on pf64");
     std::printf("[PASS] pf64 format dispatch guard: int4/iq3s/iq2s/iq2xxs OK, iq1s/iq1m -> pf32\n");
+  }
+
+  {
+    // P5-D: Shared-KV (16H & 8H) eligibility, mode gates, Split-K schedule, and mla_split_acc capacity invariant
+    Hy41SharedKvCfg all_on{true, true, true, true, true};
+    Hy41SharedKvCfg p5c_only{true, false, false, false, false};
+    check(hy41_shared_kv_mode_allowed(true, false, false, all_on), "P5-D allows SWA Shared-KV");
+    check(!hy41_shared_kv_mode_allowed(true, false, false, p5c_only), "P5-C toggle disables SWA Shared-KV");
+    check(hy41_shared_kv_mode_allowed(false, false, false, all_on), "P5-D allows dense DSA Shared-KV");
+    check(!hy41_shared_kv_mode_allowed(false, false, false, p5c_only), "P5-C toggle disables dense DSA Shared-KV");
+    check(hy41_shared_kv_mode_allowed(false, true, true, all_on), "P5-D allows reuse=0 union Shared-KV");
+    check(!hy41_shared_kv_mode_allowed(false, true, true, p5c_only), "P5-C toggle disables union Shared-KV");
+    check(hy41_shared_kv_mode_allowed(false, true, false, p5c_only), "P5-C toggle keeps reuse=1 sparse Shared-KV");
+
+    // 16H eligibility: nh>=32 requires rows>=3 (beats Dec32H), nh==16 allows rows>=2, nh==8 falls back to 8H
+    check(!hy41_can_shared_kv_16h(1, 64, true, true), "16H rejects rows=1");
+    check(!hy41_can_shared_kv_16h(2, 64, true, true), "16H rejects rows=2 on nh=64 (Dec32H tie)");
+    check(!hy41_can_shared_kv_16h(2, 32, true, true), "16H rejects rows=2 on nh=32 (Dec32H tie)");
+    check(hy41_can_shared_kv_16h(3, 64, true, true, true, true, true, false), "16H enables rows=3 on 1x SWA nh=64");
+    check(hy41_can_shared_kv_16h(8, 32, true, true, true, true, false, true), "16H enables rows=8 on 1x DSA nh=32");
+    check(!hy41_can_shared_kv_16h(8, 32, true, true, true, true, true, false), "2x SWA nh=32 routes to SK8H (Q in regs)");
+    check(hy41_can_shared_kv_mla(8, 32, true, true, true, true, true, false), "2x SWA nh=32 enabled on SK8H for rows>=5");
+    check(!hy41_can_shared_kv_mla(4, 32, true, true, true, true, true, false), "2x SWA nh=32 rows<=4 stays on Dec32H");
+    check(!hy41_can_shared_kv_16h(8, 16, true, true, true, true, false, true), "2x DSA nh=16 routes to SK8H (32 WGs @ ns=16)");
+    check(hy41_can_shared_kv_mla(2, 16, true, true, true, true, false, true), "2x DSA nh=16 enabled on SK8H for rows>=2");
+    check(hy41_can_shared_kv_mla(8, 16, true, true, true, true, true, false), "4x SWA nh=16 enabled on SK8H");
+    check(!hy41_can_shared_kv_16h(8, 8, true, true), "16H rejects nh=8");
+    check(hy41_can_shared_kv_mla(8, 8, true, true), "8H handles nh=8");
+    check(!hy41_can_shared_kv_mla(8, 16, false, true), "shared_kv_safe=false disables Shared-KV");
+    check(!hy41_can_shared_kv_mla(8, 16, true, false), "has_80k_slm=false disables Shared-KV");
+
+    // Exhaustive mla_split_acc/ml capacity invariant: rows * split_stride <= 256 for ALL (rows, nh, swa, sk, sp, 16h)!
+    bool cap_ok = true;
+    for (int r = 1; r <= 8; ++r) {
+      for (int nh : {8, 16, 32, 64}) {
+        for (int tp2 = 0; tp2 <= 1; ++tp2) {
+          for (int swa = 0; swa <= 1; ++swa) {
+            for (int sp = 0; sp <= 1; ++sp) {
+              for (int sk = 0; sk <= 1; ++sk) {
+                for (int s16 = 0; s16 <= sk; ++s16) {
+                  const int ns = hy41_dec_mla_n_splits(r, nh, tp2 != 0, swa != 0, sk != 0, sp != 0, s16 != 0);
+                  const int ss = hy41_dec_mla_split_stride(ns);
+                  if (ns < 1 || ns > 32 || ss < ns || r * ss > 256) cap_ok = false;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    check(cap_ok, "P5-D mla_split_acc/ml capacity invariant rows * split_stride <= 256 across all configs");
+    std::printf("[PASS] P5-D Shared-KV 16H/8H policy & mla_split_acc bounds (all combinations OK)\n");
   }
 
   std::printf("hy41_perf_kernels_host: %d passed, %d failed\n", g_pass, g_fail);

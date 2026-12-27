@@ -149,8 +149,11 @@ inline constexpr int kHybridGraphMaxRows = 16;
 static_assert(kVerifyGraphMaxRows == kHybridGraphMaxRows, "HybridRowGraphs row bound must match kVerifyGraphMaxRows (16)");
 static_assert(kHybridGraphMaxRows < 1000, "rows must remain < 1000 for gkey flag-offset encoding");
 
-inline int hy41_hybrid_graph_key(int rows, bool skip_idx_select, bool is_tree, bool reuse_idx) {
-  return rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0);
+inline int hy41_hybrid_graph_key(int rows, bool skip_idx_select, bool is_tree, bool reuse_idx,
+                                 bool single_slot = true) {
+  const bool eff_single = is_tree || (rows <= 1) || single_slot;
+  return rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0) +
+         (eff_single ? 0 : 8000);
 }
 
 // Valid for all keys constructed by hy41_hybrid_graph_key with rows in [1, kHybridGraphMaxRows] (< 1000).

@@ -190,20 +190,64 @@ void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
                        const bf16 *q_full, const int8_t *kv_b_uk_i8, const bf16 *kv_b_uk_sc,
                        bf16 *q_abs_576, const int32_t *positions = nullptr, float rope_theta = 0.0f);
 
-// Single-source-of-truth gate for 64-thread Shared-KV decode MLA (71.0 KiB SLM, requires >= 80 KiB device SLM).
-// Gated strictly to long-context sparse DSA (shared_kv_safe = is_tree && !is_swa && !skip_idx_select && reuse_idx)
-// with n_heads <= 16, where per-row 16H/8H repeats 2048-token INT4 KV loads 8x (2.4x faster with 0 short-ctx penalty!).
+// Single-source-of-truth config and gates for 64-thread Shared-KV decode MLA (requires >= 80 KiB device SLM).
+// P5-D extends P5-C Shared-KV (8H/WG, 71.0 KiB SLM) with 16H/WG (73.5 KiB SLM, 2x fewer KV loads on nh=16
+// and 4x fewer on nh=32/64), full 30-layer SWA 512 coverage, dense DSA (<2K), and bit-exact reuse=0 DSA union!
+struct Hy41SharedKvCfg {
+  bool enabled = true;
+  bool use_16h = true;
+  bool allow_swa = true;
+  bool allow_dense = true;
+  bool allow_union = true;
+};
+Hy41SharedKvCfg hy41_shared_kv_cfg();
+
+inline bool hy41_shared_kv_mode_allowed(bool is_swa, bool sparse_active, bool has_union,
+                                        const Hy41SharedKvCfg &cfg) {
+  if (!cfg.enabled) return false;
+  if (is_swa) return cfg.allow_swa;
+  if (sparse_active) return has_union ? cfg.allow_union : true;
+  return cfg.allow_dense;
+}
+
+inline bool hy41_can_shared_kv_16h(int rows, int n_heads, bool shared_kv_safe,
+                                   bool has_80k_slm, bool env_enabled = true,
+                                   bool env_16h = true, bool is_swa = false,
+                                   bool sparse_active = true) {
+  if (!env_enabled || !env_16h || !shared_kv_safe || !has_80k_slm) return false;
+  if (rows < 3 || rows > 8 || (n_heads % 16) != 0) return false;
+  // Silicon-proven 16H/WG winners (saturates 32 B70 Xe-cores at ns<=16 with 4x fewer KV reads vs Dec32H):
+  //   - 1x B70 SWA (nh=64): 4 hb x 8 splits = 32 WGs (65.1 us vs 71.7 SK8H vs 76.8 P5-C!)
+  //   - 1x B70 DSA (nh=32): 2 hb x 16 splits = 32 WGs (94.1 us vs 110.8 SK8H vs 112.1 P5-C!)
+  // On 2x B70 SWA (nh=32) & 2x/4x nh<=16, SK8H (Q register-resident, 5 barriers) hits 32 WGs at ns=8..16 and wins!
+  if (n_heads >= 64) return true;
+  if (n_heads == 32 && !is_swa) return true;
+  (void)sparse_active;
+  return false;
+}
+
 inline bool hy41_can_shared_kv_mla(int rows, int n_heads, bool shared_kv_safe,
-                                   bool has_80k_slm, bool env_enabled = true) {
-  return env_enabled && shared_kv_safe && (rows >= 2) && (rows <= 8) &&
-         (n_heads <= 16) && ((n_heads % 8) == 0) && has_80k_slm;
+                                   bool has_80k_slm, bool env_enabled = true,
+                                   bool env_16h = true, bool is_swa = false,
+                                   bool sparse_active = true) {
+  if (hy41_can_shared_kv_16h(rows, n_heads, shared_kv_safe, has_80k_slm, env_enabled, env_16h, is_swa, sparse_active)) {
+    return true;
+  }
+  if (!env_enabled || !shared_kv_safe || !has_80k_slm) return false;
+  if (rows < 2 || rows > 8 || (n_heads % 8) != 0 || n_heads < 8) return false;
+  // On nh >= 32 (e.g., 2x B70 SWA 32H), SK8H (4 hb x 8 = 32 WGs, Q in regs) beats Dec32H for rows >= 5 (50.8 vs 53.1 us);
+  // for rows <= 4, Dec32H shares KV across all 32 heads with <=4 reads (41.3 us) and wins!
+  if (n_heads >= 32 && rows < 5) return false;
+  return true;
 }
 
 // Shared decode Split-K schedule so k_mla_attend_latent_sinks and fused merge+projV always match!
-// P5-C: is_swa + sparse_active (>=2K DSA) + Shared-KV aware (0 short-ctx overhead, max 13K+ speedup!).
+// P5-C/P5-D: is_swa + sparse_active (>=2K DSA) + Shared-KV (8H & 16H) aware.
+// Invariant: for all rows in [1..8], rows * hy41_dec_mla_split_stride(n_splits) <= 256 (fits mla_split_acc/ml!).
 inline int hy41_dec_mla_n_splits(int rows, int n_heads, bool tp2_opt,
                                  bool is_swa = false, bool shared_kv = false,
-                                 bool sparse_active = false) {
+                                 bool sparse_active = false,
+                                 bool shared_kv_16h = false) {
   if (rows == 1) {
     // SWA max 512 tokens -> cap at 16 splits (eliminates 16..31 empty WGs on short prompts!).
     // DSA sparse (2048 tokens = 128 tiles) -> 32 splits on TP=2 (nh=16) & TP=4 (nh=8).
@@ -211,8 +255,22 @@ inline int hy41_dec_mla_n_splits(int rows, int n_heads, bool tp2_opt,
     return (tp2_opt && sparse_active && n_heads <= 16) ? 32 : 16;
   }
   if (shared_kv) {
-    // Long-context sparse DSA SharedKv (2048 tokens = 128 tiles): 16 splits saturates B70 (16-32 WGs x 64t).
-    return 16;
+    // Silicon-tuned Split-K for Shared-KV targeting ~32 WGs x 64t = 100% B70 while keeping n_splits <= 16
+    // so split_acc stays L2-resident and fused projV merge avoids 2x Split-32 DRAM bloat!
+    const int h_blocks = shared_kv_16h ? (n_heads / 16) : (n_heads / 8);
+    if (is_swa) {
+      if (h_blocks >= 8) return 4;   // 1x SWA 64H w/ SK8H: 8 hb x 4 = 32 WGs, tiny ns=4 projV!
+      if (h_blocks >= 4) return 8;   // 1x SWA 64H w/ SK16H or 2x SWA 32H w/ SK8H: 4 hb x 8 = 32 WGs!
+      return 16;                     // 4x SWA 16H w/ SK8H: 2 hb x 16 = 32 WGs!
+    }
+    if (!sparse_active) {
+      if (h_blocks >= 4) return 8;   // 1x DSA 32H w/ SK8H: 4 hb x 8 = 32 WGs!
+      return 16;                     // 2x/4x dense DSA: 16..32 WGs!
+    }
+    // Sparse DSA (>=2K, >=128 tiles):
+    if (h_blocks >= 4) return 8;     // 1x DSA 32H w/ SK8H: 4 hb x 8 = 32 WGs, ns=8 projV!
+    if (h_blocks >= 2) return 16;    // 1x DSA 32H w/ SK16H or 2x DSA 16H w/ SK8H: 2 hb x 16 = 32 WGs!
+    return tp2_opt ? 32 : 16;        // 1-hb (4x DSA 8H w/ SK8H): 32 WGs (72.9 us vs 75.3 @16 vs 87.6 P5-C!)
   }
   if (rows <= 4) return (tp2_opt && !is_swa && sparse_active && n_heads <= 16) ? 16 : 8;
   // rows >= 5: 8 splits for TP=2 SWA (nh=32) AND for >=2K sparse DSA (nh=16/8 -> -37..40 us/L!), 4 splits for short nh<=16.
@@ -235,7 +293,10 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                const int32_t *rope_positions = nullptr,
                                const uint16_t *tree_mask = nullptr,
                                bool skip_merge = false,
-                               bool shared_kv_safe = false);
+                               bool shared_kv_safe = false,
+                               const int32_t *union_groups = nullptr,
+                               const uint8_t *union_masks = nullptr,
+                               const int32_t *union_n_groups = nullptr);
 
 // In-place ascending tree KV compaction for accepted path[0..n-1] (path[i] >= i guaranteed!)
 void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept,
@@ -329,6 +390,16 @@ void k_idx_broadcast_verify_reuse(
     const int32_t *positions, const int32_t *idx_hist_pos,
     const int32_t *anchor_2048, int32_t *out_indices_2048,
     int local_tail = 32);
+
+// 11e) P5-D: Bit-exact zero-flag reuse=0 verify sparse-group union (1 WG x 256t, 16 KiB SLM, L0-graph safe!).
+//      Merges rows (2..8) x 512 selected 4-token groups into sorted unique out_union_groups[0..U-1] with
+//      per-group row membership bitmask out_union_masks[0..U-1] and exact count out_union_n_groups[0] = U.
+//      Handles the 2047->2048 seam cleanly by emitting causal groups 0..own_group when own_group < 512.
+void k_idx_union_verify_groups(
+    sycl::queue &q, int rows, int max_ctx, bool is_tree,
+    const int32_t *positions, const int32_t *idx_hist_pos,
+    const int32_t *in_indices_2048,
+    int32_t *out_union_groups, uint8_t *out_union_masks, int32_t *out_union_n_groups);
 
 // 12) Sigmoid Top-K Router (512 experts, top-16, bias + norm_topk_prob * 3.998)
 void k_moe_route_sigmoid(sycl::queue &q, int rows, int n_experts, int topk,
