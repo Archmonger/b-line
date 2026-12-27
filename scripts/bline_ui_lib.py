@@ -221,6 +221,8 @@ class MetricsTracker:
         self._tps = {}      # copy_id -> last computed rate
         self._peak = {}     # copy_id -> max rate ever seen
         self._energy = {}   # card -> (ts, energy_uj)
+        self._ext_prev = {} # copy_id -> (ts, {prompt, drafts, accepted, draft_tokens})
+        self._ext_rates = {} # copy_id -> {prefill_tps, tok_per_step, spec_accept_pct}
 
     def update(self, copy_id, metrics, now):
         """Record one scrape for `copy_id` at monotonic timestamp `now`.
@@ -242,7 +244,45 @@ class MetricsTracker:
                 tps = (dq[-1][1] - dq[0][1]) / dt
         self._tps[copy_id] = tps
         self._peak[copy_id] = max(self._peak.get(copy_id, 0.0), tps)
+        if isinstance(metrics, dict):
+            self._update_ext_rates(copy_id, metrics, now)
         return tps
+
+    def _update_ext_rates(self, copy_id, m, now):
+        cur = {}
+        for k, mk in (("prompt", PROMPT_METRIC),
+                      ("drafts", SPEC_DRAFTS_METRIC),
+                      ("accepted", SPEC_ACCEPTED_METRIC),
+                      ("draft_tokens", SPEC_DRAFT_TOKENS_METRIC)):
+            v = _finite(m.get(mk))
+            if v is not None and v >= 0.0:
+                cur[k] = v
+        if not cur:
+            return
+        prev = self._ext_prev.get(copy_id)
+        self._ext_prev[copy_id] = (now, cur)
+        if prev is None:
+            return
+        pt, pm = prev
+        dt = now - pt
+        if dt <= 0.0:
+            return
+        rates = {}
+        if "prompt" in cur and "prompt" in pm and cur["prompt"] >= pm["prompt"]:
+            rates["prefill_tps"] = round((cur["prompt"] - pm["prompt"]) / dt, 1)
+        dd = (cur["drafts"] - pm["drafts"]) if ("drafts" in cur and "drafts" in pm and cur["drafts"] >= pm["drafts"]) else None
+        da = (cur["accepted"] - pm["accepted"]) if ("accepted" in cur and "accepted" in pm and cur["accepted"] >= pm["accepted"]) else None
+        dtok = (cur["draft_tokens"] - pm["draft_tokens"]) if ("draft_tokens" in cur and "draft_tokens" in pm and cur["draft_tokens"] >= pm["draft_tokens"]) else None
+        if dd is not None and da is not None and dd > 0.0:
+            rates["tok_per_step"] = round(1.0 + da / dd, 2)
+        if dtok is not None and da is not None and dtok > 0.0:
+            rates["spec_accept_pct"] = round(min(100.0, 100.0 * da / dtok), 1)
+        if rates:
+            self._ext_rates[copy_id] = rates
+
+    def ext_rates(self, copy_id):
+        """Return optional real counter-derived rates for `copy_id` (empty dict when unavailable)."""
+        return dict(self._ext_rates.get(copy_id) or {})
 
     def decode_tps(self, copy_id):
         """Last computed decode tokens/s for `copy_id` (0.0 if never updated)."""
@@ -661,6 +701,93 @@ def _as_int(v):
     return i if f == i else f
 
 
+def extract_arc_telemetry(metrics, copy_dict=None, tracker_rates=None):
+    """Extract optional real Arc-native telemetry fields when actually present.
+
+    Returns ONLY non-None fields so legacy callers/tests comparing exact dict
+    shapes for minimal /metrics scrapes remain 100% backwards-compatible.
+    """
+    m = metrics if isinstance(metrics, dict) else {}
+    c = copy_dict if isinstance(copy_dict, dict) else {}
+    tr = tracker_rates if isinstance(tracker_rates, dict) else {}
+    ext = {}
+
+    def put(key, val):
+        if val is not None and val != "":
+            ext[key] = val
+
+    # Optional copy metadata explicitly supplied by backend/router
+    if isinstance(c.get("model"), str) and c["model"].strip():
+        put("model", c["model"].strip())
+    if isinstance(c.get("cards"), (str, list)):
+        put("cards", c["cards"])
+    if isinstance(c.get("drafter_name"), str) and c["drafter_name"].strip():
+        put("drafter_name", c["drafter_name"].strip())
+    for sk in ("p2p_status", "never_oom_status", "oom_guard", "pressure_band"):
+        v = c.get(sk)
+        if isinstance(v, str) and v.strip():
+            put(sk, v.strip())
+
+    # Prefill & drafter rates (counter delta first, explicit gauge second)
+    prefill = _finite(tr.get("prefill_tps"))
+    if prefill is None:
+        prefill = _finite(m.get("xenithium:prefill_tps"))
+    if prefill is not None and prefill >= 0.0:
+        put("prefill_tps", round(prefill, 1))
+
+    tok_step = _finite(tr.get("tok_per_step"))
+    if tok_step is None:
+        tok_step = _finite(m.get("xenithium:tok_per_step"))
+    if tok_step is not None and tok_step > 0.0:
+        put("tok_per_step", round(tok_step, 2))
+
+    spec_acc = _finite(tr.get("spec_accept_pct"))
+    if spec_acc is None:
+        spec_acc = _finite(m.get("xenithium:spec_accept_pct"))
+    if spec_acc is not None and 0.0 <= spec_acc <= 100.0:
+        put("spec_accept_pct", round(spec_acc, 1))
+
+    # Expert cache hit % (explicit gauge or hits/queries pair)
+    exp_pct = _finite(m.get("xenithium:expert_cache_hit_pct"))
+    if exp_pct is None:
+        eh = _finite(m.get("xenithium:expert_cache_hits_total"))
+        eq = _finite(m.get("xenithium:expert_cache_queries_total"))
+        if eh is not None and eq is not None and eq > 0.0:
+            exp_pct = min(100.0, max(0.0, 100.0 * eh / eq))
+    if exp_pct is not None and 0.0 <= exp_pct <= 100.0:
+        put("expert_cache_hit_pct", round(exp_pct, 1))
+
+    # Spill / preemption counters & optional spill byte gauges
+    for out_k, mk in COUNTER_FIELDS:
+        iv = _as_int(m.get(mk))
+        if iv is not None:
+            put(out_k, iv)
+    for out_k, mk in (("spill_ram_gib", "xenithium:kv_spill_ram_bytes"),
+                      ("spill_nvme_gib", "xenithium:kv_spill_nvme_bytes"),
+                      ("vram_used_gib", "xenithium:vram_used_bytes"),
+                      ("vram_total_gib", "xenithium:vram_total_bytes")):
+        bv = _finite(m.get(mk))
+        if bv is not None and bv >= 0.0:
+            put(out_k, round(bv / (1024.0 ** 3), 2))
+    # Direct GiB pass-through if supplied on copy dict
+    for gk in ("vram_used_gib", "vram_total_gib", "spill_ram_gib", "spill_nvme_gib", "prefill_tps", "tok_per_step", "spec_accept_pct", "expert_cache_hit_pct"):
+        if gk not in ext:
+            gv = _finite(c.get(gk))
+            if gv is not None and gv >= 0.0:
+                put(gk, round(gv, 2 if "gib" in gk or gk == "tok_per_step" else 1))
+    # Real Never-OOM pressure band only when explicit gauge or spill/preemption signals exist
+    if "pressure_band" not in ext:
+        pband_num = _finite(m.get("xenithium:oom_pressure_band"))
+        if pband_num is not None:
+            if pband_num >= 2:
+                put("pressure_band", "high")
+            elif pband_num >= 1:
+                put("pressure_band", "elevated")
+            else:
+                put("pressure_band", "nominal")
+    return ext
+
+
 def build_status_payload(mode, api_base, key_file_path, copies, waiting,
                          tracker=None, sysfs_root="/sys"):
     """Assemble the section 2.4 GET /ui/api/status dict.
@@ -678,13 +805,14 @@ def build_status_payload(mode, api_base, key_file_path, copies, waiting,
         m = metrics if isinstance(metrics, dict) else {}
         name = c.get("name", "")
         tps = tracker.decode_tps(name) if tracker is not None else None
+        tr_rates = tracker.ext_rates(name) if (tracker is not None and hasattr(tracker, "ext_rates")) else {}
         queries = m.get("vllm:prefix_cache_queries_total")
         hits = m.get("vllm:prefix_cache_hits_total")
         hit_rate = None
         if queries is not None and hits is not None and queries > 0:
             hit_rate = hits / queries
         rss = m.get("process_resident_memory_bytes")
-        out_copies.append({
+        entry = {
             "name": name,
             "url": c.get("url", ""),
             "up": bool(c.get("up", False)),
@@ -703,7 +831,11 @@ def build_status_payload(mode, api_base, key_file_path, copies, waiting,
             "prompt_tokens_total": _as_int(m.get("vllm:prompt_tokens_total")),
             "generation_tokens_total": _as_int(m.get(GENERATION_METRIC)),
             "rss_gib": rss / (1024.0 ** 3) if rss is not None else None,
-        })
+        }
+        ext = extract_arc_telemetry(m, c, tr_rates)
+        if ext:
+            entry.update(ext)
+        out_copies.append(entry)
     # c643 F4: GET /ui/api/status is polled every 2 s by the Status tab, so it must not wake a card that
     # is asleep in PCIe D3. skip_suspended=True decides from power/runtime_status alone (zero-wake) and
     # reports the suspended card with the same seven keys, temp/power/fan None -- exactly what the

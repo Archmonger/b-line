@@ -1678,10 +1678,22 @@ def sec_auditor(work):
     all_js = theme_js + "\n" + app_js + "\n" + agent_js + "\n" + agent_web_js + "\n" + chat_js
     all_src = html + "\n" + all_js
 
-    # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched)
+    # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched),
+    # plus strictly the four official static anchor links in index.html (never scripts, styles, images, or fetch()).
     svg_ns = 'var SVG_NS = "http://www.w3.org/2000/svg";'
-    check(S, "no external URLs (http/https) across index.html + JS assets; SVG namespace only in its one constant",
-          not re.search(r"https?://", all_src.replace(svg_ns, "")) and all_src.count("http://www.w3.org/2000/svg") == 1)
+    allowed_urls = (
+        "https://github.com/nxtlvlyt/b-line",
+        "https://huggingface.co/nxtlvltech",
+        "https://x.com/nxtlvltech",
+        "https://github.com/sponsors/nxtlvlyt",
+    )
+    js_no_svg = all_js.replace(svg_ns, "")
+    html_no_links = html
+    for _u in allowed_urls:
+        html_no_links = html_no_links.replace('href="%s"' % _u, 'href=""')
+    check(S, "no unexpected external URLs (http/https) across index.html + JS assets; only SVG namespace + 4 official anchor links",
+          not re.search(r"https?://", js_no_svg) and not re.search(r"https?://", html_no_links)
+          and all_src.count("http://www.w3.org/2000/svg") == 1)
     # Strip comments before checking tags
     code_html = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
     script_tags = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", code_html, flags=re.I)
@@ -1698,9 +1710,18 @@ def sec_auditor(work):
     check(S, "style tags balanced", len(re.findall(r"<style\b", code_html)) == len(re.findall(r"</style>", code_html)))
     code_js = re.sub(r"/\*.*?\*/", " ", all_js, flags=re.S)
     check(S, "no eval( or new Function( across HTML + JS", not re.search(r"\b(eval|Function)\s*\(", code_js) and not re.search(r"\beval\s*\(", html))
-    check(S, "no HTML sinks (innerHTML, outerHTML, insertAdjacentHTML, document.write, DOMParser, srcdoc)",
-          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code_js)
-          and not re.search(r"\bdocument\.write\s*\(", code_js))
+    # Allow srcdoc ONLY on the strictly sandboxed live-preview iframe (sandbox="" + referrerpolicy="no-referrer").
+    sandbox_srcdoc_ok = (
+        code_js.count("srcdoc") == 2
+        and 'frame.setAttribute("sandbox", "");' in chat_js
+        and 'frame.setAttribute("referrerpolicy", "no-referrer");' in chat_js
+        and 'if (frame.getAttribute("sandbox") === "")' in chat_js
+        and 'id="live-preview-frame" class="preview-frame" sandbox="" referrerpolicy="no-referrer"' in html
+    )
+    check(S, "no unsafe HTML sinks (innerHTML, outerHTML, insertAdjacentHTML, document.write, DOMParser, createContextualFragment); srcdoc strictly sandboxed",
+          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment)\b", code_js)
+          and not re.search(r"\bdocument\.write\s*\(", code_js)
+          and sandbox_srcdoc_ok, (code_js.count("srcdoc"), sandbox_srcdoc_ok))
     check(S, "html well-formed enough", b"<html" in html_bytes.lower() and b"</html>" in html_bytes.lower())
     code_src = code_html + "\n" + code_js
     bad = [ln for ln in code_src.splitlines() if "localStorage" in ln and "bline_theme" not in ln]
@@ -1772,7 +1793,7 @@ def sec_auditor(work):
               'id="export-md-btn"', 'id="export-json-btn"', 'id="import-chat-btn"', 'id="agent-composer-slot"',
               'id="composer-hint"', 'id="chat-composer"', 'id="attach-file-btn"', 'id="file-input"',
               'id="attach-btn"', 'id="image-input"', 'id="vision-note"', 'id="img-lightbox"'
-          )) and "Ctrl+Enter to send" in html and "XEN_VISION=1" in html
+          )) and "Ctrl+Enter to send" in html and "--vision 1" in html and "XEN_VISION" not in html
           and 'accept="image/png,image/jpeg,image/webp"' in html and "image/gif" not in html
           and 'id="thinking-chk"' not in html and '<option value="minimal">' not in html)
     check(S, "Setup tab: points to Connect your tools (docs/connect.md) with key-file guidance and no external URLs",
@@ -2273,8 +2294,9 @@ def sec_metrics(work):
           and 'fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),' in app_js
           and "mx.seq = Math.floor(s.seq)" in app_js)
     code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html + "\n" + all_js, flags=re.S), flags=re.S)   # outside comments
-    check(S, "page: no HTML sink in the code (innerHTML, outerHTML, insertAdjacentHTML, DOMParser, srcdoc, createContextualFragment)",
-          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code))
+    check(S, "page: no unsafe HTML sink in the code (innerHTML, outerHTML, insertAdjacentHTML, DOMParser, createContextualFragment); srcdoc only in sandboxed preview",
+          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment)\b", code)
+          and "srcdoc" not in app_js)
     check(S, "page: no inline event handler attributes set from script", not re.search(r"setAttribute\(\s*[\"']on", all_js)
           and not re.search(r"\.on[a-z]+\s*=(?!=)", all_js))
     check(S, "page: SVG elements only through createElementNS(SVG_NS, ...), attributes from code, text via textContent",
@@ -4198,13 +4220,13 @@ async function run() {
   B.verifyAndUnlock("fake-key-123");
   await new Promise(r => realSetTimeout(r, 40));
 
-  // On text-only model: image attach is refused with XEN_VISION=1, while UTF-8 text files work
+  // On text-only model: image attach is refused with --vision 1, while UTF-8 text files work
   const imgOffRes = B.addPendingImageBytes(pngBytes, "shot.png", "image/png");
   const binRes = B.addPendingTextBytes(new Uint8Array([0x41, 0x00, 0x42]), "bin.dat", "application/octet-stream");
   const badUtf8Res = B.addPendingTextBytes(new Uint8Array([0xff, 0xfe, 0xfd]), "bad.txt", "text/plain");
   const bigTxtRes = B.addPendingTextBytes(new Uint8Array(512 * 1024 + 1).fill(65), "huge.txt", "text/plain");
   const okTxtRes = B.addPendingTextBytes(new TextEncoder().encode("def hi():\n    return '<script>x</script> /home/alice/k fake-key-123'\n"), "/home/alice/app.py", "text/x-python");
-  out.text_file_guards = !imgOffRes.ok && imgOffRes.error.indexOf("XEN_VISION=1") >= 0
+  out.text_file_guards = !imgOffRes.ok && imgOffRes.error.indexOf("--vision 1") >= 0
     && !binRes.ok && !badUtf8Res.ok && !bigTxtRes.ok
     && okTxtRes.ok && okTxtRes.item.name === "app.py" && okTxtRes.item.lines === 3;
 

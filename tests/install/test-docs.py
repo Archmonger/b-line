@@ -178,8 +178,16 @@ check("/ui Setup tab mentions Connect your tools and docs/connect.md",
       "Connect your tools" in setup_html and "docs/connect.md" in setup_html)
 check("/ui Setup tab names api_base_url, key_file_path, and key-hygiene rule",
       "api_base_url" in setup_html and "key_file_path" in setup_html and "URLs or logs" in setup_html)
-check("/ui Setup tab adds zero http:// or https:// external URLs",
-      not re.search(r"https?://", setup_html))
+setup_no_official = setup_html
+for _u in (
+    "https://github.com/nxtlvlyt/b-line",
+    "https://huggingface.co/nxtlvltech",
+    "https://x.com/nxtlvltech",
+    "https://github.com/sponsors/nxtlvlyt",
+):
+    setup_no_official = setup_no_official.replace('href="%s"' % _u, 'href=""')
+check("/ui Setup tab adds zero unexpected http:// or https:// external URLs (only 4 official anchor links)",
+      not re.search(r"https?://", setup_no_official))
 
 # 4. Fixed stale doc references stay fixed.
 cookbook = read("docs/b70-cookbook.md")

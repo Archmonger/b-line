@@ -791,11 +791,131 @@
     flush();
   }
 
+  /* ---------------- strictly sandboxed HTML/SVG Live Preview pane --------------------
+     Renders ONLY inside <iframe sandbox="" referrerpolicy="no-referrer"> (empty sandbox:
+     no scripts, no same-origin, no forms, no popups) plus an inner meta CSP with
+     script-src 'none'. Never accesses parent DOM or sessionStorage. */
+  var PREVIEW_LANGS = { "html": true, "htm": true, "svg": true };
+  var previewState = { open: false, minimized: false, mode: "preview", lang: "", code: "" };
+
+  function isPreviewableLang(lang) {
+    return Object.prototype.hasOwnProperty.call(PREVIEW_LANGS, String(lang || "").trim().toLowerCase());
+  }
+
+  function buildSandboxedPreviewDoc(lang, codeText) {
+    var l = String(lang || "").trim().toLowerCase();
+    var body = String(codeText || "");
+    var cspMeta = "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none';\">";
+    if (l === "svg") {
+      return "<!doctype html><html><head>" + cspMeta +
+        "<style>html,body{margin:0;padding:16px;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box;background:#0d1420;color:#edf4fc;font-family:system-ui,sans-serif;}svg{max-width:100%;height:auto;}</style></head><body>" +
+        body + "</body></html>";
+    }
+    return "<!doctype html><html><head>" + cspMeta + "</head><body>" + body + "</body></html>";
+  }
+
+  function setPreviewMode(mode) {
+    previewState.mode = mode === "code" ? "code" : "preview";
+    var isCode = previewState.mode === "code";
+    setHidden($("live-preview-frame"), isCode);
+    setHidden($("live-preview-code"), !isCode);
+    var bp = $("preview-mode-preview"), bc = $("preview-mode-code");
+    if (bp) { bp.setAttribute("aria-pressed", isCode ? "false" : "true"); }
+    if (bc) { bc.setAttribute("aria-pressed", isCode ? "true" : "false"); }
+  }
+
+  function setPreviewMinimized(min) {
+    previewState.minimized = !!min;
+    var pane = $("chat-preview-pane");
+    var shell = $("chat-shell");
+    var head = $("preview-head");
+    var frame = $("live-preview-frame");
+    var codeEl = $("live-preview-code");
+    var rail = $("preview-rail-btn");
+    var isMin = previewState.minimized;
+    if (pane && pane.classList) {
+      if (isMin) { pane.classList.add("minimized"); } else { pane.classList.remove("minimized"); }
+    }
+    if (shell && shell.classList) {
+      if (isMin) { shell.classList.add("preview-minimized"); } else { shell.classList.remove("preview-minimized"); }
+    }
+    setHidden(head, isMin);
+    setHidden(rail, !isMin);
+    if (isMin) {
+      setHidden(frame, true);
+      setHidden(codeEl, true);
+    } else {
+      setPreviewMode(previewState.mode);
+    }
+  }
+
+  function openLivePreview(lang, codeText) {
+    previewState.lang = String(lang || "").trim().toLowerCase();
+    previewState.code = String(codeText || "");
+    previewState.open = true;
+    var pane = $("chat-preview-pane");
+    var shell = $("chat-shell");
+    var frame = $("live-preview-frame");
+    var codeEl = $("live-preview-code");
+    var tog = $("preview-toggle-btn");
+    if (Core.ui && typeof Core.ui.openInspector === "function") {
+      Core.ui.openInspector(false);
+    }
+    if (frame) {
+      frame.setAttribute("sandbox", "");
+      frame.setAttribute("referrerpolicy", "no-referrer");
+      if (frame.getAttribute("sandbox") === "") {
+        frame.setAttribute("srcdoc", buildSandboxedPreviewDoc(previewState.lang, previewState.code));
+      }
+    }
+    if (codeEl) {
+      codeEl.textContent = previewState.code;
+    }
+    setHidden(pane, false);
+    setHidden(tog, false);
+    if (tog) { tog.setAttribute("aria-expanded", "true"); }
+    if (shell && shell.classList) { shell.classList.add("preview-open"); }
+    setPreviewMinimized(false);
+    setPreviewMode("preview");
+    return true;
+  }
+
+  function closeLivePreview() {
+    previewState.open = false;
+    previewState.minimized = false;
+    var pane = $("chat-preview-pane");
+    var shell = $("chat-shell");
+    var frame = $("live-preview-frame");
+    var tog = $("preview-toggle-btn");
+    if (frame) { frame.removeAttribute("srcdoc"); }
+    if (pane && pane.classList) { pane.classList.remove("minimized"); }
+    if (shell && shell.classList) {
+      shell.classList.remove("preview-open");
+      shell.classList.remove("preview-minimized");
+      if (!state.inspectorOpen) {
+        shell.classList.add("inspector-closed");
+      }
+    }
+    setHidden($("preview-head"), false);
+    setHidden($("preview-rail-btn"), true);
+    setHidden(pane, true);
+    if (tog) { tog.setAttribute("aria-expanded", "false"); }
+  }
+
   function renderCodeBlock(lang, codeText) {
     var box = el("div", "md-code");
     var head = el("div", "md-code-head");
     head.appendChild(el("span", null, lang || "code"));
-    head.appendChild(copyButton(function () { return codeText; }, "Copy"));
+    var acts = el("div", "md-code-actions");
+    if (isPreviewableLang(lang)) {
+      var prevBtn = el("button", "tiny ghost", "Preview");
+      prevBtn.type = "button";
+      prevBtn.setAttribute("title", "Open in strictly sandboxed Live Preview (JS disabled)");
+      prevBtn.addEventListener("click", function () { openLivePreview(lang, codeText); });
+      acts.appendChild(prevBtn);
+    }
+    acts.appendChild(copyButton(function () { return codeText; }, "Copy"));
+    head.appendChild(acts);
     box.appendChild(head);
     var pre = el("pre");
     pre.appendChild(el("code", null, codeText));
@@ -1330,6 +1450,9 @@
       toggleBtn.setAttribute("aria-expanded", chatState.settingsOpen ? "true" : "false");
     }
     setHidden($("chat-settings-panel"), !chatState.settingsOpen);
+    if (Core.ui && typeof Core.ui.syncInspSettingsHint === "function") {
+      Core.ui.syncInspSettingsHint();
+    }
     updateContextMeter();
   }
 
@@ -1546,7 +1669,11 @@
   function syncSidebarVisibility() {
     var shell = $("chat-shell");
     var btn = $("sidebar-toggle-btn");
-    if (shell) {
+    if (shell && shell.classList) {
+      shell.classList.add("chat-shell");
+      if (chatState.sidebarCollapsed) { shell.classList.add("sidebar-collapsed"); }
+      else { shell.classList.remove("sidebar-collapsed"); }
+    } else if (shell) {
       shell.className = "chat-shell" + (chatState.sidebarCollapsed ? " sidebar-collapsed" : "");
     }
     if (btn) {
@@ -1785,15 +1912,91 @@
     return Math.max(0, (now - turn.t0) / 1000);
   }
 
+  /* --------------- safe <think> extractor (zero HTML parsing) ------------------------
+     Extracts inline <think>...</think> reasoning blocks outside triple-backtick code fences
+     so models that emit think tags inside delta.content still render collapsible reasoning
+     sections safely via textContent. */
+  function splitThinkTags(rawText) {
+    var s = normalizeEol(String(rawText || ""));
+    if (s.indexOf("<think>") < 0) {
+      return { reasoning: "", content: s, openThink: false };
+    }
+    var reasoningParts = [];
+    var contentParts = [];
+    var i = 0, n = s.length, inFence = false, openThink = false;
+    while (i < n) {
+      if (i === 0 || s.charAt(i - 1) === "\n") {
+        var sp = i;
+        while (sp < n && (s.charAt(sp) === " " || s.charAt(sp) === "\t")) { sp += 1; }
+        if (s.slice(sp, sp + 3) === "```") {
+          inFence = !inFence;
+          contentParts.push(s.slice(i, sp + 3));
+          i = sp + 3;
+          continue;
+        }
+      }
+      if (!inFence && s.slice(i, i + 7) === "<think>") {
+        var start = i + 7;
+        var closeIdx = s.indexOf("</think>", start);
+        if (closeIdx >= 0) {
+          var inner = s.slice(start, closeIdx).trim();
+          if (inner) { reasoningParts.push(inner); }
+          i = closeIdx + 8;
+          while (i < n && s.charAt(i) === "\n") { i += 1; }
+          continue;
+        }
+        var tail = s.slice(start);
+        if (tail.trim()) { reasoningParts.push(tail.replace(/^\n+/, "")); }
+        openThink = true;
+        break;
+      }
+      var nextTick = s.indexOf("```", i);
+      var nextThink = inFence ? -1 : s.indexOf("<think>", i);
+      var stop = n;
+      if (nextTick >= 0 && nextTick < stop) { stop = nextTick; }
+      if (nextThink >= 0 && nextThink < stop) { stop = nextThink; }
+      if (stop === i) {
+        contentParts.push(s.charAt(i));
+        i += 1;
+      } else {
+        contentParts.push(s.slice(i, stop));
+        i = stop;
+      }
+    }
+    return {
+      reasoning: reasoningParts.join("\n\n"),
+      content: contentParts.join(""),
+      openThink: openThink
+    };
+  }
+
   function scheduleTurnRender(turn) {
     if (turn.mdRaf) { return; }
+    function draw() {
+      var viewContent = turn.content;
+      if (viewContent.indexOf("<think>") >= 0) {
+        var parsed = splitThinkTags(viewContent);
+        viewContent = parsed.content;
+        var mergedR = turn.reasoning ? (turn.reasoning + (parsed.reasoning ? "\n\n" + parsed.reasoning : "")) : parsed.reasoning;
+        if (mergedR) {
+          turn.reason.textContent = mergedR;
+          setHidden(turn.details, false);
+          if (parsed.openThink) {
+            setText(turn.summary, "Thinking...");
+          } else if (!turn.tThinkDone) {
+            setText(turn.summary, "Thought");
+          }
+        }
+      }
+      renderMarkdownInto(turn.body, viewContent, true, turn.caret);
+    }
     if (typeof window.requestAnimationFrame === "function") {
       turn.mdRaf = window.requestAnimationFrame(function () {
         turn.mdRaf = 0;
-        renderMarkdownInto(turn.body, turn.content, true, turn.caret);
+        draw();
       });
     } else {
-      renderMarkdownInto(turn.body, turn.content, true, turn.caret);
+      draw();
     }
   }
 
@@ -1835,10 +2038,90 @@
     return b;
   }
 
+  function cloneMessageSafe(m) {
+    if (!m || typeof m !== "object") { return null; }
+    var out = { role: String(m.role || "user"), content: typeof m.content === "string" ? m.content : "" };
+    if (typeof m.reasoning === "string" && m.reasoning) { out.reasoning = m.reasoning; }
+    if (typeof m.think_secs === "number" && isFinite(m.think_secs)) { out.think_secs = m.think_secs; }
+    if (typeof m.stats === "string" && m.stats) { out.stats = m.stats; }
+    if (Array.isArray(m.skills_used) && m.skills_used.length) { out.skills_used = m.skills_used.slice(); }
+    if (Array.isArray(m.attachments) && m.attachments.length) {
+      out.attachments = m.attachments.map(function (a) {
+        if (!a || typeof a !== "object") { return null; }
+        var copy = {};
+        var allowed = ["kind", "name", "mime", "size", "lines", "text", "media_file", "sha256", "width", "height"];
+        for (var ai = 0; ai < allowed.length; ai += 1) {
+          var ak = allowed[ai];
+          if (Object.prototype.hasOwnProperty.call(a, ak)) { copy[ak] = a[ak]; }
+        }
+        return copy;
+      }).filter(Boolean);
+    }
+    return out;
+  }
+
+  function forkChatAt(msgIndex) {
+    var src = currentChatObj();
+    var msgs = Array.isArray(src.messages) ? src.messages : [];
+    if (!msgs.length) {
+      setMsg($("chat-msg"), "Nothing to fork yet: send a message first.", "warn");
+      return Promise.resolve(null);
+    }
+    var idx = (typeof msgIndex === "number" && isFinite(msgIndex)) ? Math.floor(msgIndex) : (msgs.length - 1);
+    if (idx < 0 || idx >= msgs.length) { idx = msgs.length - 1; }
+    var sliced = [];
+    var k, cloned;
+    for (k = 0; k <= idx; k += 1) {
+      cloned = cloneMessageSafe(msgs[k]);
+      if (cloned) { sliced.push(cloned); }
+    }
+    var baseTitle = String(src.title || "New chat").replace(/\s*\(branch\)$/i, "");
+    var safeParams = {};
+    if (src.params && typeof src.params === "object") {
+      ["temperature", "top_p", "max_tokens"].forEach(function (pk) {
+        if (typeof src.params[pk] === "number" && isFinite(src.params[pk])) { safeParams[pk] = src.params[pk]; }
+      });
+    }
+    var payload = {
+      title: baseTitle + " (branch)",
+      model: src.model || state.model || "",
+      preset_id: src.preset_id || "default",
+      system_prompt: src.system_prompt || "",
+      params: safeParams,
+      messages: sliced
+    };
+    return storeCreateChat(payload).then(function (created) {
+      if (!created || !created.id) {
+        setMsg($("chat-msg"), "Could not create branched conversation.", "bad");
+        return null;
+      }
+      return selectSavedChat(created.id).then(function () {
+        setMsg($("chat-msg"), "Branched conversation (" + sliced.length + " message" + (sliced.length === 1 ? "" : "s") + ").", "ok");
+        return refreshSidebar().then(function () { return created; });
+      });
+    });
+  }
+
+  function makeForkButton(msgIndex) {
+    var b = el("button", "tiny ghost", "Fork");
+    b.type = "button";
+    b.setAttribute("title", "Branch a new conversation from this message");
+    b.addEventListener("click", function () { forkChatAt(msgIndex); });
+    return b;
+  }
+
   function finishAssistantTurn(turn, aborted, errorMsg) {
     if (turn.mdRaf && typeof window.cancelAnimationFrame === "function") {
       window.cancelAnimationFrame(turn.mdRaf);
       turn.mdRaf = 0;
+    }
+    if (turn.content.indexOf("<think>") >= 0) {
+      var splitEnd = splitThinkTags(turn.content);
+      if (splitEnd.reasoning) {
+        turn.reasoning = turn.reasoning ? (turn.reasoning + "\n\n" + splitEnd.reasoning) : splitEnd.reasoning;
+        turn.reason.textContent = turn.reasoning;
+      }
+      turn.content = splitEnd.content;
     }
     renderMarkdownInto(turn.body, turn.content, false, null);
     if (turn.reasoning) {
@@ -1858,6 +2141,15 @@
       ? turn.usage.prompt_tokens : null;
     var decodeSecs = (turn.tFirstToken > 0 && secs > turn.tFirstToken) ? (secs - turn.tFirstToken) : secs;
     var tps = gen !== null ? (gen / Math.max(decodeSecs, 1e-6)) : null;
+    if (Core.ui && typeof Core.ui.updateLastTurnStats === "function") {
+      Core.ui.updateLastTurnStats({
+        tps: tps,
+        ttft: turn.tFirstToken > 0 ? turn.tFirstToken : null,
+        prompt: prompt,
+        completion: gen,
+        secs: secs
+      });
+    }
     var bits = [];
     bits.push("prompt " + (prompt !== null ? prompt : "n/a"));
     bits.push("completion " + (gen !== null ? gen : turn.content.length));
@@ -1877,12 +2169,23 @@
     }
     turn.tools.appendChild(copyButton(function () { return turn.content; }, "Copy reply"));
     turn.tools.appendChild(makeRegenerateButton());
+    turn.tools.appendChild(makeForkButton(null));
+    if (Core.ui && typeof Core.ui.updateInspector === "function") {
+      Core.ui.updateInspector();
+    }
   }
 
-  function renderSavedAssistantTurn(saved, isLast) {
+  function renderSavedAssistantTurn(saved, isLast, msgIndex) {
     var art = el("article", "msg assistant");
     var reasoning = typeof saved.reasoning === "string" ? saved.reasoning : "";
     var content = typeof saved.content === "string" ? saved.content : "";
+    if (content.indexOf("<think>") >= 0) {
+      var splitSaved = splitThinkTags(content);
+      if (splitSaved.reasoning) {
+        reasoning = reasoning ? (reasoning + "\n\n" + splitSaved.reasoning) : splitSaved.reasoning;
+      }
+      content = splitSaved.content;
+    }
     var det = el("details", "reasoning");
     var thinkSecs = (typeof saved.think_secs === "number" && isFinite(saved.think_secs))
       ? saved.think_secs
@@ -1907,6 +2210,7 @@
     }
     tools.appendChild(copyButton(function () { return content; }, "Copy reply"));
     if (isLast) { tools.appendChild(makeRegenerateButton()); }
+    tools.appendChild(makeForkButton(msgIndex));
     art.appendChild(tools);
     /* c643 F13b: a saved assistant turn carries the slugs it used, so the "Used skill" pills survive a
        chat reload instead of disappearing until the next live turn. Strings become {slug, name}; the
@@ -2560,7 +2864,7 @@
         }
       } else if (t.role === "assistant") {
         var aText = typeof t.content === "string" ? t.content : "";
-        renderSavedAssistantTurn(t, i === msgs.length - 1);
+        renderSavedAssistantTurn(t, i === msgs.length - 1, i);
         state.history.push({ role: "assistant", content: aText });
         if (t.usage) { chatState.lastUsage = t.usage; }
       }
@@ -2697,7 +3001,7 @@
 
   function addPendingImageBytes(input, filename, claimedMime) {
     if (!modelSupportsVision(state.model)) {
-      var vmsg = "Vision is off on this model. Restart B-Line with XEN_VISION=1 on a vision-capable model to attach images.";
+      var vmsg = "Vision is off on this model. Restart B-Line with --vision 1 on a vision-capable model to attach images.";
       setMsg($("chat-msg"), vmsg, "warn");
       return { ok: false, error: vmsg };
     }
@@ -2857,12 +3161,12 @@
       attachBtn.setAttribute("aria-disabled", canVision ? "false" : "true");
       attachBtn.setAttribute("title", canVision
         ? "Attach PNG, JPEG, or WebP images (up to 6 MiB, max 4 per message)"
-        : "Vision is off on this server. Start with XEN_VISION=1 on a vision-capable model to attach images.");
+        : "Vision is off on this server. Start with --vision 1 on a vision-capable model to attach images.");
     }
     setHidden($("vision-note"), canVision);
     if (!canVision && chatState.pendingImages.length) {
       clearPendingImages();
-      setMsg($("chat-msg"), "Cleared pending image(s): selected model does not accept image input (start with XEN_VISION=1).", "warn");
+      setMsg($("chat-msg"), "Cleared pending image(s): selected model does not accept image input (start with --vision 1).", "warn");
     }
     updateContextMeter();
   }
@@ -3002,6 +3306,9 @@
     var send = $("send-btn"), stop = $("stop-btn");
     if (send) { send.disabled = busy; }
     if (stop) { stop.disabled = !busy; }
+    if (Core.ui && typeof Core.ui.updateStreaming === "function") {
+      Core.ui.updateStreaming(busy);
+    }
   }
 
   function stopStream(silent) {
@@ -3262,7 +3569,7 @@
     }
     var canVision = modelSupportsVision(state.model);
     if (pendingImgs.length > 0 && !canVision) {
-      setMsg($("chat-msg"), "Vision is off on this model. Start B-Line with XEN_VISION=1 on a vision-capable model.", "warn");
+      setMsg($("chat-msg"), "Vision is off on this model. Start B-Line with --vision 1 on a vision-capable model.", "warn");
       return Promise.resolve(null);
     }
 
@@ -3425,6 +3732,10 @@
 
   function onLock() {
     stopStream(true);
+    closeLivePreview();
+    previewState.code = "";
+    previewState.lang = "";
+    setHidden($("preview-toggle-btn"), true);
     clearPendingAttachments();
     revokeAllBlobUrls();
     if (skillsCtrl) { skillsCtrl.reset(); }
@@ -3475,15 +3786,19 @@
         syncSidebarVisibility();
       });
     }
+    function startRenameActiveChat() {
+      if (chatState.activeChat && chatState.activeChat.id) {
+        chatState.renamingId = chatState.activeChat.id;
+        chatState.sidebarCollapsed = false;
+        syncSidebarVisibility();
+        renderSidebar();
+      }
+    }
     if ($("chat-title-text")) {
-      $("chat-title-text").addEventListener("click", function () {
-        if (chatState.activeChat && chatState.activeChat.id) {
-          chatState.renamingId = chatState.activeChat.id;
-          chatState.sidebarCollapsed = false;
-          syncSidebarVisibility();
-          renderSidebar();
-        }
-      });
+      $("chat-title-text").addEventListener("click", startRenameActiveChat);
+    }
+    if ($("insp-rename-btn")) {
+      $("insp-rename-btn").addEventListener("click", startRenameActiveChat);
     }
     if ($("chat-search-input")) {
       $("chat-search-input").addEventListener("input", function () {
@@ -3519,11 +3834,50 @@
         clearChatHistory();
       });
     }
+    if ($("preview-toggle-btn")) {
+      $("preview-toggle-btn").addEventListener("click", function () {
+        if (previewState.open) { closeLivePreview(); }
+        else if (previewState.code) { openLivePreview(previewState.lang, previewState.code); }
+      });
+    }
+    if ($("preview-min-btn")) {
+      $("preview-min-btn").addEventListener("click", function () { setPreviewMinimized(true); });
+    }
+    if ($("preview-rail-btn")) {
+      $("preview-rail-btn").addEventListener("click", function () { setPreviewMinimized(false); });
+    }
+    if ($("preview-close-btn")) {
+      $("preview-close-btn").addEventListener("click", closeLivePreview);
+    }
+    if ($("preview-mode-preview")) {
+      $("preview-mode-preview").addEventListener("click", function () { setPreviewMode("preview"); });
+    }
+    if ($("preview-mode-code")) {
+      $("preview-mode-code").addEventListener("click", function () { setPreviewMode("code"); });
+    }
     if ($("chat-settings-btn")) {
       $("chat-settings-btn").addEventListener("click", function () {
         chatState.settingsOpen = !chatState.settingsOpen;
         syncSettingsUI();
+        if (chatState.settingsOpen && Core.ui && typeof Core.ui.openInspector === "function") {
+          Core.ui.openInspector(true);
+        }
       });
+    }
+    if ($("insp-settings-toggle")) {
+      $("insp-settings-toggle").addEventListener("click", function () {
+        chatState.settingsOpen = !chatState.settingsOpen;
+        syncSettingsUI();
+      });
+    }
+    if (Core.ui && typeof Core.ui.registerSettingsSetter === "function") {
+      Core.ui.registerSettingsSetter(function (open) {
+        chatState.settingsOpen = !!open;
+        syncSettingsUI();
+      });
+    }
+    if (Core.ui && typeof Core.ui.registerPreviewCloser === "function") {
+      Core.ui.registerPreviewCloser(closeLivePreview);
     }
     if ($("preset-select")) {
       $("preset-select").addEventListener("change", function () {
@@ -3643,7 +3997,7 @@
     if ($("attach-btn") && $("image-input")) {
       $("attach-btn").addEventListener("click", function () {
         if (!modelSupportsVision(state.model)) {
-          setMsg($("chat-msg"), "Vision is off on this server. Start B-Line with XEN_VISION=1 on a vision-capable model to attach images.", "warn");
+          setMsg($("chat-msg"), "Vision is off on this server. Start B-Line with --vision 1 on a vision-capable model to attach images.", "warn");
           return;
         }
         $("image-input").click();
@@ -3751,6 +4105,15 @@
     buildWireMessageFromDoc: buildWireMessageFromDoc,
     formatUserTextWithFiles: formatUserTextWithFiles,
     renderMarkdown: renderMarkdown,
+    splitThinkTags: splitThinkTags,
+    isPreviewableLang: isPreviewableLang,
+    buildSandboxedPreviewDoc: buildSandboxedPreviewDoc,
+    openLivePreview: openLivePreview,
+    closeLivePreview: closeLivePreview,
+    setPreviewMode: setPreviewMode,
+    setPreviewMinimized: setPreviewMinimized,
+    syncSidebarVisibility: syncSidebarVisibility,
+    onChatLock: onLock,
     isSafeHref: isSafeHref,
     isValidMediaFilename: isValidMediaFilename,
     sniffImageBytes: sniffImageBytes,
@@ -3764,6 +4127,7 @@
     revokeAllBlobUrls: revokeAllBlobUrls,
     formatBytes: formatBytes,
     newChat: newChat,
+    forkChatAt: forkChatAt,
     clearChatHistory: clearChatHistory,
     selectSavedChat: selectSavedChat,
     renameChat: renameChat,
