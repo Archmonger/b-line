@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -114,6 +115,32 @@ void GraftSlotTracker::snap_fork(int dst_slot, int snap_id) {
 void GraftSlotTracker::snap_free(int snap_id) {
   if (snap_id < 0 || snap_id >= static_cast<int>(snap_bridges_.size())) return;
   snap_bridges_[static_cast<size_t>(snap_id)].reset();
+}
+
+void GraftSlotTracker::snap_write_record(int snap_id, char *dst) const {
+  static_assert(4 + 20 + 3 + CausalUtf8Bridge::kDefaultWindowBytes <= kBridgeRecordBytes);
+  std::memset(dst, 0, kBridgeRecordBytes);
+  if (snap_id < 0 || snap_id >= static_cast<int>(snap_bridges_.size())) return;
+  const std::vector<uint8_t> b = snap_bridges_[static_cast<size_t>(snap_id)].serialize_snapshot();
+  if (b.size() > kBridgeRecordBytes - 4) throw std::length_error("engram_graft: bridge record too long");
+  const uint32_t n = static_cast<uint32_t>(b.size());
+  std::memcpy(dst, &n, sizeof n);
+  std::memcpy(dst + sizeof n, b.data(), b.size());
+}
+
+bool GraftSlotTracker::slot_read_record(int slot, const char *src) {
+  if (slot < 0 || slot >= static_cast<int>(slot_bridges_.size())) return false;
+  reset_slot(slot);
+  uint32_t n = 0;
+  std::memcpy(&n, src, sizeof n);
+  if (n == 0 || n > kBridgeRecordBytes - sizeof n) return false;
+  try {
+    slot_bridges_[static_cast<size_t>(slot)] = CausalUtf8Bridge::deserialize_snapshot(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(src + sizeof n), n));
+  } catch (const std::exception &) {
+    return false;
+  }
+  return true;
 }
 
 void GraftSlotTracker::extract_piece(int32_t token_id, std::string &piece) const {

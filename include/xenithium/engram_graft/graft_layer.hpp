@@ -115,6 +115,9 @@ class GraftLayer {
   void snap_restore(int slot, int snap_id) { tracker_.snap_restore(slot, snap_id); }
   void snap_fork(int dst_slot, int snap_id) { tracker_.snap_fork(dst_slot, snap_id); }
   void snap_free(int snap_id) { tracker_.snap_free(snap_id); }
+  static constexpr size_t kBridgeRecordBytes = GraftSlotTracker::kBridgeRecordBytes;
+  void snap_write_record(int snap_id, char *dst) const { tracker_.snap_write_record(snap_id, dst); }
+  bool slot_read_record(int slot, const char *src) { return tracker_.slot_read_record(slot, src); }
   void commit_verify(int slot, int32_t accepted_node) { tracker_.commit_verify(slot, accepted_node); }
 
   // High-level forward-pass hooks launched BEFORE Layer 0:

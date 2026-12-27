@@ -665,8 +665,10 @@ struct EngineModel::Impl {
   size_t spill_snap_bytes_total() const {
     size_t tot = loc_shard_bytes * kv_reps.size();
     for (size_t b : df_card_bytes) tot += b;
-    return tot;
+    return tot + graft_rec_bytes();
   }
+  // The Engram graft's text window of the snapshot, last in the snapshot part of a record (after the drafter's rings).
+  size_t graft_rec_bytes() const { return graft ? engram_graft::GraftLayer::kBridgeRecordBytes : 0; }
 
   size_t spill_payload_bytes_for_pages(int n_glob_pages) const {
     return spill_snap_bytes_total() + static_cast<size_t>(n_glob_pages) * glob_page_shard_bytes * kv_reps.size();
@@ -4920,6 +4922,10 @@ uint64_t EngineModel::snap_spill(int slot, int id) {
         dst_p += nb;
       }
     }
+    if (impl_->graft) {
+      impl_->graft->snap_write_record(id, dst_p);
+      dst_p += impl_->graft_rec_bytes();
+    }
     // Stream active global KV pages from unique kv_reps cards in parallel via per-card pinned bounce buffers.
     if (n_glob > 0) {
       std::vector<std::vector<Impl::DevSpan>> spans(n_reps);
@@ -4951,6 +4957,11 @@ uint64_t EngineModel::snap_spill(int slot, int id) {
   for (int c = 0; c < impl_->C; ++c) {
     const size_t nb = impl_->df_card_bytes[static_cast<size_t>(c)];
     if (nb > 0 && !out.write(s.host[static_cast<size_t>(c)].data() + impl_->loc_shard_bytes, nb)) return 0;
+  }
+  if (impl_->graft) {
+    std::array<char, engram_graft::GraftLayer::kBridgeRecordBytes> rec{};
+    impl_->graft->snap_write_record(id, rec.data());
+    if (!out.write(rec.data(), rec.size())) return 0;
   }
   if (n_glob > 0) {
     for (size_t ri = 0; ri < n_reps; ++ri) {
@@ -5019,7 +5030,8 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
       df_ptrs[static_cast<size_t>(c)] = df_base + df_off;
       df_off += impl_->df_card_bytes[static_cast<size_t>(c)];
     }
-    const char *glob_base = df_base + df_off;
+    const char *graft_rec = df_base + df_off;
+    const char *glob_base = graft_rec + impl_->graft_rec_bytes();
 
     if (impl_->dflash) impl_->dflash->settle(slot, 0);
     std::vector<int> all_cards(static_cast<size_t>(impl_->C));
@@ -5038,8 +5050,12 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
       impl_->reset_slot_transient(slot);
       return false;
     }
-    impl_->pos[static_cast<size_t>(slot)] = rec.meta.pos;
     impl_->reset_slot_transient(slot);
+    if (impl_->graft && !impl_->graft->slot_read_record(slot, graft_rec)) {
+      impl_->pos[static_cast<size_t>(slot)] = 0;
+      return false;
+    }
+    impl_->pos[static_cast<size_t>(slot)] = rec.meta.pos;
     return true;
   }
 
@@ -5152,9 +5168,12 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
     impl_->reset_slot_transient(slot);
     return false;
   }
-  impl_->pos[static_cast<size_t>(slot)] = meta.pos;
   impl_->reset_slot_transient(slot);
-  if (impl_->graft) impl_->graft->reset_slot(slot);
+  if (impl_->graft && !impl_->graft->slot_read_record(slot, df_base + df_off)) {
+    impl_->pos[static_cast<size_t>(slot)] = 0;
+    return false;
+  }
+  impl_->pos[static_cast<size_t>(slot)] = meta.pos;
   return true;
 }
 

@@ -16,6 +16,7 @@ B-Line's cross-model Engram grafting engine (`src/engram_graft/`) and adapter we
 2. **Async Layer-0 Overlap (`src/engram_graft/slot_tracker.cpp`, `src/engram_graft/graft_layer.cpp`):** While the GPU executes `embed + Layer 0` (`exec_l0` SYCL graph split), a dedicated worker thread performs donor tokenization, Layer-1 hashing, and `RowCache` gather concurrently.
 3. **Native ESIMD XMX BF16 DPAS Projection + Sparse Gate:** Fused FP8 E4M3/UE8M0 dequantization + RMSNorm feeds stacked `[W_key; W_val]` BF16 XMX `dpas` GEMM, followed by a calibrated sparse gate (`max(0, sigmoid(z) - tau)`) injected into Layer 1's residual stream (`alpha * gamma * g_tilde * v`).
 4. **Tier-2 KV Spill-Tag Isolation:** Active graft settings are mixed into `combine_spill_tag()` so ungrafted KV spill files are never mixed with grafted sessions.
+5. **Muse shared KV pool (`--kv-pool-tokens N`):** runs together with the graft (`--tp 1 --kv int8`). The graft adds to the residual before layer 1 and never addresses KV pages. With `--kv-spill-dir`, the slot's UTF-8 window is saved in the snapshot record (RAM and disk), so a sequence that is spilled and reloaded looks up the same rows as one that stayed on the card.
 
 ## 1-Command Manifest Setup (`scripts/make-engram-json.py`)
 

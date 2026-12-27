@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -79,10 +80,11 @@ void check(const serve::Options &o) {
     if (o.kv != "int8") throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --kv int8 only (got --kv " + o.kv + ")");
     if (o.kv_pool_tokens < o.context)
       throw serve::OptionError("Muse KV pool (--kv-pool-tokens " + std::to_string(o.kv_pool_tokens) + ") must be at least --context (" + std::to_string(o.context) + ")");
-    if (o.qsa_model.empty() && o.engram_graft.empty() && !muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"))) {
-      // the supported pool combinations: drafter, prefix cache, spill and vision are covered
+    if (o.qsa_model.empty() && !muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"))) {
+      // the supported pool combinations: drafter, prefix cache, spill, vision and the Engram graft are covered
+      // (vision only replaces input embeddings, the graft only adds to the residual before layer 1; positions and KV are untouched)
     } else {
-      throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) requires --kv int8 --tp 1 without --qsa-model, --engram-graft, or XEN_MUSE_KV_HOST=1");
+      throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) requires --kv int8 --tp 1 without --qsa-model or XEN_MUSE_KV_HOST=1");
     }
   }
   if (!o.engram_graft.empty()) {
@@ -308,6 +310,11 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
       m.kv_gib += r.resident_bytes / G;
     else
       m.weights_gib += r.resident_bytes / G;
+  }
+  if (!o.engram_graft.empty()) {
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(o.engram_graft, ec);  // the adapter lies on every card
+    if (!ec) m.weights_gib += static_cast<double>(n) * o.tp / G;
   }
   if (o.kv_pool_tokens > 0) {
     const int64_t glob_pages = (o.context + 63) / 64;

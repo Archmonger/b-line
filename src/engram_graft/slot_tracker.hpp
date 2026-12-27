@@ -59,6 +59,13 @@ class GraftSlotTracker {
   void snap_fork(int dst_slot, int snap_id);
   void snap_free(int snap_id);
 
+  // A snapshot's bridge as one fixed-size record (u32 length, the serialized bridge, zero padding), for a Tier-2 spill:
+  // without it a sequence that comes back from RAM or NVMe hashes its next tokens over an empty text window.
+  static constexpr size_t kBridgeRecordBytes = 288;  // 4 + 20 (header) + 3 (pending) + 256 (window), rounded up
+  void snap_write_record(int snap_id, char *dst) const;
+  // False (and the slot's bridge is empty) when the record is damaged: the caller must not use the restored state.
+  bool slot_read_record(int slot, const char *src);
+
   // Advance slot's bridge sequentially across `tokens[0..n-1]` (prefill chunk) and fill
   // `out_ids` (`n * 24` Layer-1 row IDs) + `out_valid` (`n` flags, 0 or 1).
   // When `skip_hash == true` (e.g. `alpha == 0.0f` bypass), still advances causal UTF-8 state
@@ -113,6 +120,8 @@ class GraftSlotTracker {
 
   // Inspect committed suffix for testing/debugging.
   std::string_view slot_committed_view(int slot) const;
+  void set_slot_bridge_for_test(int slot, const CausalUtf8Bridge &b) { slot_bridges_.at(static_cast<size_t>(slot)) = b.clone(); }
+  const CausalUtf8Bridge &slot_bridge_for_test(int slot) const { return slot_bridges_.at(static_cast<size_t>(slot)); }
 
  private:
   void extract_piece(int32_t token_id, std::string &piece) const;

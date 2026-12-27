@@ -802,6 +802,34 @@ void test_slot_tracker_and_donor_resolver(const fs::path &tmp) {
   tr.reset_slot(0);
   check(tr.slot_committed_view(0).empty(), "GraftSlotTracker reset_slot clears state");
 
+  // 2b. A snapshot's text window survives a Tier-2 record: the same view and the same next step as the slot it came from
+  {
+    using Tr = EG::GraftSlotTracker;
+    for (const std::string &text : {std::string("the Compton effect"), std::string(300, 'x') + " long", std::string("caf\xC3"), std::string()}) {
+      EG::CausalUtf8Bridge ref;
+      for (char ch : text) (void)ref.step(std::string_view(&ch, 1));
+      Tr a, b;
+      a.init_slots(1, 1);
+      b.init_slots(2, 1);
+      a.set_slot_bridge_for_test(0, ref);
+      a.snap_save(0, 0);
+      std::vector<char> rec(Tr::kBridgeRecordBytes, char(0x5a));
+      a.snap_write_record(0, rec.data());
+      a.reset_slot(0);
+      check(b.slot_read_record(1, rec.data()), "bridge record reads back");
+      check(b.slot_committed_view(1) == ref.committed_view(), "bridge record keeps the text window");
+      EG::CausalUtf8Bridge back = b.slot_bridge_for_test(1), cold;
+      const std::string next = text == "caf\xC3" ? "\xA9 au" : " lait";
+      const auto want = ref.step(next), got = back.step(next);
+      check(want.valid_commit == got.valid_commit && want.window == got.window, "bridge record: the next token sees the same window");
+      if (!text.empty()) check(cold.step(next).window != want.window, "an empty bridge would have hashed another window");
+      rec[5] ^= 0x7f;  // the magic
+      check(!b.slot_read_record(1, rec.data()) && b.slot_committed_view(1).empty(), "a damaged bridge record is refused");
+    }
+    std::vector<char> zero(Tr::kBridgeRecordBytes, 0);
+    check(!tr.slot_read_record(0, zero.data()), "an empty bridge record is refused");
+  }
+
   // 3. Default cache config enables prefault unless explicitly disabled by env
   if (!std::getenv("XEN_DS41_ENGRAM_CACHE_PREFAULT")) {
     const auto dcfg = EG::default_graft_cache_config();
