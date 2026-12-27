@@ -14,7 +14,7 @@
       "preset": "qwen4-35b-a3b",
       "local_dir_name": "qwen4-35b-a3b-w4",
       "repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-int4",
-      "drafter_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "drafter_repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4",
       "drafter_local_name": "qwen4-35b-a3b-dflash2",
       "manifest": "qwen4-35b-a3b-bline-int4.sha256",
       "download_gib": 45,
@@ -45,7 +45,7 @@
       "size_source": "docs/install.md step 4 'about 45 GB'; scripts/install.sh BAKED_DL_GIB=45 BAKED_NEED_GIB=60. Disk: docs/install.md 'about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter' = 61 GiB.",
       "ram_source": "scripts/install.sh RAM rule, drift-checked by check-catalog.py: ENGRAM_GIB (21) + RAM_MARGIN_GIB (8) = 29 GiB free for every copy, on 1 or 2 cards. docs/install.md: 'each server copy holds a 21 GB table in RAM and wants 8 GiB spare'.",
       "vram_source": "24 GB or more per card: 32 GB Arc Pro B70 / B65 (PCI e223 / e222) run it at full size; a 24 GB Arc Pro B60 (e211) is accepted since rc2 with a smaller preset (XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0, written by scripts/install.sh into copies.env; docs/install.md: 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; README Replications rows 2x B60 332 tok/s and 1x B60 201 tok/s)",
-      "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). The DFlash2 drafter is RadixArk's (Apache-2.0, checked 8 Dec 2026; docs/drafting.md): scripts/install.sh downloads it to your disk and never re-hosts it.",
+      "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). Default drafter is B-Line DBlaze-V4 (Apache-2.0, retrained from RadixArk's Apache-2.0 DFlash2 base; docs/drafting.md).",
       "install_mode": "bline_install_sh",
       "install_args": [
         "--bits",
@@ -80,7 +80,7 @@
         },
         {
           "file": "docs/drafting.md",
-          "text": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B"
+          "text": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4"
         },
         {
           "file": "docs/install.md",
@@ -111,12 +111,11 @@
       "recommended_hardware": "2x Arc Pro B70/B65 (32 GB) for 1M context, 1x B70/B65 (192K), 1x-2x B60 (24 GB, 128K preset), 12-16 GB B580/B50 (--small-cards), or 64 GB Panther Lake iGPU",
       "footprint_summary": "45 GB download, 61 GB on disk (incl. 1 GB drafter); 24-32 GB VRAM/card; 29 GiB system RAM per copy (11 GiB in low-RAM mode)",
       "kv_note": "int8-v4 KV cache (8-bit keys + 4-bit values): fits 1,048,576 tokens across 16 slots on 2x B70 (192K on 1x B70, 128K on 24 GB B60); optional QAT FP4 round-trip via XEN_KV_FP4_QAT=1.",
-      "optional_drafter_repo": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B",
       "feature_notes": [
         {
           "kind": "drafter",
-          "name": "Drafter (DFlash-2 default + optional DBlaze-FT)",
-          "summary": "Installs RadixArk DFlash-2 (~0.8 GB) by default for ~2.4x faster lossless replies; optional B-Line DBlaze-FT (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, --drafter-feat-tap 1) adds +15-17% speed on agent & tool calls."
+          "name": "Drafter (B-Line DBlaze-V4 default, < 0.5 GB VRAM)",
+          "summary": "Installs B-Line DBlaze-V4 (nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4, Apache-2.0, ~218 MB INT4 / ~400 MB INT8 VRAM) by default for 357 tok/s greedy / 320 tok/s T=1.0 on 1x B70, 488 / 445 tok/s on 2x B70, and +111% faster agent tool calls."
         },
         {
           "kind": "engram",
@@ -145,7 +144,7 @@
       "preset": "qwen4-35b-a3b-w8",
       "local_dir_name": "qwen4-35b-a3b-w8",
       "repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-int8",
-      "drafter_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "drafter_repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4",
       "drafter_local_name": "qwen4-35b-a3b-dflash2",
       "manifest": "qwen4-35b-a3b-bline-int8.sha256",
       "download_gib": 60,
@@ -175,7 +174,7 @@
       "size_source": "docs/install.md: 'about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter' = 66 GiB; scripts/install.sh BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65.",
       "ram_source": "scripts/install.sh RAM rule, drift-checked by check-catalog.py: a 1-card 8-bit copy keeps the experts that do not fit its card in host RAM, so W8_NEED = ENGRAM_GIB (21) + W8_ONE_CARD_EXPERTS_GIB (30) + RAM_MARGIN_GIB (8) = 59 GiB; a 2-card copy needs only the 29 GiB. docs/install.md: 'the installer wants 59 GiB free for the first 1-card copy and 51 GiB more for each further one'.",
       "vram_source": "32 GB Arc Pro B70 / B65. docs/server-env.md XEN_W8_ONE_CARD: 'the int8 experts alone take 30.1 GiB of a 31.3 GiB card'; on one card the copy runs with XEN_W8_ONE_CARD=1 and vision off.",
-      "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0); the int8 experts are nxtlvltech's own round-to-nearest bake of the originals (docs/qwen4-quant.md). Drafter as the 4-bit entry: RadixArk's DFlash2 (Apache-2.0, checked 8 Dec 2026).",
+      "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0); the int8 experts are nxtlvltech's own round-to-nearest bake of the originals (docs/qwen4-quant.md). Default drafter is B-Line DBlaze-V4 (Apache-2.0, retrained from RadixArk's DFlash2 base).",
       "install_mode": "bline_install_sh",
       "install_args": [
         "--bits",
@@ -198,7 +197,7 @@
         },
         {
           "file": "docs/drafting.md",
-          "text": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B"
+          "text": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4"
         },
         {
           "file": "docs/install.md",
@@ -236,12 +235,11 @@
       "recommended_hardware": "2x Arc Pro B70/B65 (32 GB, 29 GiB RAM) recommended; 1x B70/B65 supported with 59 GiB system RAM",
       "footprint_summary": "60 GB download, 66 GB on disk (incl. 1 GB drafter); 32 GB VRAM/card; 29 GiB system RAM on 2 cards (59 GiB RAM on 1 card)",
       "kv_note": "int8-v4 KV cache (8-bit keys + 4-bit values) pairs full 8-bit expert weights with multi-slot long-context memory.",
-      "optional_drafter_repo": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B",
       "feature_notes": [
         {
           "kind": "drafter",
-          "name": "Drafter (DFlash-2 default + optional DBlaze-FT)",
-          "summary": "Includes RadixArk DFlash-2 by default; optional B-Line DBlaze-FT (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, --drafter-feat-tap 1) accelerates agent and tool-calling turns."
+          "name": "Drafter (B-Line DBlaze-V4 default, < 0.5 GB VRAM)",
+          "summary": "Includes B-Line DBlaze-V4 (nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4, Apache-2.0) by default for faster lossless chat, coding, and agent tool-calling turns."
         },
         {
           "kind": "engram",
@@ -270,7 +268,7 @@
       "preset": "qwen4-35b-a3b",
       "local_dir_name": "qwen4-35b-a3b-w4",
       "repo": "Qwen/Qwen4-35B-A3B",
-      "drafter_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "drafter_repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4",
       "drafter_local_name": "qwen4-35b-a3b-dflash2",
       "manifest": "qwen4-35b-a3b.sha256",
       "download_gib": 106,
@@ -300,7 +298,7 @@
       "size_source": "docs/install.md: 'about 106 GB' for Qwen's BF16 originals; 'about 190 GB when starting from nothing (106 GB source, 58 GB baked model, 21 GB work folder; the work folder can be deleted afterwards)'.",
       "ram_source": "Serving the bake is the 4-bit model: scripts/install.sh ENGRAM_GIB (21) + RAM_MARGIN_GIB (8) = 29 GiB, drift-checked by check-catalog.py. The bake itself is CPU-only and costs disk, not host RAM (docs/install.md step 5).",
       "vram_source": "24 GB or more per card: 32 GB Arc Pro B70 / B65 (PCI e223 / e222) run it at full size; a 24 GB Arc Pro B60 (e211) is accepted since rc2 with a smaller preset (XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0, written by scripts/install.sh into copies.env; docs/install.md: 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; README Replications rows 2x B60 332 tok/s and 1x B60 201 tok/s)",
-      "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). scripts/b70/bake.sh re-bakes the originals locally (round-to-nearest, no calibration data); nothing is re-hosted. Drafter as the 4-bit entry: RadixArk's DFlash2 (Apache-2.0, checked 8 Dec 2026).",
+      "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). scripts/b70/bake.sh re-bakes the originals locally (round-to-nearest, no calibration data); nothing is re-hosted. Default drafter is B-Line DBlaze-V4 (Apache-2.0, retrained from RadixArk's DFlash2 base).",
       "install_mode": "bline_install_sh",
       "install_args": [
         "--from-source"
@@ -344,8 +342,8 @@
       "feature_notes": [
         {
           "kind": "drafter",
-          "name": "Drafter (DFlash-2 / optional DBlaze-FT)",
-          "summary": "Downloads RadixArk DFlash-2 automatically; compatible with optional B-Line DBlaze-FT (--drafter-feat-tap 1)."
+          "name": "Drafter (B-Line DBlaze-V4 default)",
+          "summary": "Downloads B-Line DBlaze-V4 (nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4, Apache-2.0) automatically for faster lossless decoding."
         },
         {
           "kind": "engram",

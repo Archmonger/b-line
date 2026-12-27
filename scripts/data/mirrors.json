@@ -46,14 +46,14 @@
       "mirrors": [
         {
           "name": "huggingface",
-          "url_template": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/{rev}/{path}",
-          "rev": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+          "url_template": "https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4/resolve/{rev}/{path}",
+          "rev": "99772ed0c7b45cf7c1a4cced3c1a8891c884301b",
           "auth_env": "HF_TOKEN"
         },
         {
           "name": "hf-mirror",
-          "url_template": "https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/{rev}/{path}",
-          "rev": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+          "url_template": "https://hf-mirror.com/nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4/resolve/{rev}/{path}",
+          "rev": "99772ed0c7b45cf7c1a4cced3c1a8891c884301b",
           "auth_env": null,
           "opt_in": true
         }

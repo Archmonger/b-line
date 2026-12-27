@@ -1,8 +1,31 @@
-# Drafting: the DFlash 2 drafter for Qwen4-35B-A3B
+# Drafting: DBlaze-V4 & DFlash 2 drafters for Qwen4-35B-A3B
 
 <sub>Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).</sub>
 
-**Credit:** the DFlash 2 drafter for Qwen4-35B-A3B is RadixArk's model. This repository has our engine changes around
+## Default in B-Line `v1.5.11+`: `Qwen4-35B-A3B-B-Line-DBlaze-V4`
+
+**Credit:** `Qwen4-35B-A3B-B-Line-DBlaze-V4` is B-Line's Apache-2.0 retrain of RadixArk's Apache-2.0 `Qwen4-35B-A3B-Dflash2` base drafter, trained purely on Intel Arc Pro B70 GPUs from 11,988 zero-contamination, commercially permissive public on-policy trajectories (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY`, `MIT`, `CC0-1.0`). No weights live in this repository.
+
+| | |
+|---|---|
+| Model | `Qwen4-35B-A3B-B-Line-DBlaze-V4` (5-layer `DFlash2`, `395.2M` params, `~218 MiB` INT4 / `~400 MiB` INT8 VRAM; `411.2 MiB` `GGUF q8_0`) |
+| Link | <https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4> |
+| Pinned revision (`v1.5.11`) | `99772ed0c7b45cf7c1a4cced3c1a8891c884301b` |
+| Licence | **Apache-2.0** |
+| Verified bracketed wins vs RadixArk | `1× B70`: **`357.3 / 320.3 tok/s`** (`+4.7%`–`+6.8%`, agent tool calls `+111%` to `6.06` tok/step); `2× B70`: **`487.6 / 445.1 tok/s`** (`+4.0%`–`+4.3%`); `24/24` byte-exact greedy parity |
+
+```bash
+hf download nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4 --revision 99772ed0c7b45cf7c1a4cced3c1a8891c884301b \
+  --local-dir ~/models-src/Qwen4-35B-A3B-Dflash2
+sha256sum ~/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors
+# 9cc406cf084482652d47f2f8a0792ca88e41f44a1c88fd7e1af98bbd2965240c
+```
+
+---
+
+## Upstream Base: RadixArk `Qwen4-35B-A3B-Dflash2`
+
+**Credit:** the upstream DFlash 2 base drafter for Qwen4-35B-A3B is RadixArk's model. This repository has our engine changes around
 it: the loader, the feature tap and the serving settings. The drafter's weights and config are **not** included here.
 Xenithium is Niluthon's engine (Apache-2.0); its DFlash 2 drafting loop and kernels are upstream's. Qwen4-35B-A3B is
 Qwen's model.

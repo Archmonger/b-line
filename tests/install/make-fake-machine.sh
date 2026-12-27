@@ -151,7 +151,7 @@ case $repo in
     printf '{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":2560}' > "$dir/config.json"
     head -c 20000000 /dev/zero > "$dir/model.safetensors"
     [ "$mode" != bad ] || echo changed >> "$dir/model.safetensors" ;;
-  *Dflash2)
+  *Dflash2|*DBlaze-V4)
     printf '{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}' > "$dir/config.json"
     head -c 20000000 /dev/zero > "$dir/model.safetensors" ;;
 esac

@@ -180,7 +180,7 @@ inst --dry-run --port $BP --cards 12
 chk "12 cards with --cards 12: six 2-card copies" bash -c "grep -q 'copy6: card(s) 10,11' <<<\"\$1\"" _ "$OUT"
 machine dry8ram 8 70; inst --dry-run --port $BP
 chk "8 cards, 70 GiB RAM: only 2 copies fit (21 GB table each), warned" bash -c "grep -q 'room for 2 server copies' <<<\"\$1\" && grep -q 'RAM allows only 2 copies' <<<\"\$1\"" _ "$OUT"
-chk "dry-run explains the downloads (model, drafter licence note)" bash -c "grep -q 'lists Apache-2.0' <<<\"\$1\" && grep -q '849378c8db0d' <<<\"\$1\" && grep -q 'cb9d9b218715' <<<\"\$1\"" _ "$OUT"
+chk "dry-run explains the downloads (model, drafter licence note)" bash -c "grep -q 'lists Apache-2.0' <<<\"\$1\" && grep -q '849378c8db0d' <<<\"\$1\" && grep -q '99772ed0c7b4' <<<\"\$1\"" _ "$OUT"
 
 echo "== checks that stop with a plain message"
 machine bad "1"; KERNEL=6.8.0-31-generic inst --dry-run
@@ -245,7 +245,7 @@ chk "resume: driver not fetched again" test "$(calls get-neo)" = 1
 chk "resume: 'driver already unpacked' shown" has "driver already unpacked"
 chk "build ran twice in all (failed once, then ok)" test "$(calls build)" = 2
 chk "build was called with --test" grep -q "^build --test" "$D/calls.log"
-chk "model downloaded at the pinned revisions (one call each)" bash -c "grep -c '^hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 ' '$D/calls.log' | grep -qx 1 && grep -c '^hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7' '$D/calls.log' | grep -qx 1"
+chk "model downloaded at the pinned revisions (one call each)" bash -c "grep -c '^hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 ' '$D/calls.log' | grep -qx 1 && grep -c '^hf download nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4 --revision 99772ed0c7b45cf7c1a4cced3c1a8891c884301b' '$D/calls.log' | grep -qx 1"
 chk "downloads use parallel workers (--max-workers 16) at the pinned revision" bash -c "grep -c '^hf download .* --revision [0-9a-f]\{40\} --local-dir .* --max-workers 16\$' '$D/calls.log' | grep -qE '^[2-9]'"
 chk "hf_dl: hf_xet high-performance mode and no hub telemetry are set, the worker count is changeable" bash -c "cd '$REPO' && mkdir -p '$W/hfdl' && printf '#!/bin/sh\necho \"\$*|XET=\$HF_XET_HIGH_PERFORMANCE|TEL=\$HF_HUB_DISABLE_TELEMETRY\"\n' > '$W/hfdl/hf' && chmod +x '$W/hfdl/hf' && out=\$(BLINE_HF_WORKERS=4 bash -c '. scripts/lib-hf-download.sh; hf_dl $W/hfdl/hf a/b abc123 /x/y 1' 2>/dev/null) && [ \"\$out\" = 'download a/b --revision abc123 --local-dir /x/y --max-workers 4|XET=1|TEL=1' ]"
 chk "hf-estimate.py: prints nothing and exits 0 when the hub cannot be reached" bash -c "cd '$REPO' && [ -z \"\$(HF_ENDPOINT=http://127.0.0.1:9 python3 -I scripts/hf-estimate.py a/b rev)\" ]"
@@ -669,10 +669,10 @@ DISK=193 BREV=$REV inst --dry-run --port $((BP+120)) --from-source
 chk "disk, --from-source: unchanged (193 GiB is too little)" bash -c "[ $RC != 0 ] && grep -q 'BF16 source 109 GiB, baking 80 GiB' <<<\"\$1\"" _ "$OUT"
 BREV=$REV inst_hf --yes --no-serve --port $((BP+120))
 chk "pre-baked: model downloaded at the pinned revision, checked, in place; no BF16 download, no bake" bash -c "[ $RC = 0 ] && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision $REV --local-dir $D/home/models/qwen4-35b-a3b-w4.part' '$D/calls.log' && ! grep -q 'hf download Qwen/' '$D/calls.log' && [ '$(calls bake)' = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4/.cache' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4/.gitattributes' ] && grep -qx done:bake '$D/home/.bline/state'" _ "$OUT"
-chk "pre-baked: the drafter still comes from RadixArk at its pinned revision" grep -q 'hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7' "$D/calls.log"
+chk "pre-baked: the drafter comes from B-Line DBlaze-V4 at its pinned revision" grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4 --revision 99772ed0c7b45cf7c1a4cced3c1a8891c884301b' "$D/calls.log"
 chk "pre-baked: step 5 is skipped" has "baked model ready"
 n0=$(calls "hf download nxtlvltech"); BREV=$REV inst_hf --yes --no-serve --port $((BP+120)); n1=$(calls "hf download nxtlvltech")
-chk "pre-baked: a rerun finds the model and downloads nothing" bash -c "[ $RC = 0 ] && [ '$n0' = 1 ] && [ '$n1' = 1 ]"
+chk "pre-baked: a rerun finds the model and drafter and downloads nothing" bash -c "[ $RC = 0 ] && [ '$n0' = 2 ] && [ '$n1' = 2 ]"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # files that must stop the install: nothing is renamed into place, nothing is baked, and a fixed rerun finishes
 for mode in bad:"does not match its sha256" extra:"files that are not in the checksum list: evil.safetensors" link:"not a plain file: link.safetensors" sums:"differs from the one shipped" format:"not this installer's 4-bit format"; do
@@ -1272,7 +1272,7 @@ chk "prebuilt: the shipped install.sh --help describes the prebuilt default" bas
 # ---- native downloader (default in 1.0: models + drafters via bline-fetch.py, no hf or pipx required)
 REVN=0123456789abcdef0123456789abcdef01234567
 REV8N=1123456789abcdef0123456789abcdef01234567
-DREV_Q4=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+DREV_Q4=99772ed0c7b45cf7c1a4cced3c1a8891c884301b
 QREVN=2223456789abcdef0123456789abcdef01234567
 QDREVN=3323456789abcdef0123456789abcdef01234567
 machine nd1 2

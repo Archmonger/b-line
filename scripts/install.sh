@@ -43,8 +43,8 @@ BD=$(realpath -m "${BLINE_BUILD:-$REPO/build}")
 # ---- pinned sources (Qwen4) -------------------------------------------------------------------------------------
 QWEN_REPO=Qwen/Qwen4-35B-A3B
 QWEN_REV=849378c8db0d4537b7c6731738147378729d8920
-DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2
-DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+DRAFT_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4
+DRAFT_REV=99772ed0c7b45cf7c1a4cced3c1a8891c884301b
 # the pre-baked 4-bit model (built from Qwen's originals with scripts/b70/bake.sh; --from-source rebuilds it yourself)
 BAKED_REPO=nxtlvltech/Qwen4-35B-A3B-B-Line-int4
 # Pinned revision of that repo (8 Dec 2026 upload: GPU-calibrated experts; the 5 Dec revision 52ea655b was round-to-nearest). A value that is not a 40-hex commit makes the installer fall back to
@@ -723,7 +723,7 @@ uninstall() {
 if [ "$MODEL_KIND" = qwen38 ]; then
   say "${B}B-Line install (Qwen3.8-Flash-Next)$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; DFlash 2 drafter by Inco AI (Apache-2.0, never re-hosted)"
 else
-  say "${B}B-Line install$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; drafter by RadixArk"
+  say "${B}B-Line install$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; DBlaze-V4 drafter (base by RadixArk)"
 fi
 
 # ---- 1 checks ---------------------------------------------------------------------------------------------------
@@ -1824,8 +1824,8 @@ PY
   if [ -n "$DRAFTER_DIR" ]; then skip "drafter on disk: $DRAFTER_DIR"
     check_found "$DRAFTER_DIR" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" "$DRAFT_REV"
   else
-    info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page lists Apache-2.0 (checked 8 Dec 2026);"
-    info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md; keep its licence with any copy you share."
+    info "The DBlaze-V4 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) is B-Line's Apache-2.0 retrain of RadixArk's DFlash2 base. Its page lists Apache-2.0;"
+    info "Read docs/drafting.md; keep its licence with any copy you share."
     if [ "$DOWNLOADER" = native ] && [ -f "$DATA/qwen4-35b-a3b-dflash2.sha256" ]; then
       confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
       [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"

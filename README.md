@@ -233,7 +233,7 @@ cmake --build build --target bline-server xenithium-muse-engine xenithium-test-c
 
 ```bash
 git clone https://github.com/nxtlvlyt/b-line && cd b-line
-docker pull ghcr.io/nxtlvlyt/b-line:v1.5.10     # or ghcr.io/nxtlvlyt/b-line:latest (compose.yaml default)
+docker pull ghcr.io/nxtlvlyt/b-line:v1.5.11     # or ghcr.io/nxtlvlyt/b-line:latest (compose.yaml default)
 scripts/bline-ctl.sh setup                      # guided interview writes server.env.wizard & launches cleanly
 ```
 ---
@@ -246,7 +246,7 @@ scripts/bline-ctl.sh setup                      # guided interview writes server
 
 Our zero-contamination **DBlaze** speculative drafters are trained purely inside Intel Arc Pro B70 VRAM (including the **2.77B full-weight unfrozen** `Muse DBlaze-P8` on 8× B70) and published for the **entire local AI community**:
 
-- **Standard Hugging Face `safetensors`** — drop-in format for B-Line and other DFlash-2 / DFly2.1 compatible engines, including our new **`DBlaze-FT-Hy4.1-Flash V3`** ([`nxtlvltech/DBlaze-FT-Hy4.1-Flash`](https://huggingface.co/nxtlvltech/DBlaze-FT-Hy4.1-Flash), `8/8` sweep, **`+13.4%`** on `4× B70` / **`+11.5%`** on `1× B70`, under Tencent Hy License v1.0).
+- **Standard Hugging Face `safetensors`** — drop-in format for B-Line and other DFlash-2 / DFly2.1 compatible engines, including our new default Qwen4 drafter **`Qwen4-35B-A3B-B-Line-DBlaze-V4`** ([`nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4`](https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4), Apache-2.0, `< 0.5 GB` VRAM, **`357 / 320 tok/s`** on `1× B70`, **`488 / 445 tok/s`** on `2× B70`, **`+111%`** agent tool-calling acceptance, `411 MiB` `GGUF q8_0`) and **`DBlaze-FT-Hy4.1-Flash V3`** ([`nxtlvltech/DBlaze-FT-Hy4.1-Flash`](https://huggingface.co/nxtlvltech/DBlaze-FT-Hy4.1-Flash), `8/8` sweep, **`+13.4%`** on `4× B70` / **`+11.5%`** on `1× B70`, under Tencent Hy License v1.0).
 - **Native `llama.cpp` GGUF (`bf16`, `q8_0`, `q4_k_m`)** — `arch=dflash`, `81/81` tensors verified with `gguf.GGUFReader`, ready for `llama.cpp` DFlash builds on NVIDIA, AMD, Intel, and Apple Silicon.
 
 👉 **[Browse DBlaze Speculative Drafters Collection on Hugging Face](https://huggingface.co/collections/nxtlvltech/dblaze-speculative-drafters-cross-platform-6b284d950f70562767078ac7)**
