@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <deque>
 #include <fstream>
@@ -115,6 +116,18 @@ struct EngineModel::Impl {
   bool lanes_ran = false;  // this run() used the lanes: lane_check() before its result is read
   size_t lane_stride_b = 0;
   uint32_t lane_use = 0;
+  // The flags' values repeat after 4,094 uses, and a lane that no call used in between still holds its last one: before that can match,
+  // the flags are cleared. At the start of a call, every card idle.
+  uint32_t lane_clear_at = 3800;
+  void lane_flags_refresh() {
+    if (static_cast<int32_t>(lane_use - lane_clear_at) < 0) return;
+    for (size_t c = 0; c < lx.size(); ++c) {
+      if (lx[c].side) lx[c].side->wait();
+      fab.compute(c).wait();
+    }
+    for (size_t c = 0; c < lx.size(); ++c) fab.compute(c).memset(lx[c].flags, 0, kLaneFlagWords * 4).wait();
+    lane_clear_at = lane_use + 3800;
+  }
   struct LaneCard {
     uint8_t *send1 = nullptr, *send2 = nullptr;
     uint8_t *recv1[2] = {nullptr, nullptr}, *recv2[2] = {nullptr, nullptr};
@@ -134,16 +147,55 @@ struct EngineModel::Impl {
   // The lane waits' timeout word of a card: its own word of S.error (the in-kernel mailboxes use the first ones).
   static constexpr size_t kLaneErr = 8;
   uint32_t *lane_err(int c) { return cs[static_cast<size_t>(c)].error + kLaneErr; }
-  // After a call that used the lanes, before anything reads its result: a timed-out wait means the sums took rows that never arrived.
-  // Fatal, like every device error here (the engine thread does not catch it): no token, KV or snapshot of the call is used.
+  // After a prompt call, before anything reads its result: a timed-out wait (the lanes' or an in-kernel mailbox's) means the sums took
+  // rows that never arrived. Fatal, like every device error here (the engine thread does not catch it): no token, KV or snapshot of
+  // the call is used.
   void lane_check() {
-    if (!lanes_ran) return;
     lanes_ran = false;
-    std::array<uint32_t, 4> e = {0, 0, 0, 0};
-    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).memcpy(&e[static_cast<size_t>(c)], lane_err(c), sizeof(uint32_t));
+    if (C < 2) return;
+    std::array<std::array<uint32_t, kLaneErr + 1>, 4> e{};
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).memcpy(e[static_cast<size_t>(c)].data(), cs[static_cast<size_t>(c)].error, sizeof(e[0]));
     for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
-    for (int c = 0; c < C; ++c)
-      if (e[static_cast<size_t>(c)] != 0) fail("prefill lane exchange: card " + std::to_string(c) + " timed out waiting for a peer card's rows");
+    for (int c = 0; c < C; ++c) {
+      if (e[static_cast<size_t>(c)][kLaneErr] != 0) fail("prefill lane exchange: card " + std::to_string(c) + " timed out waiting for a peer card's rows");
+      if (e[static_cast<size_t>(c)][0] != 0) wire_timeout("a prompt call", c);
+    }
+  }
+  // A mailbox wait of the o / down sums ran into its bound (>= 4 s): the sum is NaN, and the late message stays in the mailbox, so every
+  // later sum of that parity would take the one before its own. While serving: fatal (above). In the load and the warm-up (first
+  // launches may build kernels while the other cards wait): the mailboxes are emptied and the request's result is thrown away.
+  // Audit 158-B: warm_up_done() sets this on the load/warm-up path and wire_timeout() reads it on the engine thread, so
+  // it is atomic (relaxed: a plain flag, no data is published through it).
+  std::atomic<bool> wire_serving{false};
+  void wire_timeout(const char *where, int card) {
+    const bool serving = wire_serving.load(std::memory_order_relaxed);
+    const std::string msg = std::string(where) + ": card " + std::to_string(card) + " timed out waiting for another card's sums";
+    std::fprintf(stderr, "muse: %s%s\n", msg.c_str(), serving ? "" : " (warm-up: mailboxes reset)");
+    std::fflush(stderr);
+    if (serving) fail(msg);
+    wire_reset();
+  }
+  void wire_reset() {  // every card is idle here
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+    const int wn = row_split ? 64 : cfg.hidden;
+    for (int c = 0; c < C; ++c) {
+      CardState &S = cs[static_cast<size_t>(c)];
+      sycl::queue &q = fab.compute(static_cast<size_t>(c));
+      kernels::pair_rows_wire_init(q, rows_max, wn, S.inbox, C).wait();
+      if (S.hop1_inbox) kernels::pair_rows_wire_init(q, rows_max, wn, S.hop1_inbox, 2).wait();
+      q.memset(S.error, 0, 64).wait();
+    }
+  }
+  // The drafter's own sums and top-k merge: a timeout there costs drafts, never text, so it is looked at every kDraftWireEvery passes,
+  // logged, and its mailboxes are emptied (the context rows written meanwhile leave its window with the text).
+  static constexpr uint32_t kDraftWireEvery = 256;
+  uint32_t draft_wire_n = 0;
+  void draft_wire_check(bool now = false) {
+    if (C < 2 || !dflash || (!now && ++draft_wire_n % kDraftWireEvery != 0)) return;
+    const uint32_t e = dflash->wire_error();
+    if (e == 0) return;
+    std::fprintf(stderr, "muse: the drafter's card exchange timed out (bits 0x%x): mailboxes reset, drafts may be poor for up to 2,048 tokens\n", e);
+    dflash->wire_reset();
   }
   // [0, rows) in at most n lanes cut at multiples of align: every lane has rows (cuts that rounding merged are dropped).
   static std::vector<int> lane_cuts(int rows, int n, int align) {
@@ -246,6 +298,7 @@ struct EngineModel::Impl {
     int32_t *seg_rec_h = nullptr, *row_slots_h = nullptr, *row_pos_h = nullptr, *row_rope_pos_h = nullptr;
     int32_t *picks_h = nullptr;
     float *vals_h = nullptr;
+    uint32_t *err_h = nullptr;  // the step's mailbox timeout word (S.error[0])
     bf16 *df_t = nullptr, *df_tn = nullptr;
     float *df_part = nullptr, *df_ykv = nullptr;
     int8_t *qat_aq = nullptr;
@@ -1248,7 +1301,7 @@ struct EngineModel::Impl {
                       static_cast<void *>(S.tree_depths_h), static_cast<void *>(S.tree_ancm_h), static_cast<void *>(S.path_h),
                       static_cast<void *>(S.seg_rec_h), static_cast<void *>(S.row_slots_h),
                       static_cast<void *>(S.row_pos_h), static_cast<void *>(S.row_rope_pos_h),
-                      static_cast<void *>(S.picks_h), static_cast<void *>(S.vals_h),
+                      static_cast<void *>(S.picks_h), static_cast<void *>(S.vals_h), static_cast<void *>(S.err_h),
                       static_cast<void *>(S.spill_bounce)})
         if (p) sycl::free(p, qc);
       S.spill_bounce = nullptr;
@@ -2045,6 +2098,8 @@ struct EngineModel::Impl {
       S.row_pos_h = sycl::malloc_host<int32_t>(static_cast<size_t>(step_rows), qc);
       S.row_rope_pos_h = sycl::malloc_host<int32_t>(static_cast<size_t>(step_rows), qc);
       S.picks_h = sycl::malloc_host<int32_t>(static_cast<size_t>(v_max), qc);
+      S.err_h = sycl::malloc_host<uint32_t>(16, qc);
+      std::memset(S.err_h, 0, 64);
       S.vals_h = sycl::malloc_host<float>(static_cast<size_t>(v_max), qc);
       if (!S.ids_h || !S.pos_h || !S.tree_rec_h || !S.tree_depths_h || !S.tree_ancm_h || !S.path_h || !S.seg_rec_h ||
           !S.row_slots_h || !S.row_pos_h || !S.row_rope_pos_h || !S.picks_h || !S.vals_h)
@@ -2448,6 +2503,7 @@ struct EngineModel::Impl {
     const int D = cfg.hidden;
     if (!on || C != 4 || lx.size() != 4 || row_split || D % 512 != 0 || m < 64 || m > rows_max || fab.host_staged() || !cs[0].df_part || !cs[0].df_t) return false;
     const size_t B = lane_stride_b, qb = static_cast<size_t>(m) * (B / 4);
+    lane_flags_refresh();
     const uint32_t use = lane_use;
     lane_use += 2;  // (the parity alternates from call to call through the wave's even count: two values keep it even)
     lanes_ran = true;
@@ -2663,6 +2719,7 @@ struct EngineModel::Impl {
       const int N = static_cast<int>(cut.size()) - 1;
       lanes_ran = true;
       // a split call keeps its first part's flag base (the parts' flag values are the whole call's)
+      if (pl0 == 0) lane_flags_refresh();
       const uint32_t ubase = pl0 == 0 ? lane_use : part.ubase;
       if (pl0 == 0) {
         lane_use += 2u * static_cast<uint32_t>(cfg.layers);
@@ -3535,8 +3592,14 @@ struct EngineModel::Impl {
           sycl::queue &qc = fab.compute(static_cast<size_t>(c));
           qc.memcpy(S.picks_h, S.picks_d, static_cast<size_t>(rows) * sizeof(int32_t));
           qc.memcpy(S.vals_h, S.vals_d, static_cast<size_t>(rows) * sizeof(float));
+          qc.memcpy(S.err_h, S.error, sizeof(uint32_t));
         }
         for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+        for (int c = 0; c < C; ++c)
+          if (*cs[static_cast<size_t>(c)].err_h != 0) {
+            wire_timeout("a decode step", c);
+            break;
+          }
         for (int r = 0; r < rows; ++r) {
           int32_t best_id = cs[0].picks_h[r];
           float best_val = cs[0].vals_h[r];
@@ -4476,6 +4539,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
     if (a[static_cast<size_t>(i)].depth > 0) ++going;
   const int step_seqs = std::max(1, going);
   const int max_d = (step_seqs == 1 && impl_->wide_tree_rows > 16) ? (impl_->wide_tree_rows - 1) : impl_->drafter_depth_max;
+  impl_->draft_wire_check();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(N));
   auto td0 = std::chrono::steady_clock::now();
   for (int ia = 0; ia < N;) {
@@ -4533,6 +4597,11 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
 std::vector<int> EngineModel::draft_parents(int slot) const {
   if (slot < 0 || slot >= impl_->num_slots) return {};
   return impl_->tree_parents_[static_cast<size_t>(slot)];
+}
+
+void EngineModel::warm_up_done() {
+  impl_->draft_wire_check(true);
+  impl_->wire_serving.store(true, std::memory_order_release);
 }
 
 bool EngineModel::verifies_trees(std::span<const int> slots, std::span<const int>) const {
