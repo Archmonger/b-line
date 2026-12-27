@@ -37,6 +37,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -269,6 +270,7 @@ struct EngineModel::Impl {
     bool row_split = false;
     int32_t *page_table_loc = nullptr, *page_table_glob = nullptr, *pos_word_d = nullptr;
     bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr, *ob = nullptr;
+    bf16 *pf_xn = nullptr, *pf_feat = nullptr;  // the same for the QSA key input, and the drafter's taps (copied back at the end)
     bf16 *pf_res = nullptr;  // XEN_MUSE_PARTS: a split call's residual and next-layer prequant (swapped with res / qat_* in its parts)
     int8_t *pf_aq = nullptr;
     float *pf_sa = nullptr;
@@ -378,7 +380,9 @@ struct EngineModel::Impl {
     std::vector<StepExec> exec_l0;
     std::vector<StepExec> exec;
     uint32_t par_delta = 0;
+    uint64_t used = 0;  // step_graph_use at its last replay: a full cache gives up the least recently used one
   };
+  uint64_t step_graph_use = 0;
   // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify)
   using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool>;
   kernels::L2AheadPool ahead_pool;  // XEN_MUSE_AHEAD's lists: before the graphs that read them, so freed after
@@ -1256,10 +1260,38 @@ struct EngineModel::Impl {
         }
         q.wait();
       };
+      // The wave prefill's own GEMMs (XEN_MUSE_PF_BF16: bf16 out, other oneDNN kernels) at every row count its lanes run.
+      std::set<int> lane_rows;
+      if (pf_b16() && parts_or_wave_possible())
+        for (int rows = 256; rows <= rows_max; ++rows) {
+          const std::vector<int> cut = wave_cuts(rows);
+          for (size_t i = 0; i + 1 < cut.size(); ++i) lane_rows.insert(gemm_rows(cut[i + 1] - cut[i], cut[i]));
+        }
+      if (lane_rows.size() > 64) lane_rows.clear();  // no row grid: a kernel per row count, built when it comes
+      auto warm_b16 = [&](int c) {
+        CardState &S = cs[static_cast<size_t>(c)];
+        const LayerW &w = S.layers[0];
+        sycl::queue &q = fab.compute(static_cast<size_t>(c));
+        const int QKVGl = 2 * (cfg.heads * cfg.head_dim / C) + 2 * kv_heads_local() * cfg.head_dim;
+        const int m = *lane_rows.rbegin();
+        q.memset(S.xn, 0, static_cast<size_t>(m) * cfg.hidden * sizeof(bf16));
+        auto one = [&](const QatMat &x, float *out, int ld) {
+          q.memset(S.qat_aq, 0, static_cast<size_t>(m) * x.k);
+          q.memset(S.qat_sa, 0, static_cast<size_t>(m) * (x.k / 256) * sizeof(float));
+          q.memset(S.qat_rs, 0, static_cast<size_t>(m) * ((x.k / 256 + 15) & ~15) * sizeof(bf16));
+          for (int r : lane_rows) kernels::onednn_qat_g256_gemm_b16(q, r, x.n, x.k, S.qat_aq, S.qat_sa, S.qat_rs, x.w, x.s, x.corr, reinterpret_cast<bf16 *>(out), ld);
+        };
+        one(w.qkvg4, S.qkvg_f, QKVGl);
+        one(w.mlp_gu4, S.gu_f, 2 * mlp_il[static_cast<size_t>(c)]);
+        one(w.o4, S.o_f, cfg.hidden);
+        one(w.down4, S.o_f, cfg.hidden);
+        q.wait();
+      };
       for (int c = 0; c < C; ++c) {
+        if (!lane_rows.empty()) warm_b16(c);
         if (qat_full || m_warm > 32) warm_m(c, m_warm);
         if (gemm_grid() && C == 4)
-          for (int wm = kGemmGrid; wm <= std::min(m_warm - 1, 512); wm += kGemmGrid) warm_m(c, wm);  // the prompt lanes' sizes
+          for (int wm = kGemmGrid; wm <= std::min(m_warm - 1, lane_rows.empty() ? 512 : 256); wm += kGemmGrid) warm_m(c, wm);  // the prompt lanes' sizes (bf16 lanes: the calls under 256 rows)
         if (qat_full) {
           const int w_max = std::min(m_warm, (dflash && num_slots > 1) ? step_rows : num_slots);
           for (int wm = 1; wm <= w_max; ++wm) warm_m(c, wm);
@@ -2434,6 +2466,22 @@ struct EngineModel::Impl {
     }
   }
 
+  // The wave's row lanes of a prompt call (run(), and the sizes to warm at load).
+  std::vector<int> wave_cuts(int rows) const {
+    static const int walign_env = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
+    const int walign = gemm_grid() ? (walign_env + kGemmGrid - 1) / kGemmGrid * kGemmGrid : walign_env;  // (only the last lane may pad)
+    return lane_cuts(rows, std::max(1, std::min(wave_n, rows / 128)), walign);
+  }
+  bool pf_rs() const {  // XEN_MUSE_PF_RS=1: the lanes' all-reduce as reduce-scatter + all-gather over the four cards (default: two full pair hops)
+    static const bool on = env_on("XEN_MUSE_PF_RS");
+    return on && C == 4 && cfg.hidden % 512 == 0 && !fab.host_staged();
+  }
+  bool pf_b16() const {  // XEN_MUSE_PF_BF16=1: the lanes' GEMMs write bf16 (the same buffers, half used): half the traffic of every output and of its reader
+    static const bool on = env_on("XEN_MUSE_PF_BF16");
+    return on && pf_rs() && kv_i4 && !kv_swa_i8;
+  }
+  bool parts_or_wave_possible() { return C == 4 && !row_split && lane_n > 0 && wave_n > 0 && wave_layers_ready(); }
+
   // The wave path's per-layer requirements (run()'s wave_ok over every layer and card), checked once.
   bool wave_layers_ready() {
     if (wave_layers_ok < 0) {
@@ -2459,7 +2507,7 @@ struct EngineModel::Impl {
 
   // XEN_MUSE_PARTS: split calls are available (the wave path's static requirements).
   bool parts_available() {
-    return part_env && C == 4 && !row_split && lane_n > 0 && wave_n > 0 && qat_on && qat_onednn && !mix_on && !debug && !prof && !cap_on &&
+    return part_env && C == 4 && !graft && !row_split && lane_n > 0 && wave_n > 0 && qat_on && qat_onednn && !mix_on && !debug && !prof && !cap_on &&
            cfg.hidden % 256 == 0 && cfg.hidden / 256 <= 64 && !std::getenv("XEN_MUSE_NO_FUSE_NORM") && !std::getenv("XEN_MUSE_NO_FUSE_PAIR_NORM") &&
            wave_layers_ready();
   }
@@ -2475,6 +2523,9 @@ struct EngineModel::Impl {
       const size_t maxKa = static_cast<size_t>(std::max({D, cfg.heads * cfg.head_dim / C, mlp_il_max}));
       const size_t maxNga = maxKa / 256, maxNgPada = (maxNga + 15) & ~static_cast<size_t>(15);
       S.pf_res = alloc<bf16>(c, R * D);
+      if (kvqsa) S.pf_xn = alloc<bf16>(c, R * D);  // a part's last layer leaves the next global layer's key input there
+      // a chain of more than 16 rows (copy lookup, a wide tree sent as a chain) captures its taps as a prompt call does
+      if (dflash && std::max(copy_max_rows, wide_tree_rows) > 16) S.pf_feat = alloc<bf16>(c, R * static_cast<size_t>(dflash->feat_cols()));
       S.pf_aq = alloc<int8_t>(c, R * maxKa);
       S.pf_sa = alloc<float>(c, R * maxNga);
       S.pf_rs = alloc<bf16>(c, R * maxNgPada);
@@ -2490,6 +2541,7 @@ struct EngineModel::Impl {
       for (int c = 0; c < m.C; ++c) {
         CardState &S = m.cs[static_cast<size_t>(c)];
         std::swap(S.res, S.pf_res);
+        if (S.pf_xn) std::swap(S.xn, S.pf_xn);
         std::swap(S.qat_aq, S.pf_aq);
         std::swap(S.qat_sa, S.pf_sa);
         std::swap(S.qat_rs, S.pf_rs);
@@ -2713,9 +2765,7 @@ struct EngineModel::Impl {
           return true; }();
     if (parted && !wave_ok) fail("run: a split call needs the wave prefill path (XEN_MUSE_PF_LANES/WAVE, TP4 QAT, >= 256 rows)");
     if (wave_ok) {
-      static const int walign_env = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
-      const int walign = gemm_grid() ? (walign_env + kGemmGrid - 1) / kGemmGrid * kGemmGrid : walign_env;  // (only the last lane may pad)
-      const std::vector<int> cut = lane_cuts(rows, std::max(1, std::min(wave_n, rows / 128)), walign);
+      const std::vector<int> cut = wave_cuts(rows);
       const int N = static_cast<int>(cut.size()) - 1;
       lanes_ran = true;
       // a split call keeps its first part's flag base (the parts' flag values are the whole call's)
@@ -2741,12 +2791,7 @@ struct EngineModel::Impl {
       auto aqp = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_aq + static_cast<size_t>(r0) * maxK(c); };
       auto sap = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_sa + static_cast<size_t>(r0) * (maxK(c) / 256); };
       auto rsp = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_rs + static_cast<size_t>(r0) * (((maxK(c) / 256) + 15) & ~static_cast<size_t>(15)); };
-      // XEN_MUSE_PF_RS=1: the lanes' all-reduce as reduce-scatter + all-gather over the four cards (default: two full pair hops)
-      static const bool rs_on = env_on("XEN_MUSE_PF_RS");
-      const bool rs_x = rs_on && C == 4 && D % 512 == 0 && !fab.host_staged();
-      // XEN_MUSE_PF_BF16=1: the lanes' GEMMs write bf16 (the same buffers, half used): half the traffic of every output and of its reader
-      static const bool b16_on = env_on("XEN_MUSE_PF_BF16");
-      const bool b16 = b16_on && rs_x && kv_i4 && !kv_swa_i8;
+      const bool rs_x = pf_rs(), b16 = pf_b16();
       auto wgemm = [&](sycl::queue &q, int c, int r0, int m, const QatMat &w, float *base, int ld) {
         if (b16)
           kernels::onednn_qat_g256_gemm_b16(q, gemm_rows(m, r0), w.n, w.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.w, w.s, w.corr,
@@ -2848,7 +2893,7 @@ struct EngineModel::Impl {
                 gpu::rmsnorm_rows(q, S.res + static_cast<size_t>(r0) * D, w.in_norm, D, cfg.rms_eps, m, S.xn + static_cast<size_t>(r0) * D, true);
                 kernels::onednn_qat_g256_quant_rowsum(q, S.xn + static_cast<size_t>(r0) * D, m, D, aqp(c, r0), sap(c, r0), rsp(c, r0));
               } else if (dflash && sp.feat_mode != 0 && feat_of[static_cast<size_t>(l - 1)] >= 0) {
-                bf16 *fd = sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
+                bf16 *fd = parted && S.pf_feat ? S.pf_feat : sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
                 dflash->capture(c, q, feat_of[static_cast<size_t>(l - 1)], S.res + static_cast<size_t>(r0) * D, m, fd + static_cast<size_t>(r0) * fcols);
               }
               if (kvqsa) {
@@ -3533,7 +3578,10 @@ struct EngineModel::Impl {
           }
           for (int c = 0; c < C; ++c) ent.exec.push_back(gs1[static_cast<size_t>(c)].finalize());
           pf_parity = par0;
-          if (step_graphs.size() >= (step_rows > 16 ? 128u : 64u)) { for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait(); step_graphs.clear(); }
+          if (step_graphs.size() >= (step_rows > 16 ? 128u : 64u)) {
+            for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+            step_graphs.erase(std::min_element(step_graphs.begin(), step_graphs.end(), [](const auto &x, const auto &y) { return x.second.used < y.second.used; }));
+          }
           git = step_graphs.emplace(gkey, std::move(ent)).first;
           rec_ok = true;
           if (!graphs_logged) {
@@ -3566,6 +3614,7 @@ struct EngineModel::Impl {
         pf_parity += git->second.par_delta;
         replayed = true;
       }
+      if (git != step_graphs.end()) git->second.used = ++step_graph_use;
       if (!replayed) submit_body(false, 0, cfg.layers);
     } else {
       submit_body(false, sp.layer_begin, layer_end);
@@ -3784,7 +3833,11 @@ int EngineModel::step_rows_at(int sequences) const {
   return impl_->dflash ? (sequences == 1 ? impl_->wide_tree_rows : impl_->step_rows_for(sequences)) : impl_->num_slots;
 }
 int EngineModel::seg_rows_max() const { return impl_->dflash ? impl_->wide_tree_rows : 1; }
-int EngineModel::lookup_seg_rows_max() const { return (impl_->dflash && impl_->copy_max_rows > 16) ? impl_->copy_max_rows : 0; }
+int EngineModel::lookup_seg_rows_max() const {
+  if (!impl_->dflash || impl_->copy_max_rows <= 16) return 0;
+  // (a longer verify does not stage its QSA keys, so a partly accepted one would leave the open block's keys unwritten)
+  return impl_->kvqsa ? std::min(impl_->copy_max_rows, static_cast<int>(MuseKvQsa::kMaxDecodeRows)) : impl_->copy_max_rows;
+}
 bool EngineModel::has_drafter() const { return impl_->dflash != nullptr; }
 int EngineModel::prefill_chunk() const { return impl_->rows_max; }
 int64_t EngineModel::position() const { return impl_->pos[0]; }
@@ -4167,6 +4220,10 @@ bool EngineModel::prefill_advance(int layers) {
   m.part.l = l1;
   if (l1 < m.cfg.layers) return false;
   m.part.active = false;
+  if (m.dflash && m.cs[0].pf_feat)
+    for (int c = 0; c < m.C; ++c)
+      m.fab.compute(static_cast<size_t>(c)).memcpy(m.dflash->prefill_features(c), m.cs[static_cast<size_t>(c)].pf_feat,
+                                                   static_cast<size_t>(m.part.n) * static_cast<size_t>(m.dflash->feat_cols()) * sizeof(bf16));
   prefill_post(m.part.slot, m.part.n, m.part.p0, nullptr, std::chrono::steady_clock::now());
   return true;
 }
