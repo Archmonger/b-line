@@ -829,15 +829,33 @@ struct EngineModel::Impl {
     }
   }
 
-  void ram_evict_to_fit(size_t need_bytes) {
-    while (ram_cap > 0 && ram_bytes + need_bytes > ram_cap && !ram_order.empty()) {
-      const uint64_t old_k = ram_order.front();
-      ram_order.pop_front();
-      auto it = ram_recs.find(old_k);
-      if (it == ram_recs.end()) continue;
+  // Oldest first; a KV image and its snapshot (Meta::companion) leave together. keep: the snapshot of the image being written.
+  void ram_evict_to_fit(size_t need_bytes, uint64_t keep = 0) {
+    auto drop = [&](uint64_t k) {
+      auto it = ram_recs.find(k);
+      if (it == ram_recs.end()) return;
       ram_bytes -= it->second.data.size();
       ram_recs.erase(it);
       ++ram_evictions;
+    };
+    for (size_t i = 0; ram_cap > 0 && ram_bytes + need_bytes > ram_cap && i < ram_order.size();) {
+      const uint64_t k = ram_order[i];
+      if (keep != 0 && k == keep) {
+        ++i;
+        continue;
+      }
+      ram_order.erase(ram_order.begin() + static_cast<std::ptrdiff_t>(i));
+      const auto it = ram_recs.find(k);
+      if (it == ram_recs.end()) continue;
+      const uint64_t partner = it->second.meta.companion;
+      drop(k);
+      if (partner != 0 && partner != keep) drop(partner);
+      for (auto r = ram_recs.begin(); r != ram_recs.end();) {
+        const uint64_t rk = r->first;
+        const bool mine = r->second.meta.companion == k;
+        ++r;
+        if (mine) drop(rk);
+      }
     }
   }
 
@@ -3786,13 +3804,14 @@ int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const st
   const int64_t sn = ring_pages * 64 * hkv_l;
   int64_t per_layer = 0;
   if (kv == "int4") per_layer = n + sn * 4 * static_cast<int64_t>(sizeof(uint32_t));
-  else if (kv == "int8") per_layer = 2 * n + 2 * sn * static_cast<int64_t>(sizeof(float));
+  else if (kv == "int8" || kv == "int4-swa8")  // (int4-swa8: the rings are int8)
+    per_layer = 2 * n + 2 * sn * static_cast<int64_t>(sizeof(float));
   else per_layer = 2 * n * static_cast<int64_t>(sizeof(bf16));
   int64_t total = int64_t{C} * int64_t{c.n_local} * per_layer;
-  // Conservative upper bound for DFlash-2 5-layer context ring (2048+16 tokens, 8 KV heads split across TP)
+  // DFlash-2's 5-layer context ring (DFlash::ring_: a 2,048-token window + 128 = 2,176 tokens, 8 KV heads split across TP)
   if (with_drafter) {
     const int64_t df_hkv_l = std::max(1, 8 / C);
-    total += int64_t{C} * 5 * 2 * 2064 * df_hkv_l * 128 * static_cast<int64_t>(sizeof(bf16));
+    total += int64_t{C} * 5 * 2 * 2176 * df_hkv_l * 128 * static_cast<int64_t>(sizeof(bf16));
   }
   return total;
 }
@@ -4701,7 +4720,9 @@ size_t EngineModel::spill_record_bytes(int64_t tokens) const {
   return impl_->spill_payload_bytes_for_pages(impl_->active_glob_pages(tokens));
 }
 
-uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
+uint64_t EngineModel::kv_spill(int slot, int64_t tokens) { return kv_spill_for(slot, tokens, 0); }
+
+uint64_t EngineModel::kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) {
   if (!impl_->spill_enabled || slot < 0 || slot >= impl_->num_slots || tokens <= 0) return 0;
   const int n_glob = impl_->active_glob_pages(std::min(tokens, impl_->max_ctx));
   if (n_glob <= 0) return 0;
@@ -4710,6 +4731,7 @@ uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
   const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
   model::KvSpill::Meta meta;
   meta.kind = model::KvSpill::kSlotKv;
+  meta.companion = snap_key;  // the cap keeps or evicts the two together
   meta.slot = slot;
   meta.pos = tokens;
   meta.aux[0] = n_glob;
@@ -4731,7 +4753,9 @@ uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
     for (size_t ri = 0; ri < n_reps; ++ri)
       impl_->collect_glob_spans(impl_->kv_reps[ri], slot, n_glob, dst_p + ri * glob_shard_bytes, spans[ri]);
     if (!impl_->dma_spans_parallel(impl_->kv_reps, spans, /*d2h=*/true)) return 0;
-    impl_->ram_evict_to_fit(rec.data.size());
+    impl_->ram_evict_to_fit(rec.data.size(), snap_key);
+    if (snap_key != 0 && !impl_->ram_recs.count(snap_key)) return 0;  // no image without its snapshot
+    if (impl_->ram_cap > 0 && impl_->ram_bytes + rec.data.size() > impl_->ram_cap) return 0;  // no room beside its snapshot
     impl_->ram_bytes += rec.data.size();
     impl_->ram_recs.emplace(key, std::move(rec));
     impl_->ram_order.push_back(key);
@@ -4782,6 +4806,10 @@ bool EngineModel::kv_restore(int slot, uint64_t key, int64_t tokens) {
     const model::KvSpill::Meta &m = rec.meta;
     if (m.kind != model::KvSpill::kSlotKv || m.pos != tokens || m.aux[1] != static_cast<int64_t>(n_reps) ||
         m.aux[2] != static_cast<int64_t>(impl_->C) || m.aux[3] != static_cast<int64_t>(impl_->spill_tag)) return false;
+    // Audit 160-G: a KV image is only good beside the snapshot it was written with (kv_spill_for sets companion).
+    // BatchEngine checks spill_has(snap_key) before it calls here; this is the same check at the model boundary, as
+    // ling33 does (engine_gpu.cpp). A record whose snapshot is gone is a miss, not a restore.
+    if (m.companion != 0 && !spill_has(m.companion)) return false;
     const int n_glob = static_cast<int>(m.aux[0]);
     if (n_glob <= 0 || impl_->active_glob_pages(m.pos) != n_glob) return false;
     if (impl_->kv_shared() && impl_->kvp_.held_pages(slot) < n_glob) return false;
@@ -4804,6 +4832,11 @@ bool EngineModel::kv_restore(int slot, uint64_t key, int64_t tokens) {
   if (!in.open(impl_->disk_spill, key, &m, &err)) return false;
   if (m.kind != model::KvSpill::kSlotKv || m.pos != tokens || m.aux[1] != static_cast<int64_t>(n_reps) ||
       m.aux[2] != static_cast<int64_t>(impl_->C) || m.aux[3] != static_cast<int64_t>(impl_->spill_tag)) {
+    in.close();
+    return false;
+  }
+  // Audit 160-G: the same pairing check as the RAM path above (ling33 engine_gpu.cpp does this too).
+  if (m.companion != 0 && !spill_has(m.companion)) {
     in.close();
     return false;
   }
