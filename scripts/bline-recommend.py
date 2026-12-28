@@ -86,8 +86,8 @@ def fits(kind, bits, cpc, cards, ram, low, rules):
         return "needs %d cards" % cpc
     if kind == "qwen4":
         if kinds & {"small12", "small16"}:
-            if bits != 4 or cpc != 1:
-                return "small cards: 4-bit, 1 card"
+            if bits != 4 or cpc not in (1, 2):
+                return "small cards: 4-bit, 1 or 2 cards"
         need = rules["q4low"] if low else rules["q4"]
         if bits == 8 and cpc == 1:
             need += rules["q4w8one"] - rules["q4"]

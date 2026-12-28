@@ -33,11 +33,51 @@ source scripts/oneapi-env.sh
 source "$HERE/env-neo.sh"
 export LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH
 
+# Auto-detect 12 GB (B580/B570: e20b/e20c) or 16 GB (Pro B50: e212) cards when SMALL is not set explicitly.
+if [ -z "${SMALL:-}" ]; then
+  _sysfs=${BLINE_SYSFS:-/sys} _n12=0 _n16=0 _nbig=0
+  for _d in "$_sysfs"/bus/pci/devices/*; do
+    [ -e "$_d/vendor" ] || continue
+    [ "$(cat "$_d/vendor" 2>/dev/null || true)" = 0x8086 ] || continue
+    case "$(cat "$_d/class" 2>/dev/null || true)" in 0x03*) ;; *) continue ;; esac
+    case "$(cat "$_d/device" 2>/dev/null || true)" in
+      0xe20b|0xe20c) _n12=$((_n12 + 1)) ;;
+      0xe212) _n16=$((_n16 + 1)) ;;
+      0xe223|0xe222|0xe211) _nbig=$((_nbig + 1)) ;;
+    esac
+  done
+  if [ "$_nbig" -eq 0 ] && [ "$_n12" -ge 2 ] && [ "$_n16" -eq 0 ]; then SMALL=12
+  elif [ "$_nbig" -eq 0 ] && [ "$_n16" -ge 2 ] && [ "$_n12" -eq 0 ]; then SMALL=16
+  fi
+  unset _sysfs _n12 _n16 _nbig _d
+fi
+
 # The shipped preset (models/presets/qwen4-35b-a3b.env) names $HOME/models/qwen4-35b-a3b-w4. Write our own copy of it
 # that names MODEL (start-server.sh prefers models/<id>.env over the preset of the same name; git ignores it). An
 # 8-bit-experts bake (its quantization_config names xenithium_expert_format w8r1) takes qwen4-35b-a3b-w8.env.
 ENV_ID=qwen4-35b-a3b
-if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
+if [ -n "${SMALL:-}" ]; then
+  case "$SMALL" in 12|16) ;; *) echo "serve-2card: SMALL=$SMALL: use 12 or 16" >&2; exit 1 ;; esac
+  if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
+    echo "serve-2card: SMALL=$SMALL (2x ${SMALL} GB) needs the 4-bit Qwen4 bake, not 8-bit" >&2; exit 1
+  fi
+  ENV_ID=qwen4-35b-a3b-small${SMALL}-tp2
+  echo "serve-2card: using 2x ${SMALL} GB small-card TP2 preset ($ENV_ID: no vision, 1024-row chunk, auto hot/cold experts)" >&2
+  export XEN_VISION=${XEN_VISION:-0}
+  export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-1024}
+  export XEN_RESERVE=${XEN_RESERVE:-0.75}
+  export XEN_HOT_RANK=${XEN_HOT_RANK:-auto}
+  export XEN_EXPERT_EXCHANGE=${XEN_EXPERT_EXCHANGE:-on}
+  export XEN_GRAPH_ROOM_MIB=${XEN_GRAPH_ROOM_MIB:-256}
+  if [ "$SMALL" = 12 ]; then
+    export XEN_SLOTS=${XEN_SLOTS:-4}
+    export XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-131072}
+  else
+    export XEN_SLOTS=${XEN_SLOTS:-8}
+    export XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-262144}
+  fi
+  PROMPT_SWITCHES=${PROMPT_SWITCHES:-0}
+elif grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
   ENV_ID=qwen4-35b-a3b-w8
   echo "serve-2card: $MODEL has 8-bit experts (int8 rows, W8A16): about half the int4 bake's KV room (docs/qwen4-quant.md)" >&2
 fi

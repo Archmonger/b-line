@@ -213,7 +213,8 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
     [ -z "$SLOTS_L" ] || env+=("XEN_SLOTS=$SLOTS_L")
     [ -z "$SERVED_NAME_L" ] || env+=("SERVED_NAME=$SERVED_NAME_L")
   else
-    case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards") ;;
+    case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards")
+                        case $SMALL_L in 12|16) env+=("SMALL=$SMALL_L") ;; esac ;;
                    *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards")
                         # install.sh --small-cards: a 12 / 16 GB card runs the smallcard preset (docs/SMALLCARD.md)
                         case $SMALL_L in 12|16) script=$SCRIPTS/b70/serve-smallcard.sh; env+=("SMALL=$SMALL_L") ;; esac ;; esac

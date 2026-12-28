@@ -870,10 +870,20 @@ if [ "$N_SMALL" -gt 0 ]; then
   if [ "$N_SMALL12" -gt 0 ] && [ "$N_SMALL16" -gt 0 ]; then die "12 GB (B580 / B570) and 16 GB (Pro B50) cards are both selected: each class has its own preset. Pick one kind with --pci."; fi
   if [ $((N_B70 + N_B65 + N_B60)) -gt 0 ]; then die "10-16 GB cards and 24-32 GB cards are both selected: they need different presets (copies.env is shared). Pick one kind with --pci."; fi
   [ "$N_SMALL12" -gt 0 ] && SMALL_CLASS=12 || SMALL_CLASS=16
-  # small cards: one card per copy (a 2-card copy of 12 GB cards is not what the preset budgets)
-  COPIES_OF=1
+  # small cards: default to one card per copy, or allow 2-card TP2 when the user passes --copies-of 2 on 2+ cards
+  if [ "$COPIES_OF_SET" = 0 ]; then
+    COPIES_OF=1
+  elif [ "$COPIES_OF" != 1 ] && [ "$COPIES_OF" != 2 ]; then
+    die "10-16 GB cards support --copies-of 1 or 2 (got $COPIES_OF)."
+  elif [ "$COPIES_OF" = 2 ] && [ "$USE_CARDS" -lt 2 ]; then
+    die "--copies-of 2 asked for, only $USE_CARDS small card(s) selected."
+  fi
   [ "$BITS" = 4 ] || die "10-16 GB cards work with the 4-bit model only (the 8-bit experts are twice the size: 30 GiB in host RAM per copy over a 12-16 GB card)."
-  warn "10-16 GB card(s) found: EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 262,144 || echo 131,072), 1 user per copy, DFlash 2 drafter on, no vision); not measured on a native ${SMALL_CLASS} GB card yet (speeds were measured on a capped 32 GB B70; docs/SMALLCARD.md)."
+  if [ "$COPIES_OF" = 2 ]; then
+    warn "2x ${SMALL_CLASS} GB small-card TP2 (--copies-of 2): EXPERIMENTAL. Uses the 2x ${SMALL_CLASS} GB TP2 preset (no vision, 1,024-row prompt chunk, context $([ "$SMALL_CLASS" = 12 ] && echo 131,072 || echo 262,144), $([ "$SMALL_CLASS" = 12 ] && echo 4 || echo 8) slots, DBlaze drafter on, auto hot/cold experts)."
+  else
+    warn "10-16 GB card(s) found: EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 262,144 || echo 131,072), 1 user per copy, DFlash 2 drafter on, no vision); not measured on a native ${SMALL_CLASS} GB card yet (speeds were measured on a capped 32 GB B70; docs/SMALLCARD.md)."
+  fi
   [ "$N_B570" = 0 ] || warn "Arc B570 (10 GB) is below the 12 GB preset's budget: fewer experts stay in VRAM, so it is slower again. Untested."
   info "host RAM: expect to need about 45 GiB free for a copy (the 21 GB table + the experts that stay in RAM + working room); a 32 GB host: set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is then read from disk)."
 fi
@@ -2100,7 +2110,8 @@ if [ $DRY = 1 ]; then
       info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") XEN_P2P_MODE=$P2P_EFF XEN_SLOTS=$SLOTS$([ -z "$PLE_RESIDENT_EFF" ] || echo " XEN_PLE_RESIDENT=$PLE_RESIDENT_EFF") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-qwen38.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"
     else
       case ${LAY_CARDS[$i]} in
-        *,*) info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")" ;;
+        *,*) if [ -n "$SMALL_CLASS" ]; then info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") SMALL=$SMALL_CLASS PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"
+             else info "${LAY_NAME[$i]}: CARDS=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-2card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"; fi ;;
         *)   if [ -n "$SMALL_CLASS" ]; then info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") SMALL=$SMALL_CLASS PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-smallcard.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"
              else info "${LAY_NAME[$i]}: CARD=$(ze_list "${LAY_CARDS[$i]}") PORT=${LAY_PORT[$i]} HOST=$COPYH $SCRIPTS/b70/serve-1card.sh --api-key-file KEY$(spill_arg "${LAY_NAME[$i]}")"; fi ;;
       esac

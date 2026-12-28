@@ -21,6 +21,32 @@ if [[ -f "$env_file" ]]; then
   set +a
 fi
 [[ "$caller_model_env" != $'\x01' ]] && XEN_MODEL_ENV=$caller_model_env
+# Record whether the caller / server.env explicitly supplied XEN_TP or XEN_Q38_TP before presets load.
+_user_xen_tp=${XEN_TP:-}
+_user_xen_q38_tp=${XEN_Q38_TP:-}
+# Default TP when neither XEN_Q38_TP nor XEN_TP is explicitly configured:
+# 1 if ZE_AFFINITY_MASK selects a single card OR the host has exactly 1 Intel GPU visible in sysfs; otherwise 2.
+_bline_auto_tp() {
+  if [[ -n "${ZE_AFFINITY_MASK:-}" ]]; then
+    if [[ "$ZE_AFFINITY_MASK" != *,* ]]; then printf '1'; return; fi
+    printf '2'; return
+  fi
+  local sysfs=${BLINE_SYSFS:-/sys} d v cls n=0
+  for d in "$sysfs"/bus/pci/devices/*; do
+    [[ -e "$d/vendor" ]] || continue
+    read -r v <"$d/vendor" 2>/dev/null || continue
+    [[ "$v" == 0x8086 ]] || continue
+    read -r cls <"$d/class" 2>/dev/null || continue
+    [[ "$cls" == 0x03* ]] || continue
+    n=$((n + 1))
+  done
+  if (( n == 1 )); then printf '1'; else printf '2'; fi
+}
+_auto_default_tp=$(_bline_auto_tp)
+# Honor XEN_TP=... on newer models (Muse, Qwen4, Hy4.1, NemoChonk, etc.) whenever XEN_Q38_TP was not explicitly set.
+if [[ -z "$_user_xen_q38_tp" && -n "$_user_xen_tp" ]]; then
+  XEN_Q38_TP=$_user_xen_tp
+fi
 # WSL2 mode (docs/wsl.md) caps only a context / KV pool that you did not set yourself (here: the environment or the
 # settings file); a preset's or the default's is capped. Recorded before the per-model files fill in theirs.
 wsl_own_context=${XEN_CONTEXT:+1}
@@ -71,7 +97,7 @@ if [[ -n "$model_env_file" ]]; then
   # name, as for the model's file. The setup file never sets the setup key, the checkpoint or its served name.
   setup_model=${XEN_MODEL:-${model_vals[XEN_MODEL]:-}}
   if grep -qE '"model_type": *"(qwen3_5|llama|flint)"' "${setup_model/#\~/$HOME}/config.json" 2>/dev/null; then setup_key=XEN_TP; else setup_key=XEN_Q38_TP; fi
-  setup_value=${!setup_key:-${model_vals[$setup_key]:-2}}
+  setup_value=${!setup_key:-${model_vals[$setup_key]:-$_auto_default_tp}}
   setup_env_file=$(settings_file "${model_env_file%.env}.tp$setup_value.env")
   if [[ -f "$setup_env_file" ]]; then
     while IFS=$'\t' read -r k v; do
@@ -249,9 +275,9 @@ XEN_DRAFTER_INT4=${XEN_DRAFTER_INT4:-1}
 XEN_WIRE=${XEN_WIRE:-bf16}
 XEN_PREFILL_WIRE=${XEN_PREFILL_WIRE:-auto}
 XEN_YARN_TIERS=${XEN_YARN_TIERS:-on}
-XEN_TP=${XEN_TP:-2}
+XEN_TP=${XEN_TP:-$_auto_default_tp}
 XEN_CARD=${XEN_CARD:-0}
-XEN_Q38_TP=${XEN_Q38_TP:-2}
+XEN_Q38_TP=${XEN_Q38_TP:-$_auto_default_tp}
 XEN_Q38_CARD=${XEN_Q38_CARD:-0}
 # run as an Arc Pro B65 / B60 / B50 on the B70s (off | b65 | b60 | b50): its launch shapes and VRAM (docs/server-env.md)
 XEN_EMU_CARD=${XEN_EMU_CARD:-off}
