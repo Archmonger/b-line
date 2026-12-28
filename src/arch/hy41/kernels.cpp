@@ -950,7 +950,7 @@ void dispatch_hy41_q8_vnni_out(sycl::queue &q, const Hy41Q8VnniArgs &a, bool str
   const int cm = hy41_q8_cache_mode(stream_l2);
   if (a.rows <= 8) {
     if (a.rows == 1) {
-      static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", true);
+      static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", false);
       if (use_m1_fma) {
         if (cm == 2) dispatch_hy41_m1_fma_ks<OutT, 2>(q, a);
         else if (cm == 1) dispatch_hy41_m1_fma_ks<OutT, 1>(q, a);
@@ -3946,7 +3946,7 @@ void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
   const bool stream = !hy41_q_is_igpu(q) && (rows <= 8);
   const int cm = hy41_q8_cache_mode(stream);
   if (rows == 1) {
-    static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", true);
+    static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", false);
     if (use_m1_fma) {
       if (cm == 2) launch_mla_absorb_q_q8_m1_fma<2>(q, a);
       else if (cm == 1) launch_mla_absorb_q_q8_m1_fma<1>(q, a);
