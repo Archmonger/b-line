@@ -3760,6 +3760,12 @@
         if (ev.key === "Enter" && $("connect-btn")) { $("connect-btn").click(); }
       });
     }
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape" || ev.defaultPrevented || !toastLive.length) { return; }
+      var lb = $("img-lightbox");
+      if (lb && !lb.hasAttribute("hidden")) { return; }
+      dismissToast(toastLive[toastLive.length - 1]);
+    });
     if ($("lock-btn")) { $("lock-btn").addEventListener("click", lockDown); }
     if ($("theme-toggle")) { $("theme-toggle").addEventListener("click", toggleTheme); }
     if ($("model-select")) {
