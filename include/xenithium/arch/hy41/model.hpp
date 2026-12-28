@@ -76,6 +76,9 @@ class Model final : public core::StepModel {
   sycl::queue &vision_queue();  // last card (card 0 holds the drafter)
   std::string drafter_name() const;
   void set_vision_hook(VisionHook *hook);
+  // Free VRAM on the tighter card, in GiB, from the runtime's sysman read; -1 when the platform reports none
+  // (WSL2, an integrated GPU). The never-OOM governor's probe (util/memory_governor.hpp) reads it.
+  double vram_free_gib() const;
 
   // core::StepModel interface
   int64_t capacity() const override;

@@ -370,6 +370,86 @@ int main() {
     check(st.peak_level == PressureLevel::red, "the race reached RED at least once");
   }
 
+  // ---- 15. five-arch hook contract (qwen35, qwen38, hy41, muse, nemochonk) ------------------------------------
+  {
+    struct ArchContract {
+      const char *name;
+      bool has_freeze_evict_graphs;
+      bool has_runtime_chunk_cap;
+    };
+    const ArchContract archs[] = {
+        {"qwen35", false, true},
+        {"qwen38", true, true},
+        {"hy41", false, false},
+        {"muse", false, false},
+        {"nemochonk", false, false},
+    };
+    for (const ArchContract &a : archs) {
+      bool admission_paused = true;
+      bool graphs_frozen = a.has_freeze_evict_graphs;
+      int chunk_run = a.has_runtime_chunk_cap ? 512 : 1024;
+      const int chunk_max = 1024;
+      int trims = 0, evicts = 0;
+
+      GovernorThresholds th;
+      th.poll_interval_ms = 0;
+      MemoryGovernor gov({}, th);
+      auto drive = [&](const MemorySnapshot &snap) {
+        const PressureLevel lvl = gov.observe(snap);
+        if (lvl == PressureLevel::green) {
+          admission_paused = false;
+          if (a.has_freeze_evict_graphs) graphs_frozen = false;
+          if (a.has_runtime_chunk_cap) chunk_run = chunk_max;
+          return lvl;
+        }
+        const ActionPlan p = gov.plan();
+        admission_paused = p.pause_admission;
+        if (p.trim_prefix_cache_to_spill) ++trims;
+        if (a.has_freeze_evict_graphs) {
+          graphs_frozen = p.freeze_secondary_graphs;
+          if (p.evict_secondary_graphs) ++evicts;
+        }
+        if (a.has_runtime_chunk_cap) chunk_run = p.halve_prefill_chunk ? (chunk_max / 2) : chunk_max;
+        return lvl;
+      };
+
+      const std::string tag = std::string("arch ") + a.name + ": ";
+      auto chk = [&](bool ok, const std::string &what) { check(ok, what.c_str()); };
+      chk(drive(vram_only(8ull * kGiB)) == PressureLevel::green, tag + "starts GREEN");
+      chk(!admission_paused && !graphs_frozen && chunk_run == chunk_max, tag + "GREEN explicitly clears pause/freeze/cap");
+
+      chk(drive(vram_only(1400ull * kMiB)) == PressureLevel::yellow, tag + "escalates to YELLOW");
+      chk(!admission_paused && trims == 1, tag + "YELLOW trims prefix cache without pausing admission");
+      chk(graphs_frozen == a.has_freeze_evict_graphs && evicts == (a.has_freeze_evict_graphs ? 1 : 0),
+          tag + "YELLOW graph freeze/evict matches arch capability");
+
+      chk(drive(vram_only(900ull * kMiB)) == PressureLevel::orange, tag + "escalates to ORANGE");
+      chk(!admission_paused && trims == 2, tag + "ORANGE keeps trimming without pausing admission");
+
+      chk(drive(vram_only(400ull * kMiB)) == PressureLevel::red, tag + "escalates to RED");
+      chk(admission_paused && trims == 3, tag + "RED pauses admission");
+      chk(chunk_run == (a.has_runtime_chunk_cap ? chunk_max / 2 : chunk_max),
+          tag + "RED chunk cap matches arch capability");
+
+      // Step recovery RED -> ORANGE -> YELLOW -> GREEN
+      chk(drive(vram_only(8ull * kGiB)) == PressureLevel::orange, tag + "recovers RED -> ORANGE");
+      chk(!admission_paused && chunk_run == chunk_max, tag + "leaving RED immediately clears pause and chunk cap");
+      chk(drive(vram_only(8ull * kGiB)) == PressureLevel::yellow, tag + "recovers ORANGE -> YELLOW");
+      chk(drive(vram_only(8ull * kGiB)) == PressureLevel::green, tag + "recovers YELLOW -> GREEN");
+      chk(!admission_paused && !graphs_frozen && chunk_run == chunk_max,
+          tag + "final GREEN state leaves pause/freeze/cap cleared");
+
+      // Missing VRAM (WSL2 / iGPU) must never false-trigger RED when host RAM is healthy
+      MemorySnapshot no_vram;
+      no_vram.vram_available = false;
+      no_vram.vram_free_bytes = 0;
+      no_vram.ram_available = true;
+      no_vram.ram_available_bytes = 32ull * kGiB;
+      chk(drive(no_vram) == PressureLevel::green && !admission_paused,
+          tag + "unavailable VRAM with healthy RAM stays GREEN");
+    }
+  }
+
   std::printf("\n%s (%d failure%s)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail, g_fail == 1 ? "" : "s");
   return g_fail == 0 ? 0 : 1;
 }

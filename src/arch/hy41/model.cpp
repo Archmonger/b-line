@@ -5709,6 +5709,10 @@ const Config &Model::config() const { return m_->cfg; }
 std::vector<server::Device> Model::devices() const { return m_->devs; }
 sycl::queue &Model::vision_queue() { return *m_->qs.back(); }
 std::string Model::drafter_name() const { return m_->dfly21 ? std::string("dfly2.1") : std::string("none"); }
+double Model::vram_free_gib() const {
+  if (!m_ || !m_->loader || !m_->fab) return -1.0;
+  return serve::vram_free_gib(*m_->loader, *m_->fab);
+}
 void Model::set_vision_hook(VisionHook *hook) { m_->vision_hook = hook; }
 
 int64_t Model::capacity() const { return m_->opt.max_ctx; }
