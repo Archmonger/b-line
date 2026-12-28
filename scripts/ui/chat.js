@@ -1517,9 +1517,16 @@
       syncSettingsUI();
       persistActiveChatMeta();
       setMsg($("chat-msg"), "Saved preset \"" + rec.name + "\".", "ok");
+      /* v1.5.13: save confirmation toast (auto-dismiss). */
+      if (typeof blineToast === "function") {
+        blineToast("Preset \"" + rec.name + "\" saved.", { kind: "success" });
+      }
       return rec;
     }).catch(function (err) {
       setMsg($("chat-msg"), "Could not save preset: " + (err && err.message ? err.message : String(err)), "bad");
+      if (typeof blineToast === "function") {
+        blineToast("Could not save the preset.", { kind: "error" });
+      }
       return null;
     });
   }
@@ -3140,6 +3147,8 @@
   }
 
   function syncModelControls() {
+    /* v1.5.13: the model catalog has landed - the chat model <select> is no longer busy. */
+    if ($("model-select")) { $("model-select").setAttribute("aria-busy", "false"); }
     var sel = $("effort-select");
     var spec = effortsForModel(state.model);
     if (sel) {
@@ -3565,6 +3574,12 @@
     }
     if (!state.model) {
       setMsg($("chat-msg"), "No model selected - the endpoint returned no models.", "warn");
+      return Promise.resolve(null);
+    }
+    /* v1.5.13 inline validation: block the turn on a bad sampling value and focus that field. */
+    if (Core.polish && typeof Core.polish.validateSamplingFields === "function" &&
+        !Core.polish.validateSamplingFields()) {
+      setMsg($("chat-msg"), "Fix the highlighted sampling field, then send.", "warn");
       return Promise.resolve(null);
     }
     var canVision = modelSupportsVision(state.model);

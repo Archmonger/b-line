@@ -1135,6 +1135,262 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   .model-pill-name { max-width: 118px; }
   .card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ==================== v1.5.13 UI polish: states & components ====================
+   Appendix C vocabulary: skeleton (layout-shaped loading placeholder, not a spinner),
+   toast (auto-dismiss confirmation, optional Undo), inline validation (check on blur,
+   message under the field), progress stepper (Hardware -> Model -> Download -> Ready).
+   Surfaces use hairlines (1px, ~8% borders) instead of heavy box-shadows. */
+
+/* ---- (1) Skeletons: layout-shaped loading placeholders ---- */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--panel-3);
+  border-radius: 6px;
+  color: transparent !important;
+  user-select: none;
+  pointer-events: none;
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--text) 9%, transparent) 50%,
+    transparent 100%);
+  animation: bl-skeleton-shimmer 1.35s ease-out infinite;
+}
+@keyframes bl-skeleton-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+.skeleton-line { height: 11px; margin: 6px 0; border-radius: 5px; }
+.skeleton-line.w-40 { width: 40%; }
+.skeleton-line.w-55 { width: 55%; }
+.skeleton-line.w-70 { width: 70%; }
+.skeleton-line.w-85 { width: 85%; }
+.skeleton-line.w-100 { width: 100%; }
+.skeleton-line.tall { height: 20px; }
+.skeleton-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line-soft); }
+.skeleton-row:last-child { border-bottom: 0; }
+.skeleton-row .skeleton-line { margin: 0; }
+.skeleton-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 13px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+.skeleton-card .skeleton-line { margin: 0; }
+.skeleton-stat { display: flex; flex-direction: column; gap: 7px; padding: 10px 11px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--panel-2); }
+.skeleton-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: var(--gap); }
+.skeleton-grid.models { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.skeleton-grid.copies { grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); }
+.skeleton-grid.sparks { grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
+.skeleton-stack { display: flex; flex-direction: column; gap: 8px; }
+.skeleton-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* ---- (2) Toasts: auto-dismiss confirmation, optional Undo ---- */
+.toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 24px));
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: var(--shadow);
+  animation: bl-toast-in 180ms ease-out both;
+}
+.toast.leaving { animation: bl-toast-out 150ms ease-out both; }
+.toast.kind-success { border-left-color: var(--ok); }
+.toast.kind-error { border-left-color: var(--bad); }
+.toast.kind-info { border-left-color: var(--accent); }
+.toast-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.toast-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.toast-undo {
+  min-height: 26px; padding: 2px 9px; font-size: 12px; font-weight: 650;
+  border-radius: 6px; border: 1px solid var(--accent);
+  background: transparent; color: var(--accent);
+}
+.toast-undo:hover:not(:disabled) { background: var(--accent-soft); }
+.toast-close {
+  min-height: 26px; min-width: 26px; padding: 2px 7px; font-size: 13px; line-height: 1;
+  border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--dim);
+}
+.toast-close:hover:not(:disabled) { color: var(--text); border-color: var(--line); }
+@keyframes bl-toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes bl-toast-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(6px); }
+}
+
+/* ---- (3) Inline validation: message directly under the field ---- */
+.field-error {
+  display: block;
+  margin: 5px 0 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--bad);
+  font-weight: 550;
+}
+.field-error[hidden] { display: none !important; }
+input[aria-invalid="true"], select[aria-invalid="true"], textarea[aria-invalid="true"] {
+  border-color: var(--bad);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 45%, transparent);
+}
+input[aria-invalid="true"]:focus-visible, select[aria-invalid="true"]:focus-visible,
+textarea[aria-invalid="true"]:focus-visible { outline: 2px solid var(--bad); outline-offset: 2px; }
+.field-wrap { display: flex; flex-direction: column; min-width: 0; }
+
+/* ---- (4) Progress stepper: Hardware -> Model -> Download -> Ready ---- */
+.wizard-stepper {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.wizard-stepper ol {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: bl-step;
+}
+.wizard-stepper li {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 0;
+  font-size: 12.5px;
+  color: var(--faint);
+  transition: color 160ms ease-out;
+}
+.wizard-stepper li + li::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 14px;
+  height: 1px;
+  margin-right: 2px;
+  background: var(--line);
+}
+.wizard-stepper .step-dot {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--faint);
+  transition: background 160ms ease-out, border-color 160ms ease-out, color 160ms ease-out;
+}
+.wizard-stepper .step-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.wizard-stepper li[data-state="done"] { color: var(--dim); }
+.wizard-stepper li[data-state="done"] .step-dot {
+  border-color: color-mix(in srgb, var(--ok) 55%, var(--line));
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+.wizard-stepper li[data-state="current"] { color: var(--text); }
+.wizard-stepper li[data-state="current"] .step-dot {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.wizard-stepper li[data-state="current"] .step-label { font-weight: 700; }
+.wizard-stepper button.step-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  min-height: 28px; padding: 2px 6px;
+  border: 0; border-radius: 7px;
+  background: transparent; color: inherit;
+  font: inherit; font-weight: inherit;
+  text-align: left;
+}
+.wizard-stepper button.step-btn:hover:not(:disabled) { background: var(--panel-3); }
+.wizard-stepper button.step-btn:disabled { opacity: .55; cursor: not-allowed; }
+.wizard-stepper .step-hint {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- focus ring: 2px brand color, 2px offset, on every added/touched control ---- */
+.toast-close:focus-visible,
+.toast-undo:focus-visible,
+.wizard-stepper button.step-btn:focus-visible,
+.wizard-stepper a:focus-visible,
+.field-error a:focus-visible,
+.skeleton a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 2px; }
+
+/* ---- motion: ALWAYS honor prefers-reduced-motion ---- */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after { animation: none; opacity: 0; }
+  .toast, .toast.leaving { animation: none; }
+  .wizard-stepper li, .wizard-stepper .step-dot { transition: none; }
+  .wizard-stepper button.step-btn { transition: none; }
+}
+
+/* ---- responsive: stepper + toast region on small screens ---- */
+@media (max-width: 640px) {
+  .wizard-stepper { padding: 8px 9px; }
+  .wizard-stepper ol { flex-wrap: wrap; gap: 6px 0; }
+  .wizard-stepper li { flex: 1 1 46%; padding: 3px 8px 3px 0; font-size: 12px; }
+  .wizard-stepper li + li::before { display: none; }
+  .wizard-stepper .step-hint { display: none; }
+  .toast-region { right: 10px; left: 10px; bottom: 10px; width: auto; }
+  .skeleton-grid, .skeleton-grid.models, .skeleton-grid.copies, .skeleton-grid.sparks { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 
@@ -1191,6 +1447,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
              autocapitalize="off" autocorrect="off" aria-label="API key" placeholder="paste the key">
       <button type="button" id="connect-btn" class="primary">Connect</button>
     </div>
+    <p class="field-error" id="key-input-error" role="alert" hidden></p>
     <p class="msg-line" id="gate-msg" role="status" aria-live="polite"></p>
   </section>
 
@@ -1375,14 +1632,17 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
                 <div class="sampling-field">
                   <label for="param-temperature">Temperature (0-2)</label>
                   <input type="text" id="param-temperature" inputmode="decimal" placeholder="default">
+                  <p class="field-error" id="param-temperature-error" role="alert" hidden></p>
                 </div>
                 <div class="sampling-field">
                   <label for="param-top-p">Top-p (0-1)</label>
                   <input type="text" id="param-top-p" inputmode="decimal" placeholder="default">
+                  <p class="field-error" id="param-top-p-error" role="alert" hidden></p>
                 </div>
                 <div class="sampling-field">
                   <label for="param-max-tokens">Max tokens</label>
                   <input type="text" id="param-max-tokens" inputmode="numeric" placeholder="default">
+                  <p class="field-error" id="param-max-tokens-error" role="alert" hidden></p>
                 </div>
               </div>
               <p class="kv-hint">Keeping the system prompt and first user message steady lets B-Line's sticky router reuse KV prefix cache.</p>
@@ -1548,6 +1808,38 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
     <!-- Connect / Setup panel -->
     <section id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" tabindex="0" hidden>
+      <!-- First-launch progress stepper: Hardware -> Model -> Download -> Ready.
+           State is driven by app.js (setWizardStep) and stays in sync with the
+           Connect tab's live status payload. -->
+      <nav class="wizard-stepper" id="wizard-stepper" aria-label="Setup progress">
+        <ol id="wizard-stepper-list">
+          <li data-step="hardware" data-state="current" aria-current="step">
+            <button type="button" class="step-btn" data-step-btn="hardware" aria-current="step">
+              <span class="step-dot" aria-hidden="true">1</span>
+              <span class="step-label">Hardware</span>
+            </button>
+          </li>
+          <li data-step="model" data-state="upcoming">
+            <button type="button" class="step-btn" data-step-btn="model">
+              <span class="step-dot" aria-hidden="true">2</span>
+              <span class="step-label">Model</span>
+            </button>
+          </li>
+          <li data-step="download" data-state="upcoming">
+            <button type="button" class="step-btn" data-step-btn="download">
+              <span class="step-dot" aria-hidden="true">3</span>
+              <span class="step-label">Download</span>
+            </button>
+          </li>
+          <li data-step="ready" data-state="upcoming">
+            <button type="button" class="step-btn" data-step-btn="ready">
+              <span class="step-dot" aria-hidden="true">4</span>
+              <span class="step-label">Ready</span>
+            </button>
+          </li>
+        </ol>
+      </nav>
+
       <div class="card section-space prefs-card-top" id="connect-prefs-card">
         <h2>Console preferences</h2>
         <div class="prefs-grid">
@@ -1619,7 +1911,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
         <div class="hw-banner" id="hw-banner" aria-label="Detected hardware"></div>
         <div class="pills" id="model-pills" role="group" aria-label="Model filters"></div>
         <p class="msg-line" id="models-msg" role="status" aria-live="polite"></p>
-        <div class="model-grid" id="model-grid"></div>
+        <div class="model-grid" id="model-grid" aria-busy="false"></div>
         <div class="models-tools section-space">
           <button type="button" id="models-refresh" class="ghost">Refresh</button>
           <span class="faint" id="models-stamp"></span>
@@ -1661,6 +1953,10 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       </div>
     </section>
   </section>
+
+  <!-- Shared toast region: role="status" / aria-live="polite" container; individual
+       toasts carry role="alert" for errors and role="status" for info/success. -->
+  <div class="toast-region" id="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <div class="img-lightbox" id="img-lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
     <img id="lightbox-img" alt="Full image preview">
