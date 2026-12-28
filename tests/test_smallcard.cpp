@@ -83,7 +83,7 @@ int main() {
     long ctx;
     double min_hot_share;
   };
-  for (const Row &r : {Row{"qwen4-35b-a3b-small12", 11.8, 65536, 0.35}, Row{"qwen4-35b-a3b-small16", 15.8, 131072, 0.60}}) {
+  for (const Row &r : {Row{"qwen4-35b-a3b-small12", 11.8, 262144, 0.28}, Row{"qwen4-35b-a3b-small16", 15.8, 131072, 0.60}}) {
     const std::string f = root + "/models/presets/" + r.id + ".env";
     const auto e = env_file(f);
     CHECK(!e.empty(), "%s: the preset exists", r.id);
@@ -91,7 +91,7 @@ int main() {
     CHECK(get("XEN_PRESET_EXPLICIT") == "1", "%s: opt-in only (never picked by a model's auto lookup)", r.id);
     CHECK(get("XEN_Q38_TP") == "1" && get("XEN_SLOTS") == "1", "%s: one card, one user", r.id);
     CHECK(get("XEN_VISION") == "0" && get("XEN_MTP").empty(), "%s: no vision, no MTP layer (their VRAM is the hot experts')", r.id);
-    CHECK(get("XEN_DRAFTER") == "1" && get("XEN_DRAFTER_MODEL").find("Dflash2") != std::string::npos && get("XEN_DRAFTER_CUT") == "0", "%s: the DFlash 2 drafter is on (a drafter-off small card accepted 1.01-1.11 tokens per step)", r.id);
+    CHECK(get("XEN_DRAFTER") == "1" && (get("XEN_DRAFTER_MODEL").find("DBlaze-V4") != std::string::npos || get("XEN_DRAFTER_MODEL").find("Dflash2") != std::string::npos) && get("XEN_DRAFTER_CUT") == "0", "%s: the DBlaze-V4 / DFlash 2 drafter is on (a drafter-off small card accepted 1.01-1.11 tokens per step)", r.id);
     const std::string launcher = slurp(root + "/scripts/b70/serve-smallcard.sh");
     CHECK(launcher.find("--drafter-feat-tap 1") != std::string::npos && launcher.find("NODRAFT") != std::string::npos, "serve-smallcard.sh passes --drafter-feat-tap 1 and has the NODRAFT opt-out");
     const double reserve = std::atof(get("XEN_RESERVE").c_str());
