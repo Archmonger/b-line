@@ -596,6 +596,11 @@ struct PixtralVisionEncoder::Impl {
     g_cos = gpu_alloc<float>(static_cast<size_t>(n) * half, gpu_scratch_allocs, false);
     g_sin = gpu_alloc<float>(static_cast<size_t>(n) * half, gpu_scratch_allocs, false);
     g_cap_n = n;
+    // The scratch is Card-0 VRAM the engine sized for (PixtralConfig::scratch_bytes, passed as card0_later_gib), but
+    // it was allocated with count_vram = false, so the ready line under-reported it by up to ~1.75 GiB.
+    stats.gpu_bytes += static_cast<size_t>(n) * (static_cast<size_t>(H) * (4 + 2 * 4 + 2 * 3 + 2) +
+                                                 static_cast<size_t>(I) * 2 * 2 + static_cast<size_t>(Pdim) * 2 +
+                                                 static_cast<size_t>(T) + static_cast<size_t>(half) * 4 * 2);
   }
 
   void load_pack(const std::string &pack_dir) {
@@ -754,6 +759,11 @@ struct PixtralVisionEncoder::Impl {
 
   const bf16 *gpu_resolve_mat(const GpuMat &m, int n, int k) {
     if (!m.is_q8) return m.w_bf16;
+    // g_w_tmp is ONE shared buffer: every q8 matrix of a layer is dequantised into it in turn. The consumer GEMM is
+    // submitted on the same queue, but the *next* gpu_resolve_mat overwrites g_w_tmp, so the previous GEMM must have
+    // finished reading it first. Without this wait the GEMM can read half-dequantised weights (garbage decode) and
+    // the dequant kernel can write a buffer under concurrent read (GPU page fault on both cards, issue #167).
+    gpu_q->wait_and_throw();
     gpu_dequant_s8_to_bf16(*gpu_q, n, k, cfg.group, m.w_i8, m.s, g_w_tmp);
     return g_w_tmp;
   }
@@ -816,6 +826,12 @@ struct PixtralVisionEncoder::Impl {
 
     out_bf16.resize(static_cast<size_t>(M) * T);
     q.memcpy(out_bf16.data(), g_out, out_bf16.size() * 2).wait();
+    // Drain the whole Card-0 queue before returning. The vision tower submits ~200 kernels per image onto the queue
+    // the decode engine also replays its step graphs on; oneAPI 2026.2's Level Zero v1 adapter appends whatever is
+    // still queued to a graph's wait list and never clears it, so each replay waits on one more event and the driver
+    // eventually aborts (SIGABRT in linear_stream.h:90) with a bcs engine reset on both cards. Same workaround as
+    // src/arch/muse/engine_model.cpp:3546.
+    q.wait_and_throw();
   }
 
   void run_cpu(const std::vector<float> &pv_f32, int ht, int wt,

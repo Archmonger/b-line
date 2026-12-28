@@ -1841,11 +1841,13 @@ struct Server::Impl final : core::EventSink {
         std::vector<core::MediaHash128> img_hashes;
         imgs.reserve(image_urls.size());
         img_hashes.reserve(image_urls.size());
+        long long image_tokens = 0;
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           util::Image im;
-          if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr)) {
+          const bool native = util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr);
+          if (!native) {
             // a format the native decoders do not read (WebP, GIF, BMP, HEIC, ...): the media hook's ffmpeg gets it
             std::string aerr;
             if (!cfg.media->decode_image_aux(bytes, im, aerr)) {
@@ -1862,8 +1864,13 @@ struct Server::Impl final : core::EventSink {
               im.rgb.data(), im.rgb.size(), im.w, im.h, media_tag, cfg.media->max_pixels());
           server::MediaHook::Tokens t;
           int status = 400;
-          if (!cfg.media->add_image(im, t, status, ierr, media_owner))
+          if (!cfg.media->add_image_source(std::move(im), {std::move(bytes), native, h}, t, status, ierr, media_owner))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          image_tokens += t.explicit_ids.empty() ? t.count : static_cast<long long>(t.explicit_ids.size());
+          if (model.max_model_len > 0 && image_tokens >= model.max_model_len)  // no need to decode the rest
+            return send_error({400, "This model's maximum context length is " + std::to_string(model.max_model_len) + " tokens. The first " + std::to_string(k + 1) +
+                                        " of the request's " + std::to_string(image_urls.size()) + " images already take " + std::to_string(image_tokens) + ".",
+                               "BadRequestError", "messages"});
           imgs.push_back(std::move(t));
           img_hashes.push_back(h);
         }

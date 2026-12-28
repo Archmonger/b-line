@@ -4508,6 +4508,21 @@ void test_images(const std::string &tokdir) {
     const std::string *msg = e ? e->get_string("message") : nullptr;
     expect(st == 400 && msg && msg->find("XEN_VISION") != std::string::npos, "server: image parts without image input get 400 naming XEN_VISION (" + std::to_string(st) + ")");
   }
+  {  // more images than the context holds: refused at the image that passes it, the rest is not decoded
+    core::StubEngine small(sc);
+    FakeMedia many;
+    many.pad = tok.token_id("<|image_pad|>");
+    Running r;
+    start_server(r, small, tok, chat.get(), 0, {}, 2, &many, kVocab);
+    std::string parts = img_obj;
+    for (int k = 1; k < 200; ++k) parts += "," + img_obj;
+    int st = 0;
+    const auto v = post(r.base + "/v1/chat/completions", body(parts), &st);
+    const json::Value *e = v.get("error");
+    const std::string *msg = e ? e->get_string("message") : nullptr;
+    expect(st == 400 && msg && msg->find("8192") != std::string::npos && many.sizes.size() > 100 && many.sizes.size() < 130,
+           "server: images past the context length get 400 and the rest is not decoded (" + std::to_string(st) + ", " + std::to_string(many.sizes.size()) + " of 200 decoded)");
+  }
   core::StubEngine stub(sc);
   RecEngine rec(stub);
   FakeMedia media;

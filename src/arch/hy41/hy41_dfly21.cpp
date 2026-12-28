@@ -745,7 +745,11 @@ void gpu_gemm_q8_vnni_xmx_impl(sycl::queue &q, int rows, int N, int K, const flo
   const int cm = dfly_cache_mode(stream_l2);
   const DflyQ8Args a{wdata, wscale, x, y, rows, N, K, N / 16, K / 32};
   if (rows <= 1) {
-    static const bool use_m1_fma = dfly_env_flag_on("XEN_HY41_Q8_M1_FMA", true);
+    // #171: the M=1 FMA path sums k in a different order than the DPAS path used for M=2..8, so a
+    // single-row (plain) step and a verify step (rows 2..8) disagree on near-tie argmax picks. Keep
+    // the DPAS path as the default so rows==1 and rows>1 agree bit for bit; opt back in with
+    // XEN_HY41_Q8_M1_FMA=1. Same default as src/arch/hy41/kernels.cpp:953,3949.
+    static const bool use_m1_fma = dfly_env_flag_on("XEN_HY41_Q8_M1_FMA", false);
     if (use_m1_fma) {
       if (cm == 2) dispatch_dfly_q8_m1_fma<2, AddToOut>(q, a);
       else if (cm == 1) dispatch_dfly_q8_m1_fma<1, AddToOut>(q, a);

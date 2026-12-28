@@ -25,6 +25,7 @@
 
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
+#include "xenithium/util/media_rows_error.hpp"
 
 namespace core = xenithium::core;
 
@@ -36,7 +37,7 @@ void expect(bool ok, const std::string &what) {
   if (!ok) ++g_failures;
 }
 
-constexpr int32_t kEos = 0, kStale = 61, kNever = 62;
+constexpr int32_t kEos = 0, kStale = 61, kNever = 62, kNoImage = 63;
 constexpr int kVocab = 64;
 
 // Every request's output is a function of its history length alone, so a neighbour's tokens do not depend on who else runs.
@@ -67,6 +68,8 @@ class CapModel final : public core::StepModel {
       ++refusals_;
       throw xenithium::util::KvCapacityError(cap_ - 2, n, cap_);
     }
+    // an image whose rows cannot be produced, in a later call of the prompt: also refused before the device is touched
+    if (std::find(t, t + n, kNoImage) != t + n) throw xenithium::util::MediaRowsError("the image could not be encoded: test");
     if (static_cast<int64_t>(h.size()) + n > cap_) throw xenithium::util::KvCapacityError(static_cast<int64_t>(h.size()), n, cap_);
     h.insert(h.end(), t, t + n);
     pf_slot_ = s;
@@ -253,6 +256,33 @@ void test_fail_alone() {
   expect(s.running == 0 && fm.errors_ == 0, "nothing still running, the model was never fed past its capacity");
 }
 
+// A request whose image cannot be encoded when prompt processing reaches it ends alone too.
+void test_image_fails_alone() {
+  const auto ref = run_neighbours();
+  CapModel fm(4, 1024);
+  core::BatchEngine e(fm, cfg());
+  Collect sink;
+  e.start(&sink);
+  for (uint64_t id = 1; id <= 3; ++id) e.submit(id, prompt_of(30 + static_cast<int>(id) * 5), greedy(300));
+  std::vector<uint64_t> all = {1, 2, 3};
+  for (uint64_t id = 10; id < 16; ++id) {  // more than the slots: each must give its slot back
+    auto p = prompt_of(200);
+    p[150] = kNoImage;
+    e.submit(id, std::move(p), greedy(5));
+    all.push_back(id);
+  }
+  expect(sink.wait_all(all), "image errors: every request got a final answer (the engine did not stop)");
+  int failed = 0;
+  for (uint64_t id = 10; id < 16; ++id) failed += sink.by[id].fin == core::Finish::error && sink.by[id].status == 503 && has(sink.by[id].error, "image");
+  expect(failed == 6, "all 6 requests with a broken image failed with status 503 and the reason (" + std::to_string(failed) + ")");
+  for (uint64_t id = 1; id <= 3; ++id)
+    expect(sink.by[id].fin == core::Finish::length && sink.by[id].toks == ref.at(id).toks, "image errors: neighbour " + std::to_string(id) + " wrote the same tokens as without them");
+  e.submit(20, prompt_of(25), greedy(20));
+  expect(sink.wait_all({20}) && sink.by[20].toks.size() == 20, "image errors: the engine keeps serving");
+  e.stop();
+  expect(e.stats().running == 0, "image errors: nothing still running");
+}
+
 void test_pool_full_waits() {
   // pool 320 tokens: each request needs 128 + headroom; the third waits for pages, then runs. No error.
   CapModel fm(4, 1024, 320);
@@ -278,6 +308,7 @@ int main() {
   std::printf("== kv-outgrew gate ==\n");
   try {
     test_fail_alone();
+    test_image_fails_alone();
     test_pool_full_waits();
   } catch (const std::exception &x) {
     std::printf("[FAIL] exception: %s\n", x.what());

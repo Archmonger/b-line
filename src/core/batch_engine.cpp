@@ -3,6 +3,7 @@
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
+#include "xenithium/util/media_rows_error.hpp"
 #include "xenithium/util/host_mem.hpp"
 
 #include <algorithm>
@@ -3764,6 +3765,20 @@ void BatchEngine::loop() {
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_.kv_capacity_errors++;
           }
+        } catch (const util::MediaRowsError &ex) {
+          // An image of this request could not be encoded when its rows came up, before the call touched the device: it ends
+          // alone (Finish::error, as above), every other request goes on.
+          m_.prefill_abort();
+          pf_pend_ = PfPending{};
+          r.aborted = true;
+          Event e;
+          e.id = r.id;
+          e.finish = Finish::error;
+          e.error_status = 503;
+          e.error = ex.what();
+          std::fprintf(stderr, "engine: request %llu failed alone: %s\n", static_cast<unsigned long long>(r.id), ex.what());
+          events_.push_back(std::move(e));
+          done.push_back({i, Finish::error});
         }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;

@@ -114,6 +114,7 @@
 // --vision 0|1 [0] image input: the checkpoint's vision tower loaded, image_url parts (data: URLs, PNG / JPEG) accepted
 //   by /v1/chat/completions --vision-max-pixels N [1048576] an image is scaled down to at most N pixels (1M ~ 1,024
 //   tokens) --vision-images N [16] largest images the image rows hold at once
+//   (Muse: the most encoded ahead of prompt processing; more images are encoded when it reaches them)
 // --media-urls 0|1 [1] media parts may name http:// / https:// URLs, fetched by the server (https through the
 //   system's libssl.so.3 when present); 0 = data: URLs only --media-domains LIST [any] comma-separated host names a URL
 //   may name (every redirect hop too) --media-timeout S [30] one fetch

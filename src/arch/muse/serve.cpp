@@ -232,9 +232,9 @@ class Backend final : public serve::Backend {
       model_->set_vision_store(vision_store_.get());
       constexpr double G = 1073741824.0;
       std::fprintf(stderr,
-                   "server: muse vision %s (%d layers, GPU VRAM %.3f GiB, host RAM %.3f GiB, store %lld rows, max_pixels %lld, pack %s, load %.2f s)\n",
+                   "server: muse vision %s (%d layers, GPU VRAM %.3f GiB, host RAM %.3f GiB, up to %lld rows encoded ahead, max_pixels %lld, pack %s, load %.2f s)\n",
                    cpu_offload ? "CPU offload" : "GPU card 0", vst.layers, vst.gpu_bytes / G, vst.host_bytes / G,
-                   static_cast<long long>(vision_store_->capacity_rows()), static_cast<long long>(o.vision_max_pixels),
+                   static_cast<long long>(vision_store_->ahead_rows()), static_cast<long long>(o.vision_max_pixels),
                    pack_dir.c_str(), vst.load_seconds);
     }
   }

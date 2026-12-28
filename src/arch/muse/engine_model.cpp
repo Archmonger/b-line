@@ -390,6 +390,41 @@ struct EngineModel::Impl {
   bool graphs_on = true;
   bool graphs_logged = false;
   MuseVisionStore *vision_store = nullptr;
+  // Image rows on their way to a card: the copy is asynchronous, its source stays alive until it is done.
+  struct ImageCopy {
+    sycl::event ev;
+    std::shared_ptr<const void> hold;
+  };
+  std::vector<ImageCopy> img_copies;
+
+  // The call's image rows (ids past the vocabulary): `clean` = the ids with 0 there, `spans` = their embeddings, injected after
+  // the embedding. false (clean and spans untouched) = no image row. Throws before anything of the call is on a device.
+  bool image_rows(const int32_t *tokens, int n, std::vector<int32_t> &clean, std::vector<ImageEmbedSpan> &spans) {
+    const int64_t V = cfg.vocab, ids = vision_store ? vision_store->id_space() : 0;
+    bool any = false;
+    for (int i = 0; i < n; ++i) {
+      if (tokens[i] < 0 || tokens[i] >= V + ids) fail("token id out of range: " + std::to_string(tokens[i]));
+      any |= tokens[i] >= V;
+    }
+    std::erase_if(img_copies, [](const ImageCopy &c) {
+      return c.ev.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+    });
+    if (!any) return false;
+    clean.assign(tokens, tokens + n);
+    for (int i = 0; i < n;) {
+      if (tokens[i] < V) {
+        ++i;
+        continue;
+      }
+      int run = 1;
+      while (i + run < n && tokens[i + run] == tokens[i] + run) ++run;
+      core::LazyMediaStore::View v = vision_store->view(tokens[i] - V, run);
+      spans.push_back(ImageEmbedSpan{i, v.len, v.data, std::move(v.hold)});
+      std::fill_n(clean.begin() + i, v.len, 0);
+      i += v.len;
+    }
+    return true;
+  }
   engram_graft::GraftLayer *graft = nullptr;
   std::string model_dir;
 
@@ -2717,9 +2752,10 @@ struct EngineModel::Impl {
               if (hi > lo) {
                 const int off_in = lo - is.row0;
                 const int off_out = lo - S.row0;
-                q.memcpy(S.res + static_cast<size_t>(off_out) * D,
-                         is.data + static_cast<size_t>(off_in) * D,
-                         static_cast<size_t>(hi - lo) * D * sizeof(bf16));
+                sycl::event ev = q.memcpy(S.res + static_cast<size_t>(off_out) * D,
+                                          is.data + static_cast<size_t>(off_in) * D,
+                                          static_cast<size_t>(hi - lo) * D * sizeof(bf16));
+                img_copies.push_back(ImageCopy{std::move(ev), is.hold});
               }
             }
           }
@@ -3720,23 +3756,8 @@ struct EngineModel::Impl {
     call.slot = slot;
     call.pos0 = pos[static_cast<size_t>(slot)];
     check_context(call.pos0, n, max_ctx);
+    if (!image_rows(tokens, n, call.tokens, call.images)) call.tokens.assign(tokens, tokens + n);
     ensure_reserved(slot, call.pos0, call.pos0 + n);
-    const int64_t V = cfg.vocab;
-    const int64_t vcap = vision_store ? vision_store->capacity_rows() : 0;
-    call.tokens.assign(tokens, tokens + n);
-    for (int i = 0; i < n; ++i) {
-      const int64_t t = call.tokens[static_cast<size_t>(i)];
-      if (t < 0 || t >= V + vcap) fail("token id out of range: " + std::to_string(t));
-      if (t >= V) {
-        const uint16_t *ptr = vision_store->row_ptr(t - V);
-        call.tokens[static_cast<size_t>(i)] = 0;
-        if (!call.images.empty() && call.images.back().row0 + call.images.back().len == i &&
-            call.images.back().data + static_cast<size_t>(call.images.back().len) * cfg.hidden == ptr)
-          call.images.back().len += 1;
-        else
-          call.images.push_back(ImageEmbedSpan{i, 1, ptr});
-      }
-    }
     return call;
   }
 
@@ -4054,33 +4075,9 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   (void)next;
   if (slot < 0 || slot >= impl_->num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
-  const int64_t V = impl_->cfg.vocab;
-  const int64_t vcap = impl_->vision_store ? impl_->vision_store->capacity_rows() : 0;
-  bool has_img = false;
-  for (int i = 0; i < n; ++i) {
-    const int64_t t = tokens[i];
-    if (t < 0 || t >= V + vcap) fail("token id out of range: " + std::to_string(tokens[i]));
-    if (t >= V) has_img = true;
-  }
   std::vector<int32_t> clean_toks;
   std::vector<ImageEmbedSpan> img_spans;
-  if (has_img) {
-    clean_toks.assign(tokens, tokens + n);
-    const int D = impl_->cfg.hidden;
-    for (int i = 0; i < n; ++i) {
-      if (clean_toks[static_cast<size_t>(i)] >= V) {
-        const int64_t vrow = static_cast<int64_t>(clean_toks[static_cast<size_t>(i)]) - V;
-        const uint16_t *ptr = impl_->vision_store->row_ptr(vrow);
-        clean_toks[static_cast<size_t>(i)] = 0;
-        if (!img_spans.empty() && img_spans.back().row0 + img_spans.back().len == i &&
-            img_spans.back().data + static_cast<size_t>(img_spans.back().len) * D == ptr) {
-          img_spans.back().len += 1;
-        } else {
-          img_spans.push_back(ImageEmbedSpan{i, 1, ptr});
-        }
-      }
-    }
-  }
+  const bool has_img = impl_->image_rows(tokens, n, clean_toks, img_spans);
   const int64_t p0 = impl_->pos[static_cast<size_t>(slot)];
   check_context(p0, n, impl_->max_ctx);
   impl_->ensure_reserved(slot, p0, p0 + n);
@@ -4145,23 +4142,9 @@ void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t 
   if (!m.parts_available()) fail("prefill_begin: split prefill unavailable");
   if (slot < 0 || slot >= m.num_slots) fail("prefill_begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(m.num_slots - 1));
   if (n < 1 || n > m.rows_max || !tokens) fail("prefill_begin rows " + std::to_string(n) + " outside 1.." + std::to_string(m.rows_max));
-  const int64_t V = m.cfg.vocab;
-  const int64_t vcap = m.vision_store ? m.vision_store->capacity_rows() : 0;
   m.part = Impl::PartRun{};
-  m.part.toks.assign(tokens, tokens + n);
   m.part.orig.assign(tokens, tokens + n);
-  for (int i = 0; i < n; ++i) {
-    const int64_t t = tokens[i];
-    if (t < 0 || t >= V + vcap) fail("token id out of range: " + std::to_string(tokens[i]));
-    if (t >= V) {  // an image row: its embedding is injected after the embedding (prefill()'s rule)
-      const int D = m.cfg.hidden;
-      const uint16_t *ptr = m.vision_store->row_ptr(t - V);
-      m.part.toks[static_cast<size_t>(i)] = 0;
-      auto &sp = m.part.spans;
-      if (!sp.empty() && sp.back().row0 + sp.back().len == i && sp.back().data + static_cast<size_t>(sp.back().len) * D == ptr) sp.back().len += 1;
-      else sp.push_back(ImageEmbedSpan{i, 1, ptr});
-    }
-  }
+  if (!m.image_rows(tokens, n, m.part.toks, m.part.spans)) m.part.toks = m.part.orig;
   m.part.p0 = m.pos[static_cast<size_t>(slot)];
   check_context(m.part.p0, n, m.max_ctx);
   m.ensure_reserved(slot, m.part.p0, m.part.p0 + n);
