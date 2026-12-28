@@ -6096,6 +6096,100 @@ void test_reasoning_wiring(const std::string &tokdir) {
     r2.th.join();
     be.stop();
   }
+
+  // P0/P1 preserve_thinking + dual reasoning/reasoning_content output & top-level preserve_thinking wiring
+  {
+    core::StubConfig sc_th;
+    sc_th.model.name = "test-model";
+    sc_th.model.max_model_len = 8192;
+    sc_th.script = tok.encode("Step 1 check.</think>Final answer.");
+    sc_th.script.push_back(tok.token_id("<|im_end|>"));
+    sc_th.eos_ids = {tok.token_id("<|im_end|>")};
+    sc_th.step_ms = 1;
+    sc_th.slots = 2;
+    core::StubEngine stub_th(sc_th);
+    RecEngine rec_th(stub_th);
+    Running r3;
+    start_server(r3, rec_th, tok, chat.get(), 0, {}, 2, nullptr, kVocab);
+    auto last_prompt = [&] {
+      std::lock_guard<std::mutex> lk(rec_th.mu);
+      return rec_th.got.empty() ? std::string() : tok.decode(rec_th.got.back().first, false);
+    };
+
+    // 1. Non-streaming emits BOTH message.reasoning AND message.reasoning_content
+    int st_ns = 0;
+    const auto v_ns = post(r3.base + "/v1/chat/completions",
+                           R"({"messages":[{"role":"user","content":"solve"}],"max_tokens":64})", &st_ns);
+    const auto *ch0 = v_ns.get_array("choices") && !v_ns.get_array("choices")->arr.empty()
+                          ? &v_ns.get_array("choices")->arr[0]
+                          : nullptr;
+    const auto *msg = ch0 ? ch0->get_object("message") : nullptr;
+    const std::string *m_r = msg ? msg->get_string("reasoning") : nullptr;
+    const std::string *m_rc = msg ? msg->get_string("reasoning_content") : nullptr;
+    const std::string *m_c = msg ? msg->get_string("content") : nullptr;
+    expect(st_ns == 200 && m_r && m_rc && m_c && *m_r == "Step 1 check." && *m_rc == "Step 1 check." &&
+               *m_c == "Final answer.",
+           "server: non-streaming /v1/chat/completions emits identical reasoning & reasoning_content");
+
+    // 2. Non-streaming with thinking disabled emits null for BOTH reasoning and reasoning_content
+    int st_off = 0;
+    const auto v_off = post(r3.base + "/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"solve"}],"max_tokens":64,"enable_thinking":false})", &st_off);
+    const auto *msg_off = (v_off.get_array("choices") && !v_off.get_array("choices")->arr.empty())
+                              ? v_off.get_array("choices")->arr[0].get_object("message")
+                              : nullptr;
+    expect(st_off == 200 && msg_off && msg_off->get("reasoning") && msg_off->get("reasoning")->is_null() &&
+               msg_off->get("reasoning_content") && msg_off->get("reasoning_content")->is_null(),
+           "server: non-streaming thinking-off emits null for both reasoning & reasoning_content");
+
+    // 3. Streaming SSE emits BOTH delta.reasoning AND delta.reasoning_content identically
+    const auto res_sse = xenithium::http::request(
+        "POST", r3.base + "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"solve"}],"max_tokens":64,"stream":true})", 30);
+    bool sse_done = false;
+    std::string sse_r, sse_rc, sse_c;
+    for (const auto &ev : sse(res_sse.body, sse_done)) {
+      const auto *chs = ev.get_array("choices");
+      if (!chs || chs->arr.empty()) continue;
+      if (const auto *d = chs->arr[0].get_object("delta")) {
+        if (const std::string *s = d->get_string("reasoning")) sse_r += *s;
+        if (const std::string *s = d->get_string("reasoning_content")) sse_rc += *s;
+        if (const std::string *s = d->get_string("content")) sse_c += *s;
+      }
+    }
+    expect(res_sse.status == 200 && sse_done && sse_r == "Step 1 check." && sse_rc == "Step 1 check." &&
+               sse_c == "Final answer.",
+           "server: SSE /v1/chat/completions emits identical delta.reasoning & delta.reasoning_content");
+
+    // 4. Multi-turn round-trip + top-level preserve_thinking & chat_template_kwargs precedence
+    const std::string hist_base =
+        R"("messages":[{"role":"user","content":"q1"},{"role":"assistant","reasoning_content":"Step 1 check.","content":"Final answer."},{"role":"user","content":"q2"}],"max_tokens":8)";
+    int st_pt = 0;
+    post(r3.base + "/v1/chat/completions", "{" + hist_base + "}", &st_pt);
+    expect(st_pt == 200 && last_prompt().find("<think>\nStep 1 check.\n</think>") != std::string::npos,
+           "server: multi-turn reasoning_content is preserved by default");
+
+    post(r3.base + "/v1/chat/completions", "{" + hist_base + R"(,"preserve_thinking":false})", &st_pt);
+    expect(st_pt == 200 && last_prompt().find("Step 1 check.") == std::string::npos,
+           "server: top-level preserve_thinking:false strips earlier reasoning before last user");
+
+    post(r3.base + "/v1/chat/completions",
+         "{" + hist_base + R"(,"preserve_thinking":false,"chat_template_kwargs":{"preserve_thinking":true}})", &st_pt);
+    expect(st_pt == 200 && last_prompt().find("<think>\nStep 1 check.\n</think>") != std::string::npos,
+           "server: chat_template_kwargs.preserve_thinking:true overrides top-level false");
+
+    post(r3.base + "/v1/chat/completions",
+         "{" + hist_base + R"(,"preserve_thinking":true,"chat_template_kwargs":{"preserve_thinking":false}})", &st_pt);
+    expect(st_pt == 200 && last_prompt().find("Step 1 check.") == std::string::npos,
+           "server: chat_template_kwargs.preserve_thinking:false overrides top-level true");
+
+    post(r3.base + "/v1/chat/completions", "{" + hist_base + R"(,"preserve_thinking":"false"})", &st_pt);
+    expect(st_pt == 400, "server: non-bool top-level preserve_thinking returns 400 (got " + std::to_string(st_pt) + ")");
+
+    r3.srv->stop();
+    r3.th.join();
+    stub_th.stop();
+  }
 }
 
 // /health and /ping must return 503 until startup prefix-cache host-buffer pinning finishes, and any early

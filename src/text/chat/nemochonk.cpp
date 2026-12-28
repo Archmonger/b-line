@@ -155,7 +155,8 @@ class NemoChat final : public ChatFormat {
     out.clear();
     if (opt.spans) opt.spans->clear();
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, true, true)) return false;
+    if (!normalise_messages(messages, msgs, err, true, true, true)) return false;
+    for (auto &m : msgs) extract_inline_think(m, kThink, kEndThink);
     string_view effort = default_reasoning_effort();
     Value alias;
     if (const Value *e = effort_for(opt, alias); e && !e->is_null())
@@ -184,6 +185,35 @@ class NemoChat final : public ChatFormat {
     };
     auto token = [&](string_view s) { append(s, true); };
     auto data = [&](string_view s) { append(s, false); };
+    auto flatten_reasoning = [](const Value &r) {
+      if (r.is_string()) return r.str;
+      std::string s;
+      if (r.is_array()) {
+        for (const Value &item : r.arr) {
+          std::string piece;
+          if (item.is_string()) piece = item.str;
+          else if (item.is_object()) {
+            const Value *t = item.get("thinking");
+            if (!t || !t->is_string()) t = item.get("text");
+            if (t && t->is_string()) piece = t->str;
+          }
+          if (!piece.empty()) {
+            if (!s.empty()) s += "\n\n";
+            s += piece;
+          }
+        }
+        return s;
+      }
+      if (!r.is_null()) py_str(r, s, true);
+      return s;
+    };
+    // Mirror Qwen4/Qwen3.8/Hy4.1: with preserve_thinking=false, strip reasoning only BEFORE the last user message
+    // so active post-last_user tool-call turns retain their [THINK]...[/THINK] chain.
+    int last_user = -1;
+    if (opt.preserve_thinking == Flag::no) {
+      for (size_t k = 0; k < msgs.size(); ++k)
+        if (msgs[k].role == "user") last_user = static_cast<int>(k);
+    }
     token("<s>");
     bool first_user = true;
     for (size_t i = 0; i < msgs.size(); ++i) {
@@ -236,36 +266,32 @@ class NemoChat final : public ChatFormat {
         }
         token("[/INST]");
       } else if (m.role == "assistant") {
-        // The shared OpenAI normalizer folds thinking content parts into
-        // text. Split off the v15 leading thought chunk before joining turns.
-        std::string text;
+        // Merge consecutive assistant messages safely: collect all reasoning blocks first so multi-block
+        // assistant turns and array reasoning values emit one clean leading [THINK]...[/THINK] block.
+        const size_t turn_start = i;
+        std::string merged_reason, text;
         std::vector<const ToolCall *> calls;
-        bool thought = false;
         for (;; ++i) {
-          auto &part = msgs[i];
-          const Value *reason = part.reasoning;
-          if (const auto *chunks = messages.arr[i].get_array("content")) {
-            for (size_t j = 0; j < chunks->arr.size(); ++j) {
-              auto &chunk = chunks->arr[j];
-              auto *kind = chunk.get_string("type");
-              if (!kind || *kind != "thinking") continue;
-              if (j || reason) return fail(err, "NemoChonk expects a single leading thinking part.");
-              reason = chunk.get("thinking");
-              part.parts.erase(part.parts.begin());
+          const auto &part = msgs[i];
+          if (const Value *rv = part.reasoning_value()) {
+            const std::string rtxt = flatten_reasoning(*rv);
+            if (!rtxt.empty()) {
+              if (!merged_reason.empty()) merged_reason += "\n\n";
+              merged_reason += rtxt;
             }
-          }
-          if (reason && reason->is_string() && !reason->str.empty() && opt.preserve_thinking != Flag::no) {
-            if (thought || !text.empty()) return fail(err, "NemoChonk reasoning must precede assistant text.");
-            token(kThink);
-            data(reason->str);
-            token(kEndThink);
-            thought = true;
           }
           const std::string content = part.content();
           if (!text.empty() && !content.empty()) text += "\n\n";
           text += content;
           for (const auto &call : part.calls) calls.push_back(&call);
           if (i + 1 == msgs.size() || msgs[i + 1].role != "assistant") break;
+        }
+        const bool keep_reason = opt.preserve_thinking != Flag::no || static_cast<int>(turn_start) > last_user;
+        const bool thought = keep_reason && !merged_reason.empty();
+        if (thought) {
+          token(kThink);
+          data(merged_reason);
+          token(kEndThink);
         }
         // The official encoder strips trailing ASCII spaces only for plain strings.
         if (!thought) while (!text.empty() && text.back() == ' ') text.pop_back();

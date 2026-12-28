@@ -977,6 +977,71 @@ int main() try {
   options.enable_thinking = text::Flag::no;
   check(!f->render(messages, nullptr, options, prompt, err), "unsupported reasoning mode");
 
+  // Multi-turn preserve_thinking + post-last_user tool-call retention + inline [THINK] + multi-block reasoning
+  {
+    json::Value mt_msgs;
+    check(json::parse(R"([
+      {"role":"user","content":"q1"},
+      {"role":"assistant","reasoning_content":"old thought","content":"a1"},
+      {"role":"user","content":"q2"},
+      {"role":"assistant","reasoning_content":"active tool thought","content":"","tool_calls":[
+        {"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.py\"}"}}]},
+      {"role":"tool","tool_call_id":"c1","content":"ok"}
+    ])", mt_msgs), "nemochonk multi-turn json");
+    text::ChatOptions opt_def;
+    std::string out_def, err_mt;
+    check(f->render(mt_msgs, &tools, opt_def, out_def, err_mt) &&
+              out_def.find("[THINK]old thought[/THINK]a1</s>") != std::string::npos &&
+              out_def.find("[THINK]active tool thought[/THINK][TOOL_CALLS]read_file") != std::string::npos,
+          "nemochonk: default preserves both prior and active tool-call [THINK]");
+
+    text::ChatOptions opt_strip;
+    opt_strip.preserve_thinking = text::Flag::no;
+    std::string out_strip;
+    check(f->render(mt_msgs, &tools, opt_strip, out_strip, err_mt) &&
+              out_strip.find("old thought") == std::string::npos &&
+              out_strip.find("[THINK]active tool thought[/THINK][TOOL_CALLS]read_file") != std::string::npos,
+          "nemochonk: preserve_thinking=false strips pre-last_user [THINK] but keeps post-last_user tool-call [THINK]");
+
+    // Inline [THINK]...[/THINK] in assistant.content extracts into real special [THINK]/[/THINK] spans
+    json::Value inline_msgs;
+    check(json::parse(R"([
+      {"role":"user","content":"q1"},
+      {"role":"assistant","content":"[THINK]inline step[/THINK]final answer"},
+      {"role":"user","content":"q2"}
+    ])", inline_msgs), "nemochonk inline json");
+    std::vector<text::TextSpan> spans;
+    text::ChatOptions opt_in;
+    opt_in.spans = &spans;
+    std::string out_in;
+    const bool ok_in = f->render(inline_msgs, nullptr, opt_in, out_in, err_mt);
+    const size_t tp = out_in.find("[THINK]inline step[/THINK]final answer</s>");
+    auto special_at = [&](size_t pos) {
+      bool cur = true;
+      for (const auto &sp : spans) {
+        if (sp.begin <= pos) cur = sp.special;
+        else break;
+      }
+      return cur;
+    };
+    check(ok_in && tp != std::string::npos && !spans.empty() &&
+              special_at(tp) && !special_at(tp + 7) && special_at(tp + 18) && !special_at(tp + 26),
+          "nemochonk: inline [THINK] extracts into special [THINK]/[/THINK] spans with data body");
+
+    // Multi-block array thinking + consecutive assistant reasoning merges safely without HTTP 400
+    json::Value multi_msgs;
+    check(json::parse(R"([
+      {"role":"user","content":"q1"},
+      {"role":"assistant","content":[{"type":"thinking","thinking":"part 1"},{"type":"text","text":"mid"}]},
+      {"role":"assistant","reasoning_content":"part 2","content":"end"},
+      {"role":"user","content":"q2"}
+    ])", multi_msgs), "nemochonk multi-block json");
+    std::string out_mb;
+    check(f->render(multi_msgs, nullptr, opt_def, out_mb, err_mt) &&
+              out_mb.find("[THINK]part 1\n\npart 2[/THINK]mid\n\nend</s>") != std::string::npos,
+          "nemochonk: multi-block & consecutive assistant reasoning merges cleanly");
+  }
+
   const std::string answer = R"([THINK]x[/THINK][TOOL_CALLS]read_file[ARGS]{"path":"[TOOL_CALLS]}"} </s>)";
   for (size_t n = 1; n <= answer.size(); ++n) {
     auto parser = f->parser(false, &tools);

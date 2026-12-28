@@ -158,7 +158,7 @@ bool render_template_qwen38(const std::vector<Message> &msgs, const std::vector<
       out.append("<|im_end|>\n");
     } else if (m.role == "assistant") {
       std::string_view reasoning;
-      if (m.reasoning && m.reasoning->is_string()) reasoning = py_strip(m.reasoning->str);
+      if (const Value *rv = m.reasoning_value(); rv && rv->is_string()) reasoning = py_strip(rv->str);
       if (keep_thinking || i > last_query) {
         out.append("<|im_start|>assistant\n<think>\n");
         ds.data(reasoning);

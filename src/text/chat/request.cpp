@@ -163,7 +163,7 @@ bool fail(std::string &err, std::string msg) {
 // Media is a 400, except image_url parts when the server has image input
 // (images): they become image parts (kImagePart; the server decodes the URLs in the same order).
 bool content_parts(const Value &m, const std::string &role, const std::string &where, Message &out, bool images,
-                   std::string &err) {
+                   std::string &err, bool extract_thinking) {
   auto add_image = [&](const Value &p, const std::string &pw) {
     const Value *iu = p.get("image_url");
     const std::string *url = iu && iu->is_string() ? &iu->str : iu && iu->is_object() ? iu->get_string("url") : nullptr;
@@ -231,6 +231,15 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
         continue;  // a text / refusal part whose payload is missing is skipped
       }
       if (!t->is_string()) return fail(err, pw + "." + field + ": Input should be a valid string");
+      if (extract_thinking && role == "assistant" && *type == "thinking") {
+        if (!t->str.empty()) {
+          if (out.owned_reasoning.is_string() && !out.owned_reasoning.str.empty())
+            out.owned_reasoning.str.append("\n\n").append(t->str);
+          else
+            out.owned_reasoning = Value::string(t->str);
+        }
+        continue;
+      }
       out.parts.push_back(t->str);
       continue;
     }
@@ -334,7 +343,8 @@ bool tool_calls(const Value &m, const std::string &where0, Message &out, std::st
 }
 
 // keep_developer: the template has a 'developer' role of its own (Flint), so it is kept.
-bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer, bool images) {
+bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer, bool images,
+                        bool extract_thinking) {
   if (!messages.is_array()) return fail(err, "messages: Input should be a valid list");
   if (messages.arr.empty())
     return fail(err, "Cannot apply chat template to an empty conversation. Provide at least one message.");
@@ -347,15 +357,19 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
     if (!role) return fail(err, where + ".role: Field required (string)");
     Message msg;
     msg.role = *role;
-    if (!content_parts(m, *role, where, msg, images, err)) return false;
+    if (!content_parts(m, *role, where, msg, images, err, extract_thinking)) return false;
     if (!msg.image.empty()) msg.image.resize(msg.parts.size(), 0);
     if (*role == "assistant") {
       if (!tool_calls(m, where, msg, err)) return false;
       // `reasoning_content` is the deprecated spelling of `reasoning` (`reasoning` wins when both
-      // are set); the template then reads it back as `reasoning_content, of any JSON type.
+      // are non-empty); the template then reads it back as `reasoning_content`, of any JSON type.
       const Value *r = m.get("reasoning");
-      if (!r || r->is_null()) r = m.get("reasoning_content");
-      if (r && !r->is_null()) msg.reasoning = r;
+      if (!r || r->is_null() || (r->is_string() && r->str.empty())) {
+        const Value *rc = m.get("reasoning_content");
+        if (rc && !rc->is_null() && !(rc->is_string() && rc->str.empty())) r = rc;
+      }
+      if (r && !r->is_null() && !(r->is_string() && r->str.empty() && !msg.owned_reasoning.is_null()))
+        msg.reasoning = r;
     } else if (*role == "tool") {
       // Join text-only results. Keep media parts aligned with msg.image, which flags both images (1) and videos (2).
       if (msg.image.empty()) msg.parts.assign(1, msg.joined("\n"));
@@ -392,6 +406,31 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
   out.push_back(std::move(sys));
   for (auto &m : rest) out.push_back(std::move(m));
   return true;
+}
+
+void extract_inline_think(Message &m, std::string_view open_tag, std::string_view close_tag) {
+  if (m.role != "assistant" || open_tag.empty() || close_tag.empty() || m.parts.empty()) return;
+  if (!m.image.empty() && m.image[0] != 0) return;
+  if (const Value *rv = m.reasoning_value()) {
+    if (!rv->is_string() || !all_space(rv->str)) return;
+  }
+  const std::string_view first = m.parts[0];
+  const size_t start = skip_space(first, 0);
+  if (!starts_with(first.substr(start), open_tag)) return;
+  const size_t inner_b = start + open_tag.size();
+  const size_t close_pos = first.find(close_tag, inner_b);
+  if (close_pos == npos) return;
+  const std::string_view inner = py_strip(first.substr(inner_b, close_pos - inner_b));
+  const size_t after = skip_space(first, close_pos + close_tag.size());
+  if (!inner.empty()) {
+    m.reasoning = nullptr;
+    m.owned_reasoning = Value::string(std::string(inner));
+  }
+  m.parts[0] = std::string(first.substr(after));
+  if (m.parts[0].empty() && m.parts.size() > 1) {
+    m.parts.erase(m.parts.begin());
+    if (!m.image.empty()) m.image.erase(m.image.begin());
+  }
 }
 
 // Tools as the template sees them: exactly

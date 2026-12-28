@@ -315,12 +315,16 @@ class Qwen3Chat final : public text::ChatFormat {
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, tpl_ == ChatTemplate::qwen4, opt.images)) return false;
+    const bool is_qwen4 = tpl_ == ChatTemplate::qwen4;
+    if (!normalise_messages(messages, msgs, err, is_qwen4, opt.images, is_qwen4)) return false;
+    if (is_qwen4 || tpl_ == ChatTemplate::qwen38) {
+      for (auto &m : msgs) extract_inline_think(m, "<think>", "</think>");
+    }
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
     if (tpl_ == ChatTemplate::nanbeige43) return render_template_nanbeige(msgs, have_tools ? &tl : nullptr, opt, out, err);
-    if (tpl_ == ChatTemplate::qwen4) {
+    if (is_qwen4) {
       text::ChatOptions o = opt;
       Value store;
       o.reasoning_effort = effort_for(opt, store);
@@ -393,12 +397,28 @@ class JinjaChat final : public text::ChatFormat {
       : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer),
         image_placeholder_(std::move(image_placeholder)) {
     is_hy41_ = (dynamic_cast<const Hy41Chat *>(base_.get()) != nullptr);
+    const auto *q3 = dynamic_cast<const Qwen3Chat *>(base_.get());
+    const bool is_qwen38 = q3 && q3->template_kind() == ChatTemplate::qwen38;
+    const bool is_qwen4 = q3 && q3->template_kind() == ChatTemplate::qwen4;
+    const bool is_nanbeige = q3 && q3->template_kind() == ChatTemplate::nanbeige43;
+    const bool is_flint = !is_hy41_ && dynamic_cast<const Glm47Chat *>(base_.get()) != nullptr;
+    extract_thinking_ = !is_qwen38 && !is_flint && !is_nanbeige;
+    if (is_hy41_) {
+      inline_think_open_ = "<think:opensource>";
+      inline_think_close_ = "</think:opensource>";
+    } else if (is_qwen4 || is_qwen38) {
+      inline_think_open_ = "<think>";
+      inline_think_close_ = "</think>";
+    }
   }
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     if (opt.spans) opt.spans->clear();
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, keep_developer_, opt.images)) return false;
+    if (!normalise_messages(messages, msgs, err, keep_developer_, opt.images, extract_thinking_)) return false;
+    if (!inline_think_open_.empty()) {
+      for (auto &m : msgs) extract_inline_think(m, inline_think_open_, inline_think_close_);
+    }
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -430,7 +450,7 @@ class JinjaChat final : public text::ChatFormat {
       } else {
         o.set("content", Value::string((mk.on() || !image_placeholder_.empty()) ? mk.joined(m, "\n", image_placeholder_) : m.joined("\n")));
       }
-      if (m.reasoning) o.set("reasoning_content", mk.value(*m.reasoning));
+      if (const Value *rv = m.reasoning_value()) o.set("reasoning_content", mk.value(*rv));
       if (!m.calls.empty()) {
         Value calls = Value::array();
         for (const auto &c : m.calls) {
@@ -595,6 +615,9 @@ class JinjaChat final : public text::ChatFormat {
   Value globals_;
   bool keep_developer_;
   bool is_hy41_ = false;
+  bool extract_thinking_ = false;
+  std::string_view inline_think_open_;
+  std::string_view inline_think_close_;
   std::string image_placeholder_;
 };
 

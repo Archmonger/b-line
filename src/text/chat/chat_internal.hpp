@@ -44,8 +44,14 @@ struct Message {
   std::vector<uint8_t> image;  // per part: 1 = an image part (its text is kImagePart), 2 = a video part (kVideoPart);
                                    // empty = no media
   const Value *reasoning = nullptr;
+  Value owned_reasoning;  // owns reasoning extracted from content[] thinking parts or leading inline <think>/[THINK]
   std::vector<ToolCall> calls;
   const Value *tool_call_id = nullptr;  // a tool message's tool_call_id, as sent
+
+  const Value *reasoning_value() const {
+    if (reasoning && !reasoning->is_null()) return reasoning;
+    return owned_reasoning.is_null() ? nullptr : &owned_reasoning;
+  }
 
   // What the template's render_content prints: the parts with no separator.
   std::string content() const {
@@ -76,12 +82,16 @@ void py_str(const Value &v, std::string &out, bool top);
 bool lax_bool(const Value &v, bool &b);
 bool fail(std::string &err, std::string msg);
 bool content_parts(const Value &m, const std::string &role, const std::string &where, Message &out, bool images,
-                   std::string &err);
+                   std::string &err, bool extract_thinking = false);
 void restore_nonfinite(Value &v);
 bool py_json_loads(std::string_view s, Value &out);
 bool tool_calls(const Value &m, const std::string &where0, Message &out, std::string &err);
 // images: image_url parts become image parts (the server has image input); false = a 400.
-bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer = false, bool images = false);
+// extract_thinking: assistant {"type":"thinking"} content parts move into Message::owned_reasoning instead of content text.
+bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer = false,
+                        bool images = false, bool extract_thinking = false);
+// Splits a leading inline open_tag...close_tag block out of assistant content when reasoning is empty/unset.
+void extract_inline_think(Message &m, std::string_view open_tag, std::string_view close_tag);
 bool normalise_tools(const Value &tools, std::vector<Value> &out, std::string &err);
 
 // ---- built-in renderers (template_*.cpp) -------------------------------------------------------------

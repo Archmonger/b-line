@@ -254,7 +254,8 @@ bool render_template_qwen4(const std::vector<Message> &msgs0, const std::vector<
       sp("<|im_end|>\n");
     } else if (role == "assistant") {
       std::string reasoning;
-      if (!(!preserve && static_cast<int>(i) < last_user) && m.reasoning) reasoning = std::string(py_strip(render_reasoning(*m.reasoning)));
+      if (const Value *rv = m.reasoning_value(); !(!preserve && static_cast<int>(i) < last_user) && rv)
+        reasoning = std::string(py_strip(render_reasoning(*rv)));
       const std::string full = m.content();
       const std::string_view content = py_strip(full);
       sp("<|im_start|>assistant\n");

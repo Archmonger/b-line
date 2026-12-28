@@ -1755,12 +1755,18 @@ struct Server::Impl final : core::EventSink {
       // when the user did not pass enable_thinking. The output parser sees the same merged kwargs.
       bool top_et_unused = false;
       if (!read_bool(r, "enable_thinking", top_et_unused, err)) return send_error(err);
+      bool top_pt_unused = false;
+      if (!read_bool(r, "preserve_thinking", top_pt_unused, err)) return send_error(err);
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
       Value alias_effort;  // shared with the offline token tool (server/chat_request.hpp)
       const Value* et = chat_reasoning_options(r, kw, opt, alias_effort, cfg.default_thinking);  // + --default-thinking
       opt.enable_thinking = text::flag_of(et);
-      opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
+      const Value* pt = kw ? kw->get("preserve_thinking") : nullptr;
+      if (!pt || pt->is_null()) {
+        if (const Value* top_pt = r.get("preserve_thinking"); top_pt && !top_pt->is_null()) pt = top_pt;
+      }
+      opt.preserve_thinking = text::flag_of(pt);
       opt.kwargs = kw;
       opt.response_format = r.get_object("response_format");
       opt.effort_raise = cfg.effort_raise;  // (Qwen4 formats read it)
@@ -2403,11 +2409,16 @@ struct Server::Impl final : core::EventSink {
       if (!g.parallel_calls && (x.kind == Delta::tool_start || x.kind == Delta::tool_args) && x.index > 0) continue;
       d.clear();
       switch (x.kind) {
-        case Delta::reasoning:
+        case Delta::reasoning: {
+          std::string esc;
+          json::write_string(x.text, esc);
           d = "{\"reasoning\":";
-          json::write_string(x.text, d);
+          d += esc;
+          d += ",\"reasoning_content\":";
+          d += esc;
           d += "}";
           break;
+        }
         case Delta::content:
           d = "{\"content\":";
           json::write_string(x.text, d);
@@ -2683,8 +2694,15 @@ struct Server::Impl final : core::EventSink {
     if (ch.content.empty() && !ch.calls.empty() && !forced) s += "null";
     else json::write_string(ch.content, s);
     s += ",\"reasoning\":";
-    if (ch.reasoning.empty()) s += "null";
-    else json::write_string(ch.reasoning, s);
+    if (ch.reasoning.empty()) {
+      s += "null,\"reasoning_content\":null";
+    } else {
+      std::string esc;
+      json::write_string(ch.reasoning, esc);
+      s += esc;
+      s += ",\"reasoning_content\":";
+      s += esc;
+    }
     s += ",\"refusal\":null,\"tool_calls\":[";
     for (size_t i = 0; i < ch.calls.size(); ++i) {
       if (i) s += ",";

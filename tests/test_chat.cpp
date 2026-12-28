@@ -570,6 +570,66 @@ int main(int argc, char **argv) {
       check(nat->thinking(&jnull) && jin->thinking(&jnull) && nat->thinking(nullptr) && !nat->thinking(&jfalse) && nat->thinking(&jtrue) &&
                 !q38->thinking(&jnull) && q38->thinking(nullptr),
             "qwen4: enable_thinking null = unset = thinking on for the parser too (qwen38: null = off, as before)");
+
+      // Inline <think>...</think> and array {"type":"thinking"} parts normalize cleanly into reasoning (0 double-wrap, special spans preserved)
+      {
+        json::Value m_inline, m_empty_think, m_arr_think;
+        json::parse(R"([
+          {"role":"user","content":"q1"},
+          {"role":"assistant","content":"<think>\nstep 1\n</think>\nanswer 1"},
+          {"role":"user","content":"q2"}
+        ])", m_inline);
+        json::parse(R"([
+          {"role":"user","content":"q1"},
+          {"role":"assistant","content":"<think></think>answer 1"},
+          {"role":"user","content":"q2"}
+        ])", m_empty_think);
+        json::parse(R"([
+          {"role":"user","content":"q1"},
+          {"role":"assistant","content":[{"type":"thinking","thinking":"step A"},{"type":"text","text":"answer A"}]},
+          {"role":"user","content":"q2"}
+        ])", m_arr_think);
+        for (const text::ChatFormat *f : {nat.get(), jin.get()}) {
+          const std::string tag = f == nat.get() ? " (built-in)" : " (Jinja)";
+          std::vector<text::TextSpan> spans;
+          text::ChatOptions opt;
+          opt.spans = &spans;
+          std::string out, err;
+          const bool ok1 = f->render(m_inline, nullptr, opt, out, err);
+          check(ok1 && out.find("<|im_start|>assistant\n<think>step 1</think>answer 1<|im_end|>\n") != std::string::npos &&
+                    out.find("<think></think><think>") == std::string::npos,
+                "qwen4: inline <think> extracts into reasoning with zero double-wrap" + tag);
+          // Verify <think> and </think> around extracted reasoning are special scaffold spans (not neutralized data)
+          bool think_special = false;
+          const size_t tpos = out.find("<think>step 1</think>");
+          for (const auto &sp : spans) {
+            if (sp.special && sp.begin == tpos) think_special = true;
+          }
+          check(ok1 && think_special, "qwen4: inline <think> renders as special control span" + tag);
+
+          // With preserve_thinking=false, extracted inline reasoning before last_user is stripped cleanly
+          opt.preserve_thinking = text::Flag::no;
+          std::string out_strip;
+          const bool ok_strip = f->render(m_inline, nullptr, opt, out_strip, err);
+          check(ok_strip && out_strip.find("<|im_start|>assistant\n<think></think>answer 1<|im_end|>\n") != std::string::npos &&
+                    out_strip.find("step 1") == std::string::npos,
+                "qwen4: preserve_thinking=false strips inline <think> before last user" + tag);
+
+          // Empty leading <think></think> does not double-wrap
+          opt.preserve_thinking = text::Flag::unset;
+          std::string out_empty;
+          check(f->render(m_empty_think, nullptr, opt, out_empty, err) &&
+                    out_empty.find("<|im_start|>assistant\n<think></think>answer 1<|im_end|>\n") != std::string::npos &&
+                    out_empty.find("<think></think><think></think>") == std::string::npos,
+                "qwen4: leading empty <think></think> does not double-wrap" + tag);
+
+          // Array {"type":"thinking"} content part maps cleanly into <think>...</think>
+          std::string out_arr;
+          check(f->render(m_arr_think, nullptr, opt, out_arr, err) &&
+                    out_arr.find("<|im_start|>assistant\n<think>step A</think>answer A<|im_end|>\n") != std::string::npos,
+                "qwen4: array thinking content part maps into reasoning block" + tag);
+        }
+      }
     } else {
       check(false, "chat_golden_qwen4.json");
     }
@@ -1057,6 +1117,14 @@ int main(int argc, char **argv) {
       check(render_hy41_pt(kHist, nullptr, text::Flag::no, R"({"preserved_thinking":true})", out) &&
                 out.find("<t>chain</t>") != std::string::npos,
             "hy41: explicit chat_template_kwargs.preserved_thinking=true overrides preserve_thinking=no");
+      const char *kHyInline = R"([{"role":"user","content":"q1"},{"role":"assistant","content":"<think:opensource>inline chain</think:opensource>ans1"},{"role":"user","content":"q2"}])";
+      check(render_hy41_pt(kHyInline, kTool, text::Flag::yes, nullptr, out) &&
+                out.find("<t>inline chain</t>ans1") != std::string::npos,
+            "hy41: inline <think:opensource> extracts into reasoning_content");
+      const char *kHyArr = R"([{"role":"user","content":"q1"},{"role":"assistant","content":[{"type":"thinking","thinking":"arr chain"},{"type":"text","text":"ans2"}]},{"role":"user","content":"q2"}])";
+      check(render_hy41_pt(kHyArr, kTool, text::Flag::yes, nullptr, out) &&
+                out.find("<t>arr chain</t>ans2") != std::string::npos,
+            "hy41: array thinking part maps cleanly into reasoning_content");
     }
     std::filesystem::remove_all(tmp_hy41);
     std::filesystem::remove_all(tmp_ink);

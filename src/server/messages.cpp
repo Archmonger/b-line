@@ -434,7 +434,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
     if (!v->arr.empty()) chat.set("stop", *v);
   }
   for (const char *k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
-                        "seed", "ignore_eos", "logit_bias", "chat_template_kwargs", "skip_special_tokens", "min_tokens", "repetition_detection"})
+                        "seed", "ignore_eos", "logit_bias", "chat_template_kwargs", "preserve_thinking", "skip_special_tokens", "min_tokens", "repetition_detection"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   if (!thinking_set)  // B-Line's own thinking fields, when the API's are absent
     for (const char *k : {"enable_thinking", "thinking_token_budget"})
