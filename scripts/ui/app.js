@@ -99,9 +99,15 @@
   }
   function copyText(text, btn) {
     function feedback(okFlag) {
-      if (!btn) { return; }
-      btn.textContent = okFlag ? "Copied" : "Copy failed";
-      setTimeout(function () { btn.textContent = btn.getAttribute("data-label") || "Copy"; }, 1600);
+      if (btn) {
+        btn.textContent = okFlag ? "Copied" : "Copy failed";
+        setTimeout(function () { btn.textContent = btn.getAttribute("data-label") || "Copy"; }, 1600);
+      }
+      /* v1.5.13: copy confirmation toast (auto-dismiss, no Undo needed for a clipboard write). */
+      if (typeof blineToast === "function") {
+        blineToast(okFlag ? "Copied to clipboard." : "Copy failed - select the text and copy it manually.",
+          { kind: okFlag ? "success" : "error", durationMs: okFlag ? 2200 : 6000 });
+      }
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () { feedback(true); },
@@ -116,6 +122,343 @@
     b.setAttribute("data-label", label || "Copy");
     b.addEventListener("click", function () { copyText(String(getText()), b); });
     return b;
+  }
+
+  /* ============================ v1.5.13 UI polish helpers ============================
+     Appendix C states: toast (auto-dismiss + optional Undo), skeleton (layout-shaped
+     loading placeholder, not a spinner), inline validation (check on blur, message
+     under the field), progress stepper (Hardware -> Model -> Download -> Ready).
+     All DOM is built with createElement + textContent: zero HTML sinks. */
+
+  /* ---- (2) Accessible toasts ---- */
+  var TOAST_MAX = 4;
+  var toastSeq = 0;
+  var toastLive = [];
+
+  function toastRegion() {
+    var region = $("toast-region");
+    if (region) { return region; }
+    region = el("div", "toast-region");
+    region.id = "toast-region";
+    region.setAttribute("role", "status");
+    region.setAttribute("aria-live", "polite");
+    region.setAttribute("aria-atomic", "false");
+    if (document.body) { document.body.appendChild(region); }
+    return region;
+  }
+
+  function dismissToast(node) {
+    if (!node || node.__blGone) { return; }
+    node.__blGone = true;
+    if (node.__blTimer) { clearTimeout(node.__blTimer); node.__blTimer = null; }
+    var i = toastLive.indexOf(node);
+    if (i >= 0) { toastLive.splice(i, 1); }
+    node.className = node.className + " leaving";
+    var parent = node.parentNode;
+    if (parent && typeof parent.removeChild === "function") {
+      try { parent.removeChild(node); } catch (err) { /* already detached */ }
+    }
+  }
+
+  function blineToast(message, opts) {
+    var o = (opts && typeof opts === "object") ? opts : {};
+    var kind = (o.kind === "success" || o.kind === "error") ? o.kind : "info";
+    var region = toastRegion();
+    if (!region) { return null; }
+    var node = el("div", "toast kind-" + kind);
+    node.setAttribute("role", kind === "error" ? "alert" : "status");
+    node.setAttribute("aria-atomic", "true");
+    node.setAttribute("data-kind", kind);
+    node.__blId = ++toastSeq;
+
+    var body = el("div", "toast-body", String(message === null || message === undefined ? "" : message));
+    node.appendChild(body);
+
+    var acts = el("div", "toast-actions");
+    if (typeof o.onUndo === "function") {
+      var undo = el("button", "toast-undo", o.undoLabel || "Undo");
+      undo.type = "button";
+      undo.addEventListener("click", function () {
+        try { o.onUndo(); } catch (err) { /* isolate undo errors */ }
+        dismissToast(node);
+      });
+      acts.appendChild(undo);
+    }
+    var close = el("button", "toast-close", "\u00d7");
+    close.type = "button";
+    close.setAttribute("aria-label", "Dismiss notification");
+    close.addEventListener("click", function () { dismissToast(node); });
+    acts.appendChild(close);
+    node.appendChild(acts);
+
+    region.appendChild(node);
+    toastLive.push(node);
+    while (toastLive.length > TOAST_MAX) { dismissToast(toastLive[0]); }
+
+    var ms = (typeof o.durationMs === "number" && isFinite(o.durationMs)) ? o.durationMs : (kind === "error" ? 8000 : 4500);
+    if (ms > 0) {
+      node.__blTimer = setTimeout(function () { dismissToast(node); }, ms);
+    }
+    return node;
+  }
+
+  function toastCount() { return toastLive.length; }
+  function clearToasts() {
+    var copy = toastLive.slice();
+    for (var i = 0; i < copy.length; i += 1) { dismissToast(copy[i]); }
+  }
+
+  /* ---- (3) Inline validation: check on blur, message under the field ---- */
+  function fieldErrorNode(input) {
+    if (!input) { return null; }
+    var id = input.id ? (input.id + "-error") : "";
+    var node = id ? $(id) : null;
+    if (node) { return node; }
+    var parent = input.parentNode;
+    if (!parent) { return null; }
+    node = el("p", "field-error");
+    node.setAttribute("role", "alert");
+    node.setAttribute("hidden", "");
+    if (id) { node.id = id; }
+    parent.appendChild(node);
+    return node;
+  }
+
+  function setFieldError(input, message) {
+    if (!input) { return false; }
+    var node = fieldErrorNode(input);
+    var msg = message ? String(message) : "";
+    if (msg) {
+      input.setAttribute("aria-invalid", "true");
+      if (node) {
+        node.textContent = msg;
+        node.removeAttribute("hidden");
+        if (node.id) { input.setAttribute("aria-describedby", node.id); }
+      }
+      return true;
+    }
+    input.removeAttribute("aria-invalid");
+    if (node) {
+      node.textContent = "";
+      node.setAttribute("hidden", "");
+    }
+    return false;
+  }
+
+  function isFieldInvalid(input) {
+    return !!(input && input.getAttribute && input.getAttribute("aria-invalid") === "true");
+  }
+
+  /* Wire one field: validate on blur, re-check on input once it has been marked invalid. */
+  function wireFieldValidation(input, validate) {
+    if (!input || typeof validate !== "function") { return; }
+    input.addEventListener("blur", function () {
+      setFieldError(input, validate(input.value));
+    });
+    input.addEventListener("input", function () {
+      if (isFieldInvalid(input)) { setFieldError(input, validate(input.value)); }
+    });
+  }
+
+  /* Block an invalid submit: mark every field, then move focus to the first invalid one. */
+  function validateFields(pairs) {
+    var firstBad = null, i, msg;
+    for (i = 0; i < pairs.length; i += 1) {
+      msg = pairs[i].validate(pairs[i].input ? pairs[i].input.value : "");
+      setFieldError(pairs[i].input, msg);
+      if (msg && !firstBad) { firstBad = pairs[i].input; }
+    }
+    if (firstBad && typeof firstBad.focus === "function") {
+      try { firstBad.focus(); } catch (err) { /* focus blocked */ }
+    }
+    return !firstBad;
+  }
+
+  /* Validators shared by the Connect gate and the chat sampling fields. */
+  function validateApiKey(v) {
+    var s = String(v === null || v === undefined ? "" : v).trim();
+    if (!s) { return "Paste the API key from ~/.local/share/bline/api-key first."; }
+    if (/\s/.test(s)) { return "The key must not contain spaces or line breaks."; }
+    if (s.length < 8) { return "That key looks too short - copy the whole file contents."; }
+    return "";
+  }
+  function validateNumberRange(lo, hi, label, isInt) {
+    return function (v) {
+      var s = String(v === null || v === undefined ? "" : v).trim();
+      if (!s) { return ""; }
+      var n = Number(s);
+      if (!isFinite(n)) { return label + " must be a number."; }
+      if (isInt && Math.floor(n) !== n) { return label + " must be a whole number."; }
+      if (n < lo || n > hi) { return label + " must be between " + lo + " and " + hi + "."; }
+      return "";
+    };
+  }
+
+  /* The chat sampling fields live in index.html; their validators are shared with chat.js
+     through BLineCore.polish so a bad value is caught before a turn is sent. */
+  var SAMPLING_FIELDS = [
+    { id: "param-temperature", validate: validateNumberRange(0, 2, "Temperature", false) },
+    { id: "param-top-p", validate: validateNumberRange(0, 1, "Top-p", false) },
+    { id: "param-max-tokens", validate: validateNumberRange(1, 1048576, "Max tokens", true) }
+  ];
+  function samplingFieldPairs() {
+    var pairs = [], i, node;
+    for (i = 0; i < SAMPLING_FIELDS.length; i += 1) {
+      node = $(SAMPLING_FIELDS[i].id);
+      if (node) { pairs.push({ input: node, validate: SAMPLING_FIELDS[i].validate }); }
+    }
+    return pairs;
+  }
+  function wireSamplingValidation() {
+    var pairs = samplingFieldPairs(), i;
+    for (i = 0; i < pairs.length; i += 1) {
+      wireFieldValidation(pairs[i].input, pairs[i].validate);
+    }
+  }
+  /* Returns true when every sampling field is valid; focuses the first bad one otherwise. */
+  function validateSamplingFields() {
+    var pairs = samplingFieldPairs();
+    if (!pairs.length) { return true; }
+    return validateFields(pairs);
+  }
+
+  /* ---- (1) Skeletons: layout-shaped loading placeholders ---- */
+  function skeletonLine(widthCls, tall) {
+    return el("div", "skeleton skeleton-line" + (widthCls ? " " + widthCls : "") + (tall ? " tall" : ""));
+  }
+  function skeletonCard(lines) {
+    var card = el("div", "skeleton-card");
+    var n = lines || 3, i;
+    for (i = 0; i < n; i += 1) {
+      card.appendChild(skeletonLine(i === 0 ? "w-55" : (i === n - 1 ? "w-85" : "w-100"), i === 0));
+    }
+    return card;
+  }
+  function skeletonRow() {
+    var row = el("div", "skeleton-row");
+    row.appendChild(skeletonLine("w-40"));
+    row.appendChild(skeletonLine("w-55"));
+    row.appendChild(skeletonLine("w-70"));
+    return row;
+  }
+  function skeletonStat() {
+    var box = el("div", "skeleton-stat");
+    box.appendChild(skeletonLine("w-40"));
+    box.appendChild(skeletonLine("w-70", true));
+    return box;
+  }
+  function skeletonGrid(kind, count) {
+    var grid = el("div", "skeleton-grid" + (kind ? " " + kind : ""));
+    var n = count || 4, i;
+    for (i = 0; i < n; i += 1) {
+      grid.appendChild(kind === "models" || kind === "copies" || kind === "sparks" ? skeletonCard(3) : skeletonStat());
+    }
+    return grid;
+  }
+  /* Render a skeleton into `host` and mark it aria-busy; returns the host. */
+  function showSkeleton(host, kind, count) {
+    if (!host) { return null; }
+    clearNode(host);
+    host.setAttribute("aria-busy", "true");
+    var sr = el("span", "skeleton-sr", "Loading\u2026");
+    host.appendChild(sr);
+    host.appendChild(skeletonGrid(kind, count));
+    return host;
+  }
+  function clearSkeleton(host) {
+    if (!host) { return null; }
+    host.setAttribute("aria-busy", "false");
+    return host;
+  }
+  /* Monitor (Status) skeletons: stat cards, copy cards, GPU cards, sparklines.
+     Each host is marked aria-busy="true" while loading and cleared after render. */
+  function showStatusSkeletons() {
+    var sum = $("summary-cards");
+    if (sum) {
+      clearNode(sum);
+      sum.setAttribute("aria-busy", "true");
+      sum.appendChild(el("span", "skeleton-sr", "Loading status\u2026"));
+      sum.appendChild(skeletonGrid("", 6));
+    }
+    var cc = $("copy-cards");
+    if (cc) {
+      clearNode(cc);
+      cc.setAttribute("aria-busy", "true");
+      cc.appendChild(el("span", "skeleton-sr", "Loading copies\u2026"));
+      cc.appendChild(skeletonGrid("copies", 2));
+    }
+    var gpu = $("gpu-cards");
+    if (gpu) {
+      clearNode(gpu);
+      gpu.setAttribute("aria-busy", "true");
+      gpu.appendChild(el("span", "skeleton-sr", "Loading cards\u2026"));
+      gpu.appendChild(skeletonGrid("copies", 1));
+    }
+    var sparks = ["spark-tps-host", "spark-kv-host"];
+    for (var i = 0; i < sparks.length; i += 1) {
+      var host = $(sparks[i]);
+      if (!host) { continue; }
+      clearNode(host);
+      host.setAttribute("aria-busy", "true");
+      host.appendChild(el("span", "skeleton-sr", "Loading trend\u2026"));
+      host.appendChild(skeletonLine("w-100", true));
+    }
+  }
+  function clearStatusSkeletons() {
+    var ids = ["summary-cards", "copy-cards", "gpu-cards", "spark-tps-host", "spark-kv-host"];
+    for (var i = 0; i < ids.length; i += 1) { clearSkeleton($(ids[i])); }
+  }
+
+  /* ---- (4) Progress stepper: Hardware -> Model -> Download -> Ready ---- */
+  var WIZARD_STEPS = ["hardware", "model", "download", "ready"];
+  var wizardState = { step: "hardware", done: {} };
+
+  function wizardStepIndex(name) {
+    return WIZARD_STEPS.indexOf(String(name || ""));
+  }
+  function setWizardStep(name, opts) {
+    var idx = wizardStepIndex(name);
+    if (idx < 0) { return wizardState.step; }
+    var o = (opts && typeof opts === "object") ? opts : {};
+    wizardState.step = WIZARD_STEPS[idx];
+    var list = $("wizard-stepper-list");
+    if (!list || !list.children) { return wizardState.step; }
+    var i, li, state, btn;
+    for (i = 0; i < list.children.length; i += 1) {
+      li = list.children[i];
+      var stepName = li.getAttribute ? li.getAttribute("data-step") : null;
+      if (!stepName) { continue; }
+      var sIdx = wizardStepIndex(stepName);
+      if (sIdx < idx) { state = "done"; }
+      else if (sIdx === idx) { state = "current"; }
+      else { state = "upcoming"; }
+      li.setAttribute("data-state", state);
+      if (state === "current") { li.setAttribute("aria-current", "step"); }
+      else { li.removeAttribute("aria-current"); }
+      btn = li.children && li.children[0];
+      if (btn && btn.setAttribute) {
+        if (state === "current") { btn.setAttribute("aria-current", "step"); }
+        else { btn.removeAttribute("aria-current"); }
+        btn.disabled = (state === "upcoming") && !o.allowJump;
+      }
+    }
+    return wizardState.step;
+  }
+  function wizardStep() { return wizardState.step; }
+  /* Derive the stepper state from the live status payload (never a fake progress bar). */
+  function syncWizardFromStatus(payload) {
+    var p = (payload && typeof payload === "object") ? payload : {};
+    var copies = Array.isArray(p.copies) ? p.copies : [];
+    var gpus = Array.isArray(p.gpus) ? p.gpus : [];
+    var up = 0, i;
+    for (i = 0; i < copies.length; i += 1) {
+      if (copies[i] && copies[i].up === true) { up += 1; }
+    }
+    var step = "hardware";
+    if (gpus.length > 0 || copies.length > 0) { step = "model"; }
+    if (state.models && state.models.length > 0) { step = "download"; }
+    if (up > 0) { step = "ready"; }
+    return setWizardStep(step);
   }
 
   /* --------------------------------- key storage ------------------------------------
@@ -389,11 +732,23 @@
     return null;
   }
 
+  /* v1.5.13: the chat model <select> shows a skeleton option while the catalog loads. */
+  function showModelSelectSkeleton() {
+    var sel = $("model-select");
+    if (!sel) { return; }
+    clearNode(sel);
+    sel.setAttribute("aria-busy", "true");
+    var opt = el("option", "skeleton", "Loading models\u2026");
+    opt.value = "";
+    sel.appendChild(opt);
+  }
+
   function populateModels(list) {
     state.models = Array.isArray(list) ? list : [];
     var sel = $("model-select");
     if (sel) {
       clearNode(sel);
+      sel.setAttribute("aria-busy", "false");
       var i, id;
       for (i = 0; i < state.models.length; i += 1) {
         id = modelIdOf(state.models[i]);
@@ -447,22 +802,28 @@
     wrap.appendChild(table);
   }
 
-  function verifyAndUnlock(key) {
+  function verifyAndUnlock(key, opts) {
+    var notify = !!(opts && opts.notify);
     var btn = $("connect-btn");
     if (btn) { btn.disabled = true; }
     setMsg($("gate-msg"), "Checking the key against " + END_MODELS + " ...", null);
+    showModelSelectSkeleton();
 
     fetch(END_MODELS, { method: "GET", headers: bearer(key), cache: "no-store" }).then(function (resp) {
       if (resp.status === 401 || resp.status === 403) {
         setHealth(true, "key rejected", "warn");
+        populateModels([]);
         setMsg($("gate-msg"), "That key was rejected (HTTP " + resp.status + "). Re-enter the key from " +
           "~/.local/share/bline/api-key (cat ~/.local/share/bline/api-key) - do not add quotes or spaces.", "bad");
+        blineToast("That key was rejected (HTTP " + resp.status + ").", { kind: "error" });
         if (btn) { btn.disabled = false; }
         return null;
       }
       if (!resp.ok) {
         setHealth(false, "endpoint error");
+        populateModels([]);
         setMsg($("gate-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_MODELS + ".", "bad");
+        blineToast("The endpoint returned HTTP " + resp.status + " on " + END_MODELS + ".", { kind: "error" });
         if (btn) { btn.disabled = false; }
         return null;
       }
@@ -477,11 +838,18 @@
         checkStatusOnce();
         refreshModels();
         mxStart();
+        /* v1.5.13: connect confirmation toast on interactive connect only (no noise on reload/auto-unlock). */
+        if (notify) {
+          blineToast("Connected to " + END_MODELS + " \u00b7 " + state.models.length +
+            " model" + (state.models.length === 1 ? "" : "s") + " available.", { kind: "success" });
+        }
       });
     }).catch(function () {
       setHealth(false, "endpoint unreachable");
+      populateModels([]);
       setMsg($("gate-msg"), "Cannot reach this B-Line endpoint. Check that B-Line is running " +
         "(scripts/bline-ctl.sh status) and reload.", "bad");
+      blineToast("Cannot reach this B-Line endpoint. Is B-Line running?", { kind: "error" });
       if (btn) { btn.disabled = false; }
     });
   }
@@ -553,6 +921,9 @@
     var btn = $("connect-btn");
     if (btn) { btn.disabled = false; }
     setMsg($("gate-msg"), "Locked. The key was removed from this tab.", null);
+    /* v1.5.13: the wizard restarts at Hardware once the key is gone. */
+    setWizardStep("hardware");
+    clearToasts();
     checkHealth();
   }
 
@@ -606,15 +977,19 @@
   }
 
   function checkStatusOnce(done) {
+    /* v1.5.13: layout-shaped skeletons on the first load only (a 2 s poll must not flash). */
+    if (!state.status) { showStatusSkeletons(); }
     fetch(END_STATUS, { headers: bearer(), cache: "no-store" }).then(function (resp) {
       if (resp.status === 401) {
         state.statusOk = false;
+        clearStatusSkeletons();
         setMsg($("status-msg"), "401 on " + END_STATUS + " - lock and re-enter the key.", "bad");
         if (done) { done(); }
         return null;
       }
       if (!resp.ok) {
         state.statusOk = false;
+        clearStatusSkeletons();
         setMsg($("status-msg"), "Status endpoint returned HTTP " + resp.status +
           " on " + END_STATUS + ".", "warn");
         if (done) { done(); }
@@ -632,10 +1007,12 @@
         updateInspector();
         renderStatus(payload);
         renderSetupPanel(payload);
+        syncWizardFromStatus(payload);
         if (done) { done(); }
       });
     }).catch(function () {
       state.statusOk = false;
+      clearStatusSkeletons();
       setMsg($("status-msg"), "Cannot reach " + END_STATUS + " - the UI is being served without the " +
         "status endpoint, or the endpoint went down.", "warn");
       if (done) { done(); }
@@ -815,6 +1192,8 @@
     renderFleetTable(shownCopies);
     applyFleetView();
     renderGpuSection(p.gpus);
+    /* v1.5.13: every host above has real content now - drop aria-busy. */
+    clearStatusSkeletons();
   }
 
   function renderFleetSummaryAndToolbar(copies) {
@@ -1856,6 +2235,8 @@
     var btn = $("models-refresh");
     if (btn) { btn.disabled = true; }
     setMsg($("models-msg"), "Loading the model catalog ...", null);
+    /* v1.5.13: layout-shaped skeleton while the catalog loads (aria-busy on the grid). */
+    showSkeleton($("model-grid"), "models", 4);
     fetch(END_PICKER, { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
       if (resp.status === 401 || resp.status === 403) {
         setMsg($("models-msg"), "The endpoint rejected the key (HTTP " + resp.status + "). Lock and re-enter it.", "bad");
@@ -1876,6 +2257,11 @@
     }).then(function () {
       pk.loading = false;
       if (btn) { btn.disabled = false; }
+      /* v1.5.13: the skeleton is replaced by real cards (or the empty-state line) - clear aria-busy. */
+      clearSkeleton($("model-grid"));
+      if (!pk.data && typeof blineToast === "function") {
+        blineToast("The model catalog could not be loaded. Press Refresh to try again.", { kind: "error" });
+      }
     });
   }
   function wirePicker() {
@@ -3289,10 +3675,22 @@
     return document.documentElement.getAttribute("data-theme") || "dark";
   }
   function toggleTheme() {
-    var next = currentTheme() === "dark" ? "light" : "dark";
+    var prev = currentTheme();
+    var next = prev === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
     try { localStorage.setItem("bline_theme", next); } catch (err) { /* storage blocked */ }
     labelThemeButton();
+    /* v1.5.13: theme change is a reversible preference - offer Undo in the toast. */
+    blineToast(next === "light" ? "Light mode on." : "Dark mode on.", {
+      kind: "info",
+      durationMs: 4000,
+      undoLabel: "Undo",
+      onUndo: function () {
+        document.documentElement.setAttribute("data-theme", prev);
+        try { localStorage.setItem("bline_theme", prev); } catch (err) { /* storage blocked */ }
+        labelThemeButton();
+      }
+    });
   }
   function labelThemeButton() {
     var label = currentTheme() === "dark" ? "Light mode" : "Dark mode";
@@ -3319,11 +3717,38 @@
     var conn = $("connect-btn");
     if (conn) {
       conn.addEventListener("click", function () {
-        var k = $("key-input").value.trim();
-        if (!k) { setMsg($("gate-msg"), "Paste the key first.", "warn"); return; }
-        verifyAndUnlock(k);
+        var keyInput = $("key-input");
+        /* v1.5.13 inline validation: block an invalid submit and focus the first bad field. */
+        if (!validateFields([{ input: keyInput, validate: validateApiKey }])) {
+          setMsg($("gate-msg"), "Fix the highlighted field, then connect.", "warn");
+          return;
+        }
+        var k = keyInput.value.trim();
+        setFieldError(keyInput, "");
+        verifyAndUnlock(k, { notify: true });
       });
     }
+    if ($("key-input")) {
+      wireFieldValidation($("key-input"), validateApiKey);
+    }
+    /* v1.5.13 inline validation on the chat sampling fields (temperature / top-p / max tokens).
+       Checked on blur, re-checked on input once invalid, and blocked before a turn is sent. */
+    wireSamplingValidation();
+    /* v1.5.13 progress stepper: keyboard-focusable steps, state synced from live status. */
+    var stepList = $("wizard-stepper-list");
+    if (stepList && stepList.children) {
+      for (var si = 0; si < stepList.children.length; si += 1) {
+        (function (li) {
+          var btn = li.children && li.children[0];
+          if (!btn || !btn.addEventListener) { return; }
+          btn.addEventListener("click", function () {
+            var name = btn.getAttribute ? btn.getAttribute("data-step-btn") : null;
+            if (name) { setWizardStep(name, { allowJump: true }); }
+          });
+        }(stepList.children[si]));
+      }
+    }
+    setWizardStep(wizardState.step);
     if ($("copy-key-cmd")) {
       $("copy-key-cmd").setAttribute("data-label", "Copy command");
       $("copy-key-cmd").addEventListener("click", function () {
@@ -3436,6 +3861,10 @@
   }
 
   window.BLine = api;
+  /* v1.5.13: one shared toast entry point for app.js, chat.js and agent.js. */
+  window.blineToast = blineToast;
+  window.blineToastClear = clearToasts;
+  window.blineToastCount = toastCount;
   window.BLineCore = {
     dom: {
       $: $,
@@ -3467,6 +3896,28 @@
       maxModelLenForModel: maxModelLenForModel
     },
     httpErrorText: httpErrorText,
+    polish: {
+      toast: blineToast,
+      toastCount: toastCount,
+      clearToasts: clearToasts,
+      setFieldError: setFieldError,
+      isFieldInvalid: isFieldInvalid,
+      wireFieldValidation: wireFieldValidation,
+      validateFields: validateFields,
+      validateApiKey: validateApiKey,
+      validateNumberRange: validateNumberRange,
+      validateSamplingFields: validateSamplingFields,
+      wireSamplingValidation: wireSamplingValidation,
+      showSkeleton: showSkeleton,
+      clearSkeleton: clearSkeleton,
+      showStatusSkeletons: showStatusSkeletons,
+      clearStatusSkeletons: clearStatusSkeletons,
+      showModelSelectSkeleton: showModelSelectSkeleton,
+      setWizardStep: setWizardStep,
+      wizardStep: wizardStep,
+      syncWizardFromStatus: syncWizardFromStatus,
+      wizardSteps: WIZARD_STEPS
+    },
     ui: {
       updateStreaming: updateStreamingControls,
       updateLastTurnStats: updateLastTurnStats,
