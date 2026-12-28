@@ -2083,6 +2083,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   fetch_arm_ = -1;
   fetched_ = Fetched{};
   const auto t0 = std::chrono::steady_clock::now();
+  const double cpu_busy0 = cpu_on_ ? moe_cpu_stats().busy_us : 0.0;
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs) throw std::invalid_argument("qwen38 model: 1..64 segments per step");
   const int sr = segs[0].rows;
@@ -2299,7 +2300,23 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.wait = since_ms(t2);
   t_.prep = std::chrono::duration<double, std::milli>(t1 - t0).count();
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
+  const double x_host0 = x_st_.host_ms;
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
+  if (learn_ && t_.record == 0.0) {
+    // Update smoothed step and cold-expert latency for hybrid_draft_width() without extra GPU syncs.
+    const double x_host_ms = std::max(0.0, x_st_.host_ms - x_host0);
+    const double raw_step_ms = std::max(0.0, t_.prep + (t_.ple_before ? t_.ple_read : 0.0) + t_.submit + t_.wait + x_host_ms);
+    const double cpu_busy_ms = cpu_on_ ? std::max(0.0, (moe_cpu_stats().busy_us - cpu_busy0) * 1e-3 / std::max(1, nc_)) : 0.0;
+    const double raw_cold_ms = std::min(raw_step_ms, cpu_busy_ms + x_host_ms);
+    constexpr double kAlpha = 0.25;
+    if (step_ms_ <= 0.0) {
+      step_ms_ = raw_step_ms;
+      cold_ms_ = raw_cold_ms;
+    } else {
+      step_ms_ = step_ms_ * (1.0 - kAlpha) + raw_step_ms * kAlpha;
+      cold_ms_ = cold_ms_ * (1.0 - kAlpha) + raw_cold_ms * kAlpha;
+    }
+  }
   if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
       if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u && !cpu_timeout_seen_) {
@@ -2825,6 +2842,30 @@ int Model::graph_room(bool all) {
   return n;
 }
 
+int Model::evict_secondary_graphs() {
+  if (!graphs_ || graphs_->map.empty()) return 0;
+  bool any = false;
+  for (const auto &kv : graphs_->map) {
+    if (std::get<0>(kv.first) > 1) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return 0;
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // no evicted graph may be in flight
+  int n = 0;
+  for (auto it = graphs_->map.begin(); it != graphs_->map.end();) {
+    if (std::get<0>(it->first) > 1) {
+      it = graphs_->map.erase(it);
+      ++n;
+    } else {
+      ++it;
+    }
+  }
+  graphs_evicted_ += n;
+  return n;
+}
+
 std::vector<int64_t> Model::bound_buckets() const {
   std::vector<int64_t> v;
   for (int64_t need = 1; need <= cap_;) {
@@ -2912,6 +2953,10 @@ void Model::run_graph(int rows, int seg_rows, int64_t need) {
   const auto key = std::make_tuple(rows, seg_rows, step_parity_, pair_parity_, moe_parity_, bound);
   auto it = graphs_->map.find(key);
   if (it == graphs_->map.end()) {
+    if (freeze_secondary_graphs_ && rows > 1) {
+      submit_step(rows, seg_rows, static_cast<int>(bound));
+      return;
+    }
     // room first; a failed recording evicts every graph and retries, then runs eagerly
     graph_room();
     try {

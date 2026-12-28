@@ -639,7 +639,16 @@ class Model {
   // many-row pass per call (set_mtp_prefill); with slices, the head runs on every slice and on_rows is called before
   // each slice's pass.
   void prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows = {}, int32_t next_after = -1);
-  int prefill_chunk() const { return opt_.prefill_chunk; }
+  int prefill_chunk() const { return prefill_chunk_run_ > 0 ? prefill_chunk_run_ : opt_.prefill_chunk; }
+  int prefill_chunk_max() const { return opt_.prefill_chunk; }
+  // Runtime prefill chunk cap for memory-pressure relief (0 restores opt_.prefill_chunk; buffers keep load size).
+  void set_prefill_chunk_run(int rows) {
+    if (rows <= 0 || rows >= opt_.prefill_chunk) {
+      prefill_chunk_run_ = 0;
+      return;
+    }
+    prefill_chunk_run_ = std::max(4, (rows / 4) * 4);
+  }
   // One prefill call in parts: prefill_begin(tokens, n <= prefill_chunk, next_after) on the
   // current slot, then prefill_advance(layers) runs that many more layers (at least 1) and, once all
   // layers ran, the head (and the drafter's pass 1): it returns true and the call is complete, exactly
@@ -1095,6 +1104,10 @@ class Model {
   // runs out), one at the mark, none below it (a destroyed graph's memory stays in the driver's pool for the next
   // recording). all = evict every graph (a recording failed: the mark drops too). Returns the graphs evicted.
   int graph_room(bool all = false);
+  // Never-OOM governor: evict cached decode step graphs with rows > 1 (keeping rows == 1 graphs) and optionally
+  // skip recording new rows > 1 graphs while under memory pressure (they run eagerly via submit_step).
+  int evict_secondary_graphs();
+  void set_freeze_secondary_graphs(bool on) { freeze_secondary_graphs_ = on; }
   int graphs_alive() const;  // step + MTP layer graphs held
   int graph_keep_ = -1;      // the population held below the room; < 0: the room has not run out yet
   double vram_free_mib() const;  // the tighter card (sysman); < 0 unknown
@@ -1102,6 +1115,8 @@ class Model {
   uint64_t graph_tick_ = 0;
   int64_t graphs_evicted_ = 0;
   int graphs_eager_ = 0;  // steps run eagerly after a recording failed twice
+  bool freeze_secondary_graphs_ = false;
+  int prefill_chunk_run_ = 0;
   // The step's PLE rows are read while it runs (kernels::ple_wait_rows): pinned words [0] the step's number (before the
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
   uint32_t *ple_words_ = nullptr;

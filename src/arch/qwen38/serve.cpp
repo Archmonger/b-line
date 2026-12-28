@@ -32,6 +32,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/memory_governor.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -561,8 +562,67 @@ class Backend final : public serve::Backend {
   // 12 ms with the stall budget's calls
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
 
+  // The never-OOM memory governor (util/memory_governor.hpp): one poll per scheduler loop, throttled by
+  // XEN_NEVER_OOM_POLL_MS (250 ms by default). Steady-state cost is one clock read per loop.
+  void governor_poll(core::BatchEngine &be) {
+    if (!gov_) return;
+    const util::PressureLevel lvl = gov_->poll();
+    if (lvl == util::PressureLevel::green) {
+      be.set_admission_paused(false);
+      if (model_) {
+        model_->set_freeze_secondary_graphs(false);
+        if (model_->prefill_chunk() != model_->prefill_chunk_max()) model_->set_prefill_chunk_run(0);
+      }
+      return;
+    }
+    const util::ActionPlan p = gov_->plan();
+    // RED: pause admitting new queued requests (running requests decode on; queue order and deadline stay intact).
+    be.set_admission_paused(p.pause_admission);
+    // YELLOW+: trim the least recently used parked prefix-cache slot to the Tier-2 spill store.
+    if (p.trim_prefix_cache_to_spill) be.governor_trim_prefix_cache();
+    if (model_) {
+      // YELLOW+: freeze new non-rows==1 step graphs and evict cached non-rows==1 graphs to free VRAM.
+      model_->set_freeze_secondary_graphs(p.freeze_secondary_graphs);
+      if (p.evict_secondary_graphs) model_->evict_secondary_graphs();
+      // RED: halve the runtime prefill chunk (buffers keep load size); restore when RED clears.
+      if (p.halve_prefill_chunk) {
+        const int want = std::max(4, (model_->prefill_chunk_max() / 2) / 4 * 4);
+        if (model_->prefill_chunk() != want) model_->set_prefill_chunk_run(want);
+      } else if (model_->prefill_chunk() != model_->prefill_chunk_max()) {
+        model_->set_prefill_chunk_run(0);
+      }
+    }
+  }
+
+  void init_governor(core::BatchEngine &be) {
+    const util::GovernorEnv ge = util::governor_env_from_environ();
+    util::GovernorHooks hooks;
+    hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
+      std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
+    };
+    gov_ = std::make_unique<util::MemoryGovernor>(
+        util::make_system_probe([this]() -> int64_t {
+          const double gib = serve::vram_free_gib(*loader_, *fab_);
+          return gib < 0.0 ? int64_t{-1} : static_cast<int64_t>(gib * 1073741824.0);
+        }),
+        ge.thresholds, std::move(hooks));
+    gov_->set_enabled(ge.enabled);
+    be.set_loop_hook([this, &be] { governor_poll(be); });
+    std::fprintf(stderr, "server: never-OOM governor %s (YELLOW %.2f GiB VRAM / %.1f GiB RAM, ORANGE %.2f / %.1f, RED %.2f / %.1f, poll %llu ms)\n",
+                 ge.enabled ? "on" : "off (XEN_NEVER_OOM=0)", static_cast<double>(ge.thresholds.yellow_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.yellow_ram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.orange_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.orange_ram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.red_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.red_ram_bytes) / 1073741824.0,
+                 static_cast<unsigned long long>(ge.thresholds.poll_interval_ms));
+  }
+
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
-    if (!warmup) return;
+    if (!warmup) {
+      init_governor(be);
+      return;
+    }
     // Fail closed if startup throws: warmup_pending stays set so /health remains 503 while the process exits.
     be.set_warmup_pending(true);
     Model &m = *model_;
@@ -589,6 +649,7 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    init_governor(be);
     be.set_warmup_pending(false);
   }
 
@@ -660,6 +721,7 @@ class Backend final : public serve::Backend {
   std::unique_ptr<StepModelAdapter> adapter_;
   std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the fabric
   std::unique_ptr<server::MediaHook> hook_;
+  std::unique_ptr<util::MemoryGovernor> gov_;  // the never-OOM governor (XEN_NEVER_OOM=0: built but disabled)
 };
 
 }  // namespace
