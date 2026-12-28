@@ -111,6 +111,9 @@ if [[ -n "$model_env_file" ]]; then
   done
   echo "start-server: per-model settings from $model_env_file" >&2
 fi
+# Auto-apply single-GPU default (1) when neither user/server.env nor model preset set XEN_TP / XEN_Q38_TP.
+[[ -z "${XEN_TP:-}" && "$_auto_default_tp" == "1" ]] && XEN_TP=1
+[[ -z "${XEN_Q38_TP:-}" && "$_auto_default_tp" == "1" ]] && XEN_Q38_TP=1
 XEN_MODEL=${XEN_MODEL:-$HOME/models/qwen38-w4a16}
 # XEN_UNCOMPRESSED (docs/server-env.md): the engine accepts only these; refuse anything else before anything loads
 case "${XEN_UNCOMPRESSED:-}" in
@@ -275,9 +278,9 @@ XEN_DRAFTER_INT4=${XEN_DRAFTER_INT4:-1}
 XEN_WIRE=${XEN_WIRE:-bf16}
 XEN_PREFILL_WIRE=${XEN_PREFILL_WIRE:-auto}
 XEN_YARN_TIERS=${XEN_YARN_TIERS:-on}
-XEN_TP=${XEN_TP:-$_auto_default_tp}
+XEN_TP=${XEN_TP:-2}
 XEN_CARD=${XEN_CARD:-0}
-XEN_Q38_TP=${XEN_Q38_TP:-$_auto_default_tp}
+XEN_Q38_TP=${XEN_Q38_TP:-2}
 XEN_Q38_CARD=${XEN_Q38_CARD:-0}
 # run as an Arc Pro B65 / B60 / B50 on the B70s (off | b65 | b60 | b50): its launch shapes and VRAM (docs/server-env.md)
 XEN_EMU_CARD=${XEN_EMU_CARD:-off}
