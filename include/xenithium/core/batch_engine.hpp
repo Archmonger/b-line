@@ -652,6 +652,21 @@ class BatchEngine final : public Engine {
   // Re-read the model's KV pool into stats() (kv_pool_tokens, kv_used_tokens) after the model re-sized it outside a step
   // (qwen35's kv_fit after the warm-up); /v1/models reports it. Call before start(), not while serving.
   void kv_refresh() { kv_stats(); }
+  // The never-OOM memory governor's admission gate (util/memory_governor.hpp). While paused, no waiting request is
+  // admitted into a free slot: the queue keeps its order and its deadline, running requests decode on, and the
+  // first admission after the pause clears takes the oldest waiting request. Set from any thread (the governor's
+  // poll runs on the serving loop; the flag is atomic so a backend may also set it from a watchdog).
+  void set_admission_paused(bool paused) { admission_paused_.store(paused, std::memory_order_release); }
+  bool admission_paused() const { return admission_paused_.load(std::memory_order_acquire); }
+  // The governor's prefix-cache trim: drop the least recently used parked slot's cache and its KV pages (written to
+  // the Tier-2 spill store first when one is open). Returns true when a slot was trimmed. Runs on the loop thread
+  // (the governor's poll does); a no-op when the prefix cache is off.
+  bool governor_trim_prefix_cache();
+  // The governor's poll hook: `fn` runs once per scheduler loop iteration, on the loop thread, before admission
+  // (so a level it decides takes effect in the same iteration). It must be cheap: the governor throttles its own
+  // probe (XEN_NEVER_OOM_POLL_MS), so the steady-state cost is one clock read per loop. Empty = no hook. Set before
+  // start(), not while serving.
+  void set_loop_hook(std::function<void()> fn) { loop_hook_ = std::move(fn); }
   // Rows of the next prefill call while requests decode (the stall budget through the cost model).
   int budget_rows() const;
   std::pair<double, double> pf_fit() const;  // prefill call ms = a + b rows, from the recent calls
@@ -1066,6 +1081,8 @@ class BatchEngine final : public Engine {
   static constexpr uint32_t kWarming = 1u << 1;
   static constexpr uint32_t kWarmupPending = 1u << 2;
   std::atomic<uint32_t> ready_bits_{0};
+  std::atomic<bool> admission_paused_{false};  // the never-OOM governor's admission gate (set_admission_paused)
+  std::function<void()> loop_hook_;            // the governor's poll (set_loop_hook); loop thread only
 };
 
 }  // namespace xenithium::core
