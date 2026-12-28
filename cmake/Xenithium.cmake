@@ -77,6 +77,14 @@ function(xenithium_test name)
     list(APPEND labels ds41)
   endif()
   set_tests_properties(${name} PROPERTIES LABELS "${labels}" TIMEOUT ${T_TIMEOUT})
+  # Host tests: pin the host-detection inputs scripts like start-server.sh read, so
+  # shelling out is hermetic regardless of GPU count or affinity mask. GPU tests keep
+  # the real environment (they need the actual device).
+  if(label STREQUAL "host")
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/empty-sysfs)
+    set_tests_properties(${name} PROPERTIES
+      ENVIRONMENT "BLINE_SYSFS=${CMAKE_BINARY_DIR}/empty-sysfs;ZE_AFFINITY_MASK=")
+  endif()
 endfunction()
 
 # Per-arch source lists (src/arch/<id>/sources.cmake): xenithium_arch_sources(HOST ... DEVICE ... SERVE ...).

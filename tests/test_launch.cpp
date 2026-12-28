@@ -1697,10 +1697,12 @@ void test_model_env(const std::string &root) {
     return;
   }
   const std::string t = tmpl, m = t + "/m.env", fake = t + "/fake-model";
+  // Hermetic auto-TP: pin the sysfs scan to an empty dir and clear the affinity mask.
+  mkdir((t + "/nosys").c_str(), 0755);
   write(m, "# a model's settings\nXEN_MODEL=" + fake + "\nXEN_PREFILL_CHUNK=1024\nXEN_SLOTS=2\n");
   auto dry = [&](const std::string &settings, const std::vector<std::pair<std::string, std::string>> &env = {}) {
     write(t + "/s.env", settings);
-    std::vector<std::pair<std::string, std::string>> e = {{"SERVE_ENV", t + "/s.env"}, {"SERVE_DRY_RUN", "1"}};
+    std::vector<std::pair<std::string, std::string>> e = {{"SERVE_ENV", t + "/s.env"}, {"SERVE_DRY_RUN", "1"}, {"BLINE_SYSFS", t + "/nosys"}, {"ZE_AFFINITY_MASK", ""}};
     e.insert(e.end(), env.begin(), env.end());
     const RunResult r = run_capture({"bash", "scripts/start-server.sh"}, e, root, 5000);
     return r.out + r.err;
