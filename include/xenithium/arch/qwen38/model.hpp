@@ -649,6 +649,10 @@ class Model {
     }
     prefill_chunk_run_ = std::max(4, (rows / 4) * 4);
   }
+  // Never-OOM governor: evict cached decode step graphs with rows > 1 (keeping rows == 1 graphs) and optionally
+  // skip recording new rows > 1 graphs while under memory pressure (they run eagerly via submit_step).
+  int evict_secondary_graphs();
+  void set_freeze_secondary_graphs(bool on) { freeze_secondary_graphs_ = on; }
   // One prefill call in parts: prefill_begin(tokens, n <= prefill_chunk, next_after) on the
   // current slot, then prefill_advance(layers) runs that many more layers (at least 1) and, once all
   // layers ran, the head (and the drafter's pass 1): it returns true and the call is complete, exactly
@@ -1104,10 +1108,6 @@ class Model {
   // runs out), one at the mark, none below it (a destroyed graph's memory stays in the driver's pool for the next
   // recording). all = evict every graph (a recording failed: the mark drops too). Returns the graphs evicted.
   int graph_room(bool all = false);
-  // Never-OOM governor: evict cached decode step graphs with rows > 1 (keeping rows == 1 graphs) and optionally
-  // skip recording new rows > 1 graphs while under memory pressure (they run eagerly via submit_step).
-  int evict_secondary_graphs();
-  void set_freeze_secondary_graphs(bool on) { freeze_secondary_graphs_ = on; }
   int graphs_alive() const;  // step + MTP layer graphs held
   int graph_keep_ = -1;      // the population held below the room; < 0: the room has not run out yet
   double vram_free_mib() const;  // the tighter card (sysman); < 0 unknown
