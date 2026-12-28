@@ -15,6 +15,7 @@
 
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
+#include "xenithium/arch/common/dspine2/engine.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
@@ -229,6 +230,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
   if (o.drafter != 0 && !o.drafter_model.empty()) {
+    if (const auto ds2 = arch::dspine2::detect_dspine2_dir(o.drafter_model); ds2.is_dspine2)
+      throw serve::OptionError(arch::dspine2::dspine2_wip_message(o.drafter_model, ds2.architecture));
     if (!arch::DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + arch::block_drafter_dir_problem(o.drafter_model));
     arch::DFlashConfig dc;

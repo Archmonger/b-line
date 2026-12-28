@@ -89,6 +89,14 @@ void test_config_autodetect_and_vram() {
 
   const auto info_ds2 = ds2::detect_dspine2_dir(dir_ds2.string());
   check(info_ds2.is_dspine2, "Qwen4DSpine2DraftModel must be auto-detected");
+  const std::string wip_msg = ds2::dspine2_wip_message(dir_ds2.string(), info_ds2.architecture);
+  check(wip_msg.find("WIP") != std::string::npos &&
+            wip_msg.find("checkpoint weight loader") != std::string::npos &&
+            wip_msg.find("serve decode loop") != std::string::npos &&
+            wip_msg.find("DBlaze-V4") != std::string::npos &&
+            wip_msg.find("DFlash2") != std::string::npos &&
+            wip_msg.find("Qwen4DSpine2DraftModel") != std::string::npos,
+        "DSpine2 WIP OptionError message names status and DBlaze-V4/DFlash2 alternatives");
   check(info_ds2.cfg.zero_draft_kv, "zero_draft_kv must be true");
   check(info_ds2.cfg.qsa_target_layers.size() == 5u && info_ds2.cfg.qsa_target_layers[0] == 23 && info_ds2.cfg.qsa_target_layers[4] == 39,
         "qsa_target_layers parsed");
