@@ -160,7 +160,9 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   // onednn = the wide ones (gate|up, GDN qkvz, attn qkv: n >= kOneDnnWideMinN); onednn-all = every W4A8 prefill GEMM
   // (also down, GDN out and attn o: oneDNN's rounding on them, a numerics change)
   constexpr int kOneDnnWideMinN = 6144, kOneDnnAllMinN = 1;
-  const int onednn_min_n = o.prefill_w4 != "a8" ? 0 : o.prefill_gemm == "onednn" ? kOneDnnWideMinN : o.prefill_gemm == "onednn-all" ? kOneDnnAllMinN : 0;
+  const int onednn_min_n = o.prefill_w4 != "a8" ? 0
+                         : (o.prefill_gemm == "onednn" || o.prefill_gemm == "auto") ? kOneDnnWideMinN
+                         : o.prefill_gemm == "onednn-all" ? kOneDnnAllMinN : 0;
   kernels::w4a16_pf_set_onednn(onednn_min_n);
   // the route's row threshold (default 1,024; lower = more calls on oneDNN's rounding, a numerics change, meant for the
   // layouts kept by KV lending: --kv-lend)
@@ -551,7 +553,7 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: KV lending %s\n", model_->kv_lend_note().c_str());  // --kv-lend
     // The never-OOM memory governor: XEN_NEVER_OOM=0 turns it off (level stays GREEN, no action, no hook).
     {
-      const util::GovernorEnv ge = util::governor_env_from_environ();
+      const util::GovernorEnv ge = util::governor_env_from_environ(serve::vram_total_gib(*loader_, *fab_));
       util::GovernorHooks hooks;
       hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
         std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));

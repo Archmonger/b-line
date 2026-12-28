@@ -278,7 +278,7 @@ class Backend final : public serve::Backend {
   }
 
   void init_governor(core::BatchEngine &be) {
-    const util::GovernorEnv ge = util::governor_env_from_environ();
+    const util::GovernorEnv ge = util::governor_env_from_environ(serve::vram_total_gib(*loader_, *fab_));
     util::GovernorHooks hooks;
     hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
       std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));

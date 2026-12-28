@@ -79,6 +79,15 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   return lo < 1e30 ? lo / 1073741824.0 : -1.0;
 }
 
+double vram_total_gib(const l0::Loader &loader, const Fabric &fab) {
+  double lo = 1e30;
+  for (size_t c = 0; c < fab.size(); ++c) {
+    const auto vs = l0::vram_state(loader.info(fab.rank_index(c)));
+    if (vs.ok && vs.size > 0) lo = std::min(lo, static_cast<double>(vs.size));
+  }
+  return lo < 1e30 ? lo / 1073741824.0 : -1.0;
+}
+
 double card0_vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   if (fab.size() == 0) return -1.0;
   const auto vs = l0::vram_state(loader.info(fab.rank_index(0)));
@@ -92,6 +101,18 @@ double card0_vram_free_gib(int card_index) {
     if (static_cast<size_t>(card_index) >= loader.size()) return -1.0;
     const auto vs = l0::vram_state(loader.info(static_cast<size_t>(card_index)));
     return vs.ok ? static_cast<double>(vs.free) / 1073741824.0 : -1.0;
+  } catch (...) {
+    return -1.0;
+  }
+}
+
+double card0_vram_total_gib(int card_index) {
+  if (card_index < 0) return -1.0;
+  try {
+    const auto loader = l0::Loader::open();
+    if (static_cast<size_t>(card_index) >= loader.size()) return -1.0;
+    const auto vs = l0::vram_state(loader.info(static_cast<size_t>(card_index)));
+    return (vs.ok && vs.size > 0) ? static_cast<double>(vs.size) / 1073741824.0 : -1.0;
   } catch (...) {
     return -1.0;
   }

@@ -63,6 +63,16 @@ inline const char *to_string(PressureLevel l) {
 
 inline constexpr uint64_t kMiB = 1024ull * 1024ull;
 inline constexpr uint64_t kGiB = 1024ull * kMiB;
+// Discrete VRAM ceiling (GiB) at or below which tighter small-card VRAM pressure thresholds apply
+// (12 GB B580 / 10 GB B570 / 16 GB B50 / capped-12 GB B70).
+inline constexpr double kSmallCardGovernorMaxGib = 16.0;
+
+// Deadlock-free admission invariant: NEVER block admission when the server is idle (running_requests == 0).
+// When RED pressure pauses admission and at least one request is already running, hold additional queued requests
+// until pressure clears or the active request finishes.
+inline bool should_block_admission(bool pause_admission, size_t running_requests) noexcept {
+  return pause_admission && running_requests > 0;
+}
 
 // ---- thresholds ------------------------------------------------------------------------------------------------
 // A level triggers when free VRAM is *below* its VRAM threshold OR free host RAM is *below* its RAM threshold.
@@ -83,6 +93,11 @@ struct GovernorThresholds {
   // Rate limit for the level-change log lines (ms). 0 = log every change.
   uint64_t log_interval_ms = 2000;
 };
+
+// Default thresholds calibrated for the card's visible VRAM budget (GiB; <= 0 or > 16 GiB keeps the standard
+// 1536/1024/512 MiB thresholds; <= 16 GiB small cards use 640/384/192 MiB with 128 MiB hysteresis so an idle
+// 12 GB / 16 GB server with 0.75 GiB reserve starts cleanly in GREEN instead of false-triggering RED).
+GovernorThresholds default_thresholds_for_vram(double card_vram_gib);
 
 // Clamp a threshold set into a monotonic, non-degenerate one: red <= orange <= yellow on both axes, and every
 // threshold at least 1 byte. Returns true when the set was already valid (nothing was changed).
@@ -221,9 +236,10 @@ struct GovernorEnv {
   bool warned = false;  // an override was rejected (the caller may log it once)
 };
 
-GovernorEnv governor_env_from_environ();
+GovernorEnv governor_env_from_environ(double card_vram_gib = 0.0);
 // The same, from an explicit name -> value lookup (the tests pass a map instead of touching the process env).
 GovernorEnv governor_env_from(const std::function<const char *(const char *)> &get);
+GovernorEnv governor_env_from_for_vram(const std::function<const char *(const char *)> &get, double card_vram_gib);
 
 // A probe over the real machine: sysman free VRAM when the platform reports it, /proc/meminfo MemAvailable.
 // `vram_free_bytes` < 0 means "not available" (the governor then decides from host RAM alone).

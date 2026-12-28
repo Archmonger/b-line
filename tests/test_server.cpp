@@ -8375,6 +8375,53 @@ void test_snap_evict_under_load() {
              std::to_string(completed) + ")");
 }
 
+static void test_governor_red_admission_no_deadlock() {
+  // Never-OOM RED deadlock regression: an idle BatchEngine (running == 0) with admission_paused=true
+  // MUST still admit request #1 (never deadlock at 0 running), while holding request #2 in the queue
+  // while request #1 is actively running (running >= 1 remains throttled under RED: max_batch == 1).
+  FakeModel fm(4, 256, 64, 64);
+  fm.step_us = 2000;  // 2 ms/step so r1 stays active long enough to observe concurrent throttling
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.set_admission_paused(true);
+  e.start(&c);
+
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.max_tokens = 25;
+  p.ignore_eos = true;
+
+  // Submit r1 & r2 while paused on an idle server: r1 must admit immediately, r2 must wait until r1 finishes!
+  e.submit(1, {1, 2, 3, 4}, p);
+  e.submit(2, {5, 6, 7, 8}, p);
+
+  bool saw_throttled = false;
+  uint32_t peak_running = 0;
+  auto finished_count = [&]() {
+    std::lock_guard<std::mutex> lk(c.mu);
+    return static_cast<size_t>(c.fin.count(1) + c.fin.count(2));
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const core::Stats st = e.stats();
+    if (st.running > peak_running) peak_running = st.running;
+    if (st.running == 1 && st.waiting >= 1) saw_throttled = true;
+    if (finished_count() == 2) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  e.stop();
+  expect(c.fin.count(1) == 1 && c.toks[1].size() == 25,
+         "never-OOM RED deadlock fix: idle BatchEngine (running==0) admits & completes request #1 while paused");
+  expect(fm.max_batch == 1 && peak_running <= 1 && saw_throttled,
+         "never-OOM RED throttle intact: while request #1 runs under pause, request #2 waits (max_batch=" +
+             std::to_string(fm.max_batch) + ", peak_running=" + std::to_string(peak_running) + ")");
+  expect(c.fin.count(2) == 1 && c.toks[2].size() == 25,
+         "never-OOM RED deadlock fix: once request #1 finishes (running==0), request #2 admits & completes");
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -8419,6 +8466,7 @@ int main() {
   test_return_progress(dir);
   test_prepare(dir);
   test_sse_keepalive(dir);
+  test_governor_red_admission_no_deadlock();
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

@@ -37,6 +37,17 @@ uint64_t parse_positive_u64(const char *s) {
 
 // ---- thresholds ------------------------------------------------------------------------------------------------
 
+GovernorThresholds default_thresholds_for_vram(double card_vram_gib) {
+  GovernorThresholds t;
+  if (card_vram_gib > 0.0 && card_vram_gib <= kSmallCardGovernorMaxGib) {
+    t.yellow_vram_bytes = 640ull * kMiB;
+    t.orange_vram_bytes = 384ull * kMiB;
+    t.red_vram_bytes = 192ull * kMiB;
+    t.hysteresis_vram_bytes = 128ull * kMiB;
+  }
+  return t;
+}
+
 bool sanitize_thresholds(GovernorThresholds &t) {
   const GovernorThresholds in = t;
   // Every threshold at least 1 byte, and red <= orange <= yellow on each axis: a set that is not monotonic would
@@ -301,8 +312,10 @@ void MemoryGovernor::set_enabled(bool on) {
 
 // ---- environment -----------------------------------------------------------------------------------------------
 
-GovernorEnv governor_env_from(const std::function<const char *(const char *)> &get) {
+GovernorEnv governor_env_from_for_vram(const std::function<const char *(const char *)> &get, double card_vram_gib) {
   GovernorEnv out;
+  const GovernorThresholds base = default_thresholds_for_vram(card_vram_gib);
+  out.thresholds = base;
   auto warn = [&](const char *name, const char *why) {
     out.warned = true;
     std::fprintf(stderr, "governor: %s=%s ignored (%s); keeping the default\n", name, get(name) ? get(name) : "", why);
@@ -353,14 +366,18 @@ GovernorEnv governor_env_from(const std::function<const char *(const char *)> &g
         out.thresholds.orange_ram_bytes <= out.thresholds.yellow_ram_bytes)) {
     out.warned = true;
     std::fprintf(stderr, "governor: the XEN_NEVER_OOM_* thresholds are not monotonic (red <= orange <= yellow); keeping the defaults\n");
-    out.thresholds = GovernorThresholds{};
+    out.thresholds = base;
   }
   sanitize_thresholds(out.thresholds);
   return out;
 }
 
-GovernorEnv governor_env_from_environ() {
-  return governor_env_from([](const char *name) { return std::getenv(name); });
+GovernorEnv governor_env_from(const std::function<const char *(const char *)> &get) {
+  return governor_env_from_for_vram(get, 0.0);
+}
+
+GovernorEnv governor_env_from_environ(double card_vram_gib) {
+  return governor_env_from_for_vram([](const char *name) { return std::getenv(name); }, card_vram_gib);
 }
 
 ProbeFn make_system_probe(std::function<int64_t()> vram_free_bytes) {

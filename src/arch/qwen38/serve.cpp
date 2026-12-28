@@ -205,8 +205,10 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // v1.4.5 Wave-2: Level-Zero BCS 3-stage prefill AllReduce default ON on TP2 when --prefill-wire is auto (XEN_QWEN4_BCS_PREFILL=0 disables).
   mo.prefill_bcs = o.tp == 2 && o.prefill_wire == "auto" && env_default_on("XEN_QWEN4_BCS_PREFILL");
   mo.copy_lookup = (sc.applies ? sc.copy_lookup : o.copy_lookup) != 0;
-  // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
-  // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
+  // --prefill-gemm auto|esimd = ESIMD kernels (default on qwen38: avoids NEO 26.44 oneDNN >= 1024-row warm-up crash
+  // across all qwen38 quant types int4/int8/iq2_s/bf16 and reclaims ~0.12-0.22 GiB/card of repack scratch).
+  // --prefill-gemm onednn = opt-in oneDNN for the int8 trunk's prefill calls of >= kDenseOneDnnRows rows (same bits),
+  // only with prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it).
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
   mo.decode_moe_a8 = o.decode_moe == "auto" ? -1 : o.decode_moe == "w4a8" ? 1 : 0;  // (w8a16 = 0: bf16 activations)
   mo.prefill_cold_stage = o.prefill_cold_stage;
@@ -598,7 +600,8 @@ class Backend final : public serve::Backend {
   }
 
   void init_governor(core::BatchEngine &be) {
-    const util::GovernorEnv ge = util::governor_env_from_environ();
+    const double card_gib = serve::vram_total_gib(*loader_, *fab_);
+    const util::GovernorEnv ge = util::governor_env_from_environ(card_gib);
     util::GovernorHooks hooks;
     hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
       std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
@@ -674,7 +677,11 @@ class Backend final : public serve::Backend {
       return v > 0 ? v : 0.0;
     }();
     Model &m = *model_;
-    const double kGraphVramFloorGiB = env_floor > 0 ? env_floor : (m.kv_lend_on() ? 0.5 : 0.125);
+    const double card_gib = serve::vram_total_gib(*loader_, *fab_);
+    const bool small_card = card_gib > 0.0 && card_gib <= util::kSmallCardGovernorMaxGib;
+    // On <= 16 GiB cards (small12 / B580 / B50), keep >= 0.75 GiB (768 MiB > 640 MiB small-card YELLOW) so
+    // pre-recording bound-bucket graphs never drains a fresh idle server into YELLOW/RED pressure.
+    const double kGraphVramFloorGiB = env_floor > 0 ? env_floor : (m.kv_lend_on() ? (small_card ? 0.75 : 0.5) : 0.125);
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
     const auto tb = std::chrono::steady_clock::now();

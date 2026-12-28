@@ -450,6 +450,63 @@ int main() {
     }
   }
 
+  // ---- 16. deadlock-free admission invariant & <= 16 GiB small-card threshold calibration ----------------------
+  {
+    // Deadlock-free invariant: running == 0 MUST admit request #1 even when RED sets pause_admission = true;
+    // running >= 1 MUST still hold additional queued requests cleanly.
+    check(!should_block_admission(/*pause_admission=*/true, /*running_requests=*/0),
+          "RED pause_admission with running==0 NEVER blocks admission (deadlock-free)");
+    check(should_block_admission(/*pause_admission=*/true, /*running_requests=*/1),
+          "RED pause_admission with running==1 throttles additional concurrent requests");
+    check(should_block_admission(/*pause_admission=*/true, /*running_requests=*/4),
+          "RED pause_admission with running==4 throttles additional concurrent requests");
+    check(!should_block_admission(/*pause_admission=*/false, /*running_requests=*/0),
+          "unpaused with running==0 admits");
+    check(!should_block_admission(/*pause_admission=*/false, /*running_requests=*/2),
+          "unpaused with running==2 admits");
+
+    // <= 16 GiB small-card calibration (12 GB B580 / 10 GB B570 / 16 GB B50 / capped-12 GB B70):
+    // YELLOW=640 MiB, ORANGE=384 MiB, RED=192 MiB, HYSTERESIS=128 MiB; > 16 GiB keeps 1536/1024/512/256 MiB.
+    const GovernorThresholds t12 = default_thresholds_for_vram(11.8);
+    const GovernorThresholds t16 = default_thresholds_for_vram(15.8);
+    const GovernorThresholds t24 = default_thresholds_for_vram(22.3);
+    const GovernorThresholds t32 = default_thresholds_for_vram(31.3);
+    const GovernorThresholds t0 = default_thresholds_for_vram(0.0);
+    check(t12.yellow_vram_bytes == 640ull * kMiB && t12.orange_vram_bytes == 384ull * kMiB &&
+              t12.red_vram_bytes == 192ull * kMiB && t12.hysteresis_vram_bytes == 128ull * kMiB,
+          "12 GB small-card default thresholds are 640/384/192 MiB (128 MiB hysteresis)");
+    check(t16.red_vram_bytes == 192ull * kMiB && t16.yellow_vram_bytes == 640ull * kMiB,
+          "16 GB B50 (15.8 GiB <= 16) uses small-card thresholds");
+    check(t24.red_vram_bytes == 512ull * kMiB && t24.yellow_vram_bytes == 1536ull * kMiB,
+          "24 GB B60 (22.3 GiB > 16) keeps standard 1536/1024/512 MiB thresholds");
+    check(t32.red_vram_bytes == 512ull * kMiB && t0.red_vram_bytes == 512ull * kMiB,
+          "32 GB B70 and unknown VRAM keep standard 1536/1024/512 MiB thresholds");
+
+    // Fresh 12 GB small12 budget profile: 0.75 GiB (768 MiB) post-warmup reserve starts cleanly in GREEN;
+    // even a 510 MiB observation is YELLOW (NOT RED!), and < 192 MiB escalates to RED.
+    const GovernorEnv env12 = governor_env_from_for_vram([](const char *) -> const char * { return nullptr; }, 11.8);
+    MemoryGovernor gov12(nullptr, env12.thresholds);
+    check(gov12.observe(vram_only(768ull * kMiB)) == PressureLevel::green && !gov12.plan().pause_admission,
+          "fresh 12 GB small12 boot (768 MiB free) starts in GREEN");
+    check(gov12.observe(vram_only(650ull * kMiB)) == PressureLevel::green,
+          "12 GB small12 with 650 MiB free stays GREEN");
+    check(gov12.observe(vram_only(510ull * kMiB)) == PressureLevel::yellow && !gov12.plan().pause_admission,
+          "12 GB small12 with 510 MiB free is YELLOW (never false-RED)");
+    check(gov12.observe(vram_only(180ull * kMiB)) == PressureLevel::red && gov12.plan().pause_admission,
+          "12 GB small12 with 180 MiB free still escalates to RED");
+    // Explicit env override still wins on small cards
+    const std::map<std::string, std::string> ov{{"XEN_NEVER_OOM_RED_VRAM_MIB", "256"}};
+    const GovernorEnv env12_ov = governor_env_from_for_vram(
+        [&](const char *n) -> const char * {
+          const auto it = ov.find(n);
+          return it == ov.end() ? nullptr : it->second.c_str();
+        },
+        11.8);
+    check(!env12_ov.warned && env12_ov.thresholds.red_vram_bytes == 256ull * kMiB &&
+              env12_ov.thresholds.yellow_vram_bytes == 640ull * kMiB,
+          "explicit XEN_NEVER_OOM_RED_VRAM_MIB overrides small-card default cleanly");
+  }
+
   std::printf("\n%s (%d failure%s)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail, g_fail == 1 ? "" : "s");
   return g_fail == 0 ? 0 : 1;
 }

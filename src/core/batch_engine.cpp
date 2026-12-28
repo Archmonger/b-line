@@ -4,6 +4,7 @@
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 #include "xenithium/util/media_rows_error.hpp"
+#include "xenithium/util/memory_governor.hpp"
 #include "xenithium/util/host_mem.hpp"
 
 #include <algorithm>
@@ -3152,11 +3153,13 @@ void BatchEngine::loop() {
     } elig{waiting_, {}};
     for (size_t i = 0; i < waiting_.size(); ++i)
       if (!waiting_[i].held) elig.idx.push_back(i);
-    // the never-OOM governor's admission gate: while paused, no waiting request takes a free slot (the queue keeps
-    // its order and its deadline; running requests decode on; the first admission after the pause clears is the
-    // oldest waiting request, exactly as without the gate)
+    // the never-OOM governor's admission gate: while paused and at least one request is already running, no
+    // additional waiting request takes a free slot (queue order and deadlines stay intact while running requests
+    // finish). Deadlock-free invariant: when idle (active_.empty()), first shed reclaimable prefix-cache snapshots
+    // and ALWAYS allow admitting request #1 so an idle server under RED pressure never deadlocks at 0 running.
     const bool admit_paused = admission_paused_.load(std::memory_order_acquire);
-    while (!kv_blocked && !admit_paused && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
+    if (admit_paused && active_.empty() && elig.size() > 0) governor_trim_prefix_cache();
+    while (!kv_blocked && !util::should_block_admission(admit_paused, active_.size()) && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
       const auto now = clock::now();
       const size_t ke = admission_pick(
           elig, cfg_.admission, [](const Submit &s) { return s.params.max_tokens; },

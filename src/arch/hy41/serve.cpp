@@ -307,7 +307,7 @@ double resolve_dfly_cut(int /*tp*/, double cut_opt, bool cut_explicit) {
 
 class Backend final : public serve::Backend {
  public:
-  explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
+  explicit Backend(const serve::Options &o) : card_index_(o.tp == 1 ? o.card : 0), model_(make_opts(o)) {
     if (vision::hy41_vision_enabled(o.vision, o.vision_explicit, o.vision_cpu)) {
       const double need_gib = std::max(0.85, hy41_vision_vram_gib(o));
       const int vis_card = (o.tp == 1) ? o.card : (o.tp > 0 ? o.tp : 4) - 1;
@@ -390,7 +390,7 @@ class Backend final : public serve::Backend {
   }
 
   void init_governor(core::BatchEngine &be) {
-    const util::GovernorEnv ge = util::governor_env_from_environ();
+    const util::GovernorEnv ge = util::governor_env_from_environ(serve::card0_vram_total_gib(card_index_));
     util::GovernorHooks hooks;
     hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
       std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
@@ -467,6 +467,7 @@ class Backend final : public serve::Backend {
   }
 
   std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives model_ and loop-hook captures
+  int card_index_ = 0;
   Model model_;
   std::unique_ptr<Hy41VisionStore> vision_store_;
   std::unique_ptr<Hy41MediaHook> media_hook_;
