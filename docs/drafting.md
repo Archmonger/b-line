@@ -265,6 +265,16 @@ XENITHIUM_QWEN4_DFLASH2_DIR=~/models-src/Qwen4-35B-A3B-Dflash2 build/xenithium-t
 
 The config check runs on the CPU. The rest of that gate needs a card.
 
+## DSpine2 status (`v1.5.13` — WIP)
+
+`Qwen4DSpine2DraftModel` zero-KV drafter kernels are in-tree as **work in progress**: the checkpoint weight loader and
+serving decode loop are not wired yet. Passing a DSpine2 checkpoint to `--drafter-model` on `qwen38` now fails fast
+before `DFlashConfig::load()` with a clear `serve::OptionError`:
+
+> `--drafter-model <dir>: detected <arch> — DSpine2 zero-KV drafter kernels are in-tree (WIP: checkpoint weight loader & serve decode loop are not wired yet); use a DBlaze-V4 or DFlash2 drafter for now.`
+
+Use **`DBlaze-V4`** (`Qwen4-35B-A3B-B-Line-DBlaze-V4`) or **`DFlash2`** until the DSpine2 loader and decode loop land.
+
 ## Known limits
 
 - One or two cards only. Four cards would need the drafter's 2 kv heads replicated (see

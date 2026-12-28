@@ -39,7 +39,7 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
 
 <details open>
-<summary><b>Tencent Hy4.1-Flash</b> · Tencent — <b>4× B70 Ceiling:</b> <code>324.7 tok/s</code> peak (<code>T=0</code>) / <code>318.6</code> (<code>T=1.0</code>), <code>3,591–3,735 PP</code> &amp; <b><code>1M</code> NIAH PASS</b> (<code>2,582 PP / 70.1 TG @ 900K</code>), <code>200.8</code> unseen &amp; <code>C=8</code> <code>367.8 tok/s</code>; <b>3× B70:</b> <code>151.6</code> unseen (<code>231.4</code> pk); <b>2× B70/B60:</b> <code>234.7</code> / <code>220.3</code> pk; <b>1× B70:</b> <code>128.6 tok/s</code> pk &amp; <code>1,108–1,200 PP</code>; <b>B50 / B580 / Panther Lake</b> (<code>v1.5.8</code>)</summary>
+<summary><b>Tencent Hy4.1-Flash</b> · Tencent — <b>4× B70 Ceiling:</b> <code>324.7 tok/s</code> peak (<code>T=0</code>) / <code>318.6</code> (<code>T=1.0</code>), <code>3,591–3,735 PP</code> &amp; <b><code>1M</code> NIAH PASS</b> (<code>2,582 PP / 70.1 TG @ 900K</code>), <code>200.8</code> unseen &amp; <code>C=8</code> <code>367.8 tok/s</code>; <b>3× B70:</b> <code>151.6</code> unseen (<code>231.4</code> pk); <b>2× B70/B60:</b> <code>234.7</code> / <code>220.3</code> pk; <b>1× B70:</b> <code>80.9</code> unseen (<code>nvfp4_clean</code>; <code>q8</code>: <code>75.9</code>), <code>128.6 tok/s</code> pk &amp; <code>1,108–1,200 PP</code>; <b>B50 / B580 / Panther Lake</b> (<code>v1.5.8</code>)</summary>
 <br>
 
 Native C++20/SYCL/ESIMD architecture (`src/arch/hy41/`, `42` layers, `512` routed experts, hybrid `12× DSA MLA + 30× SWA`, `4`-stream IHC, deterministic in-SLM sorted **96-tensor Xe2 XMX Compressed Sparse Indexer**, native 4-layer `HY41ENG1` `FP8` / `NF4_G32` Engram at `0.000 GiB` VRAM with `0.00s`-stall background pre-warming &amp; auto-`pread` `256 MiB` `EngramRowCache` on `<= 64 GB` hosts, and **Zero-`oneDNN` Native Xe2 XMX + FlashAttention GPU Vision** coexisting with Level Zero v2 `graphs=1`) — powered by `94.7%`-ceiling `M=4/8` XMX INT4 &amp; Wave-2 RCO `IQ3_S / IQ2_S / IQ2_XXS` MoE (`0 B` spills), Wire v2 + INT8-BCS AllReduce, **Direct-Peer `TP=2/4` Sharded `DBlaze-V3`** (`0.14 GiB/card` on `4×`, `0.24 GiB/card` on `2×` — **`4.5×` smaller**), zero-flag `2048`-chunk BCS prefill (`3.18×` `1× B70`, `8.05–8.58×` `B50/B580`), 3-way Never-OOM guard, and opt-in Residual-Safe **`NVFP4-g16` Dense Trunk (`Recipe A3` `nvfp4_clean`, `37/44`)**:
@@ -270,7 +270,7 @@ Community engineers and independent labs testing **B-Line** and **DBlaze** on re
 ## Hardware & Platforms
 
 - **Recommended GPUs:** 1×, 2×, or 4× **Intel Arc Pro B70 / B65 (32 GB)** or **B60 (24 GB)** on Linux 7.0+ (`xe` driver), NEO `26.44`, oneAPI `2026.2+`.
-- **12–16 GB Cards &amp; Intel Core Ultra iGPUs:** Arc B580 / Pro B50 via `scripts/install.sh --small-cards` ([docs/SMALLCARD.md](docs/SMALLCARD.md)), plus **Intel Panther Lake `Arc B390` iGPU** support (`PRs #84–#87` &amp; `#93` by `@glorysdj`, [docs/ptl-b390.md](docs/ptl-b390.md)).
+- **12–16 GB Cards &amp; Intel Core Ultra iGPUs:** Arc B580 / B570 / Pro B50 auto-accepted with zero flags in `scripts/install.sh` since `v1.5.13` (`--small-cards` kept as a silent alias; [docs/SMALLCARD.md](docs/SMALLCARD.md)), plus **Intel Panther Lake `Arc B390` iGPU** support (`PRs #84–#87` &amp; `#93` by `@glorysdj`, [docs/ptl-b390.md](docs/ptl-b390.md)).
 - **Ubuntu 24.04 &amp; Windows 11 (WSL2):** Run via Docker ([docs/docker.md](docs/docker.md), [docs/wsl.md](docs/wsl.md)) — the container bundles its own oneAPI runtime and does not touch host oneAPI.
 - **Community Replications:** Independently verified by community builders across 1×/2×/4× B70, B65, B60, Proxmox passthrough, and Threadripper/Ryzen hosts — see [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication) and [`#57`](https://github.com/nxtlvlyt/b-line/issues/57).
 
@@ -281,6 +281,7 @@ Community engineers and independent labs testing **B-Line** and **DBlaze** on re
 | Guide | What it covers |
 |---|---|
 | [RELEASE-CONDITIONS.md](docs/RELEASE-CONDITIONS.md) | Sampling, lossless verification, zero-contamination, disclosure &amp; `FAULT_DELTA = 0` rules |
+| [v1.5.13.md](docs/v1.5.13.md) | **v1.5.13 (Staged):** 5-arch Never-OOM governor, zero-flag `12 GB` `256K` B580 defaults, `DSpine2` WIP / `DBlaze-V4`, UI polish, `#167`/`#171`/`PR #166`/`PR #175` *(live GPU checks pending)* |
 | [nemo-gpu-preview.md](docs/nemo-gpu-preview.md) | NemoChonk-Nano-95B-A7B `v1.4.4` (`TP4`/`TP2`/`2× B60`/`1× B70`, 6-kernel XMX prefill, Wide-Tree, `1M` NIAH, Vision) |
 | [muse-gpu-preview.md](docs/muse-gpu-preview.md) | Muse-Glimmer 1.5 `v1.4.1` build, `TP1`/`TP2`/`TP4`, Vision, 4-bit KV &amp; launch commands |
 | [install.md](docs/install.md) | Installer flags, day-2 updates, rollback &amp; safety checks ([SECURITY.md](SECURITY.md)) |

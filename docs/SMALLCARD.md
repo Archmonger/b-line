@@ -1,7 +1,14 @@
 # Qwen4-35B-A3B on 12 GB and 16 GB Arc cards (experimental)
 
 Status: **measured on a 32 GB Arc Pro B70 capped to each class's memory (`XEN_VRAM_CAP_GIB`), with the DFlash 2 drafter on; not yet run on a native 12 GB or 16 GB card.** The measured figures are in "Measured" below; the older arithmetic tables further down are the estimates they replace where they differ.
-The switches are off by default; nothing changes for a 24 GB or 32 GB card.
+The switches are off by default for 24 GB and 32 GB cards.
+
+## `v1.5.13` updates (CPU-verified; live capped-B70 `256K` soak pending)
+
+- **Zero-flag installer:** `scripts/install.sh` accepts Arc B580 (`e20b`, 12 GB), B570 (`e20c`, 10 GB, below-budget warning), and Pro B50 (`e212`, 16 GB) with **no flags**; `--small-cards` remains a silent backward-compatible alias.
+- **`12 GB` preset bumped to `256K`:** `models/presets/qwen4-35b-a3b-small12.env` now sets `XEN_CONTEXT=262144`, `XEN_KV_POOL_TOKENS=262144`, `XEN_COPY_LOOKUP=1`, and `Qwen4-35B-A3B-B-Line-DBlaze-V4` (`small16.env` stays `131072` with `XEN_COPY_LOOKUP=1` and `DBlaze-V4`).
+- **Arithmetic budget at `11.8 GiB` / `256K` + drafter** (`python3 scripts/smallcard-budget.py --card 11.8 --context 262144 --drafter`, pending live verification): `2.13 GiB` KV, `4.48 GiB` room for hot experts (**`2,966 / 10,240` = `29%`**), `10.99 GiB` cold experts in RAM, estimated `90 tok/s (65–115)` drafted (vs `99` est. at `64K`).
+- **Auto-defaults & hybrid tuning (`src/arch/qwen38/`):** `smallcard_defaults.hpp` auto-applies `prefill_chunk=1024`, `kv_lend=on`, `expert_exchange=on`, `moe_cpu=auto`, `copy_lookup=1`, and hot-rank seeding for `tp == 1` discrete VRAM `<= 16 GiB` (honoring explicit CLI/env overrides). Hybrid-only (`hot < total`) prefill seeding (`XEN_EXCHANGE_PREFILL_SEED=0` opts out) and live-EMA adaptive draft width (`XEN_HYBRID_DRAFT_ADAPT=0` opts out) are paired with the 5-arch [Never-OOM pressure governor](v1.5.13.md).
 
 The idea, and the proof that it can work, are Xe Serve's (Apache-2.0, `github.com/SergiioB/xe-serve`, `--moe-cache-slots`,
 `--moe-host-gb`, `--vram-cap`): run Qwen4-35B-A3B on 12-16 GB Arc cards (B580, Pro B50) by keeping the most-used experts
