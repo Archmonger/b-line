@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 
@@ -2630,6 +2631,13 @@ void BatchEngine::pc_snapshot(int slot, int64_t pos, bool mark, bool inside) {
   }
 }
 
+// The never-OOM governor's prefix-cache trim: the least recently used parked slot gives up its cache and its KV
+// pages (pc_evict writes the newest snapshot to the Tier-2 spill store first when one is open). Loop thread only.
+bool BatchEngine::governor_trim_prefix_cache() {
+  if (!pc_on_) return false;
+  return pc_evict_lru(-1, -1);
+}
+
 bool BatchEngine::pc_evict_lru(int keep_a, int keep_b) {
   int victim = -1;
   for (int s : free_slots_) {
@@ -2984,8 +2992,15 @@ void BatchEngine::loop() {
           lk.lock();
           auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !drops_.empty(); };
           if (w < 0) {
-            cv_.wait(lk, wake);
-            more = false;
+            // The never-OOM governor's admission gate: while it is held, a waiting request must not be stranded on
+            // an unbounded wait. The loop wakes every 20 ms to re-read the flag (the governor clears it when the
+            // pressure drops); with the gate open this is the plain unbounded wait it always was.
+            if (admission_paused_.load(std::memory_order_acquire)) {
+              more = !cv_.wait_for(lk, std::chrono::milliseconds(20), wake);
+            } else {
+              cv_.wait(lk, wake);
+              more = false;
+            }
           } else {
             more = !cv_.wait_for(lk, std::chrono::duration<double>(w + 0.05), wake);
           }
@@ -3010,6 +3025,19 @@ void BatchEngine::loop() {
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();
+
+    // The never-OOM governor's poll (set_loop_hook): once per loop iteration, on the loop thread, before admission,
+    // so a level it decides takes effect in this iteration. A hook that throws is swallowed: the governor must never
+    // take the engine down.
+    if (loop_hook_) {
+      try {
+        loop_hook_();
+      } catch (const std::exception &e) {
+        std::fprintf(stderr, "engine: loop hook threw (%s); ignored\n", e.what());
+      } catch (...) {
+        std::fprintf(stderr, "engine: loop hook threw; ignored\n");
+      }
+    }
 
     // 1. cancels: waiting ones never run; running ones free their slot now.
     for (uint64_t id : cancels) {
@@ -3123,7 +3151,11 @@ void BatchEngine::loop() {
     } elig{waiting_, {}};
     for (size_t i = 0; i < waiting_.size(); ++i)
       if (!waiting_[i].held) elig.idx.push_back(i);
-    while (!kv_blocked && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
+    // the never-OOM governor's admission gate: while paused, no waiting request takes a free slot (the queue keeps
+    // its order and its deadline; running requests decode on; the first admission after the pause clears is the
+    // oldest waiting request, exactly as without the gate)
+    const bool admit_paused = admission_paused_.load(std::memory_order_acquire);
+    while (!kv_blocked && !admit_paused && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
       const auto now = clock::now();
       const size_t ke = admission_pick(
           elig, cfg_.admission, [](const Submit &s) { return s.params.max_tokens; },

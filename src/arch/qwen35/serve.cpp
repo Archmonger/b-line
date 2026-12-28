@@ -27,6 +27,7 @@
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/memory_governor.hpp"
 
 namespace xenithium::arch::qwen35 {
 
@@ -486,6 +487,36 @@ class Backend final : public serve::Backend {
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 25; }
 
+  // The never-OOM memory governor (util/memory_governor.hpp): one poll per scheduler loop, throttled by
+  // XEN_NEVER_OOM_POLL_MS (250 ms by default), so the steady-state cost is one clock read per loop. The probe reads
+  // sysman free VRAM (the tighter card, when the platform reports it: WSL2 and integrated GPUs report none, and the
+  // governor then decides from host RAM alone) plus /proc/meminfo MemAvailable.
+  void governor_poll(core::BatchEngine &be) {
+    if (!gov_) return;
+    const util::PressureLevel lvl = gov_->poll();
+    if (lvl == util::PressureLevel::green) return;
+    const util::ActionPlan p = gov_->plan();
+    // RED: pause admitting new queued requests (running requests decode on; the queue keeps its order and deadline).
+    be.set_admission_paused(p.pause_admission);
+    // YELLOW and worse: trim the least recently used parked prefix-cache slot to the Tier-2 spill store.
+    if (p.trim_prefix_cache_to_spill) be.governor_trim_prefix_cache();
+    // RED: halve the prefill chunk (Model::set_prefill_options -> prefill_chunk_run, a multiple of 4 up to the
+    // load's prefill_chunk). The chunk buffers are sized at load, so this only lowers the run-time chunk.
+    if (p.halve_prefill_chunk && model_) {
+      const int base = model_->options().prefill_chunk;
+      const int want = std::max(4, (base / 2) / 4 * 4);
+      if (model_->prefill_chunk() != want) {
+        ModelOptions mo = model_->options();
+        mo.prefill_chunk_run = want;
+        try {
+          model_->set_prefill_options(mo);
+        } catch (const std::exception &e) {
+          std::fprintf(stderr, "governor: prefill chunk cap to %d refused (%s); keeping %d\n", want, e.what(), model_->prefill_chunk());
+        }
+      }
+    }
+  }
+
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     // Fail closed if startup throws: warmup_pending stays set so /health remains 503 while the process exits.
     be.set_warmup_pending(true);
@@ -503,6 +534,32 @@ class Backend final : public serve::Backend {
                    gib_per_card().c_str(), res, serve::vram_free_gib(*loader_, *fab_));
     }
     std::fprintf(stderr, "server: KV lending %s\n", model_->kv_lend_note().c_str());  // --kv-lend
+    // The never-OOM memory governor: XEN_NEVER_OOM=0 turns it off (level stays GREEN, no action, no hook).
+    {
+      const util::GovernorEnv ge = util::governor_env_from_environ();
+      util::GovernorHooks hooks;
+      hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
+        std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
+      };
+      gov_ = std::make_unique<util::MemoryGovernor>(
+          util::make_system_probe([this]() -> int64_t {
+            const double gib = serve::vram_free_gib(*loader_, *fab_);
+            return gib < 0.0 ? int64_t{-1} : static_cast<int64_t>(gib * 1073741824.0);
+          }),
+          ge.thresholds, std::move(hooks));
+      gov_->set_enabled(ge.enabled);
+      // One poll per scheduler loop iteration, on the loop thread, before admission (the governor throttles its own
+      // probe, so the steady-state cost is one clock read per loop). XEN_NEVER_OOM=0 leaves the hook a no-op.
+      be.set_loop_hook([this, &be] { governor_poll(be); });
+      std::fprintf(stderr, "server: never-OOM governor %s (YELLOW %.2f GiB VRAM / %.1f GiB RAM, ORANGE %.2f / %.1f, RED %.2f / %.1f, poll %llu ms)\n",
+                   ge.enabled ? "on" : "off (XEN_NEVER_OOM=0)", static_cast<double>(ge.thresholds.yellow_vram_bytes) / 1073741824.0,
+                   static_cast<double>(ge.thresholds.yellow_ram_bytes) / 1073741824.0,
+                   static_cast<double>(ge.thresholds.orange_vram_bytes) / 1073741824.0,
+                   static_cast<double>(ge.thresholds.orange_ram_bytes) / 1073741824.0,
+                   static_cast<double>(ge.thresholds.red_vram_bytes) / 1073741824.0,
+                   static_cast<double>(ge.thresholds.red_ram_bytes) / 1073741824.0,
+                   static_cast<unsigned long long>(ge.thresholds.poll_interval_ms));
+    }
     be.set_warmup_pending(false);
   }
 
@@ -574,6 +631,7 @@ class Backend final : public serve::Backend {
   std::unique_ptr<StepModelAdapter> adapter_;
   std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the model and the fabric
   std::unique_ptr<server::MediaHook> hook_;
+  std::unique_ptr<util::MemoryGovernor> gov_;  // the never-OOM governor (XEN_NEVER_OOM=0: built but disabled)
 };
 
 }  // namespace

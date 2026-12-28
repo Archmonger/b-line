@@ -396,6 +396,11 @@ target_include_directories(xenithium-test-dspine2-host PRIVATE ${PROJECT_SOURCE_
 xenithium_test(page-cache-host SOURCE test_page_cache_host.cpp LIBS xenithium_util)
 target_include_directories(xenithium-test-page-cache-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 
+# the never-OOM tiered dynamic memory governor: the whole GREEN/YELLOW/ORANGE/RED decision table, hysteresis,
+# env overrides and the hook/stats contract, on a CPU-only host (no SYCL, no Level Zero)
+xenithium_test(never-oom-host SOURCE test_never_oom_host.cpp LIBS xenithium_util Threads::Threads)
+target_include_directories(xenithium-test-never-oom-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
 xenithium_test(hy41-adaptive-verify-host SOURCE test_hy41_adaptive_verify_host.cpp LIBS xenithium_util)
 target_include_directories(xenithium-test-hy41-adaptive-verify-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 
