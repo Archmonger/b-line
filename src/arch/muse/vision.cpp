@@ -1033,6 +1033,16 @@ void MuseVisionEncoder::encode_patches(const float *pv, int gh, int gw, std::vec
   encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+static int max_image_tokens(int factor, int64_t max_pixels) {
+  return static_cast<int>(std::min<int64_t>(4096, std::max<int64_t>(1, max_pixels / (static_cast<int64_t>(factor) * factor))));
+}
+
+int MuseVisionEncoder::tokens_for(int w, int h, int64_t max_pixels) const {
+  const int factor = impl_->cfg.patch_size * impl_->cfg.merge_size;
+  const auto [rh, rw] = muse_smart_resize(h, w, factor, max_image_tokens(factor, max_pixels));
+  return (rh / factor) * (rw / factor);
+}
+
 bool MuseVisionEncoder::encode_image(const util::Image &img, int64_t max_pixels, std::vector<uint16_t> &out_bf16, int &n_merged,
                                      double &encode_ms, std::string &err) {
   if (img.w <= 0 || img.h <= 0 || img.rgb.size() < static_cast<size_t>(img.w) * img.h * 3) {
@@ -1041,9 +1051,7 @@ bool MuseVisionEncoder::encode_image(const util::Image &img, int64_t max_pixels,
   }
   const auto &cfg = impl_->cfg;
   const int factor = cfg.patch_size * cfg.merge_size;  // 28
-  const int64_t cap_from_px = std::max<int64_t>(1, max_pixels / (static_cast<int64_t>(factor) * factor));
-  const int max_tokens = static_cast<int>(std::min<int64_t>(4096, cap_from_px));
-  const auto [rh, rw] = muse_smart_resize(img.h, img.w, factor, max_tokens);
+  const auto [rh, rw] = muse_smart_resize(img.h, img.w, factor, max_image_tokens(factor, max_pixels));
   const int gh = rh / cfg.patch_size;
   const int gw = rw / cfg.patch_size;
   const int N = gh * gw;
@@ -1083,146 +1091,163 @@ bool MuseVisionEncoder::encode_image(const util::Image &img, int64_t max_pixels,
   return true;
 }
 
-// ---- MuseVisionStore (Host-RAM ring, 0.00 GiB GPU VRAM) -------------------------------------------------------------
+// ---- MuseVisionStore (host RAM, 0.00 GiB GPU VRAM) -------------------------------------------------------------------
 
-struct MuseVisionStore::AllocState {
-  struct CachedEmb {
-    std::vector<uint16_t> emb;
-    int n_merged = 0;
-  };
-  core::MediaEmbLruCache<CachedEmb> emb_cache;
-  std::mutex mu;
-  std::condition_variable cv;
-  int64_t cap = 0;
-  int64_t total_held = 0;
-  std::vector<std::pair<int64_t, int64_t>> free_spans;  // sorted non-overlapping [start, len)
-  std::unordered_map<uint64_t, int64_t> owner_held;
-
-  int64_t try_alloc_locked(int64_t n, uint64_t owner) {
-    for (size_t i = 0; i < free_spans.size(); ++i) {
-      if (free_spans[i].second >= n) {
-        const int64_t base = free_spans[i].first;
-        free_spans[i].first += n;
-        free_spans[i].second -= n;
-        if (free_spans[i].second == 0) free_spans.erase(free_spans.begin() + static_cast<std::ptrdiff_t>(i));
-        total_held += n;
-        if (owner != 0) owner_held[owner] += n;
-        return base;
-      }
-    }
-    return -1;
-  }
-
-  void release(int64_t base, int64_t n, uint64_t owner) {
-    std::lock_guard<std::mutex> lk(mu);
-    total_held -= n;
-    if (owner != 0) {
-      auto it = owner_held.find(owner);
-      if (it != owner_held.end()) {
-        it->second -= n;
-        if (it->second <= 0) owner_held.erase(it);
-      }
-    }
-    auto pos = std::lower_bound(free_spans.begin(), free_spans.end(), base,
-                                [](const auto &s, int64_t b) { return s.first < b; });
-    auto ins = free_spans.insert(pos, {base, n});
-    // Coalesce with next
-    if (ins + 1 != free_spans.end() && ins->first + ins->second == (ins + 1)->first) {
-      ins->second += (ins + 1)->second;
-      free_spans.erase(ins + 1);
-    }
-    // Coalesce with prev
-    if (ins != free_spans.begin()) {
-      auto prev = ins - 1;
-      if (prev->first + prev->second == ins->first) {
-        prev->second += ins->second;
-        free_spans.erase(ins);
-      }
-    }
-    cv.notify_all();
-  }
-};
-
-MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t vocab, int64_t max_pixels, int max_images)
-    : enc_(std::move(enc)), vocab_(vocab), max_pixels_(max_pixels) {
-  text_hidden_ = enc_->config().text_hidden;
-  const int factor = enc_->config().patch_size * enc_->config().merge_size;
-  const int64_t per_img = std::min<int64_t>(4096, std::max<int64_t>(1, max_pixels / (static_cast<int64_t>(factor) * factor)));
-  cap_rows_ = std::max<int64_t>(per_img, static_cast<int64_t>(std::max(1, max_images)) * per_img);
-  pool_.assign(static_cast<size_t>(cap_rows_) * text_hidden_, 0);
-  alloc_ = std::make_shared<AllocState>();
-  alloc_->cap = cap_rows_;
-  alloc_->free_spans.push_back({0, cap_rows_});
+// Token ids are int32: the ids past the vocabulary, a billion at most.
+static int64_t image_id_space(int64_t vocab) {
+  return std::min<int64_t>(int64_t{1} << 30, std::numeric_limits<int32_t>::max() - vocab);
 }
 
-MuseVisionStore::~MuseVisionStore() = default;
+namespace {
 
-bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err, uint64_t owner) {
-  const core::MediaHash128 h = core::media_image_hash_128(
-      img.rgb.data(), img.rgb.size(), img.w, img.h, "muse-emb-v1", max_pixels_);
-  std::shared_ptr<const AllocState::CachedEmb> cached = alloc_->emb_cache.get(h);
-  const bool cache_hit = (cached != nullptr);
-  double ms = 0.0;
-  if (!cached) {
-    auto fresh = std::make_shared<AllocState::CachedEmb>();
-    if (!enc_->encode_image(img, max_pixels_, fresh->emb, fresh->n_merged, ms, err)) {
-      status = 400;
-      return false;
-    }
-    if (fresh->n_merged <= 0 || fresh->n_merged > cap_rows_) {
-      status = 400;
-      err = "image produces " + std::to_string(fresh->n_merged) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
-      return false;
-    }
-    const size_t entry_bytes = fresh->emb.size() * sizeof(uint16_t);
-    alloc_->emb_cache.put(h, fresh, entry_bytes);
-    cached = std::move(fresh);
-  }
-  const int n_merged = cached->n_merged;
-  if (n_merged <= 0 || n_merged > cap_rows_) {
+// All live requests' kept images together. A request of 1M image tokens keeps ~2.5 GiB of shrunk pixels at most.
+constexpr int64_t kMaxKeptBytes = int64_t{8} << 30;
+
+}  // namespace
+
+MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t vocab, int64_t max_pixels, int max_images)
+    : enc_(std::move(enc)), vocab_(vocab), max_pixels_(max_pixels),
+      lazy_(enc_->config().text_hidden,
+            static_cast<int64_t>(std::max(1, max_images)) *
+                max_image_tokens(enc_->config().patch_size * enc_->config().merge_size, max_pixels),
+            image_id_space(vocab), core::media_emb_cache_default_bytes(), kMaxKeptBytes) {}
+
+namespace {
+
+struct Kept {
+  std::string file;
+  util::Image img;
+  int64_t bytes() const { return static_cast<int64_t>(file.capacity() + img.rgb.capacity()); }
+};
+
+util::Image shrink(const util::Image &img, int h, int w) {
+  std::vector<float> f;
+  resize_normalize_lanczos3(img, h, w, f);
+  util::Image out;
+  out.w = w;
+  out.h = h;
+  out.rgb.resize(f.size());
+  for (size_t i = 0; i < f.size(); ++i) out.rgb[i] = static_cast<uint8_t>(std::clamp((f[i] + 1.0f) * 127.5f + 0.5f, 0.0f, 255.0f));
+  return out;
+}
+
+}  // namespace
+
+namespace {
+
+// The row count of an image of this size, or 0 with status/err set when the model cannot take it.
+int muse_image_rows(const MuseVisionEncoder &enc, int64_t max_pixels, const util::Image &img, int &status, std::string &err) {
+  if (img.w <= 0 || img.h <= 0 || img.rgb.size() < static_cast<size_t>(img.w) * static_cast<size_t>(img.h) * 3) {
     status = 400;
-    err = "image produces " + std::to_string(n_merged) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
-    return false;
+    err = "invalid image buffer";
+    return 0;
   }
+  const int n = enc.tokens_for(img.w, img.h, max_pixels);
+  const int factor = enc.config().patch_size * enc.config().merge_size, most = max_image_tokens(factor, max_pixels);
+  if (n < 1 || n > most) {  // the resize keeps at least one patch per side: a very thin image gets past its limit
+    status = 400;
+    err = "image of " + std::to_string(img.w) + " x " + std::to_string(img.h) + " pixels is too thin or too long";
+    return 0;
+  }
+  return n;
+}
 
-  int64_t base_row = -1;
-  {
-    std::unique_lock<std::mutex> lk(alloc_->mu);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    for (;;) {
-      base_row = alloc_->try_alloc_locked(n_merged, owner);
-      if (base_row >= 0) break;
-      const int64_t mine = (owner != 0 && alloc_->owner_held.count(owner)) ? alloc_->owner_held[owner] : 0;
-      if (alloc_->total_held <= mine) break;  // no other request to wait on
-      if (alloc_->cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+}  // namespace
+
+bool MuseVisionStore::add_image(util::Image &&img, server::MediaHook::Source &&src, server::MediaHook::Tokens &out, int &status,
+                                std::string &err) {
+  const int n = muse_image_rows(*enc_, max_pixels_, img, status, err);
+  if (n < 1) return false;
+  const int w = img.w, h = img.h;
+  const int factor = enc_->config().patch_size * enc_->config().merge_size, most = max_image_tokens(factor, max_pixels_);
+  // What a late encode, on the engine thread, starts from: the file as sent when it is small and quick to decode, else the pixels,
+  // shrunk to the encoder's size when larger. So a small file that unpacks to a huge picture costs little RAM while the
+  // request lives, and the engine never waits for ffmpeg. The usual encode, before add() returns, has the original at hand.
+  auto kept = std::make_shared<Kept>();
+  if (src.native && !src.bytes.empty() && static_cast<int64_t>(w) * h <= 4 * max_pixels_ && src.bytes.size() <= img.rgb.size()) {
+    kept->file = std::move(src.bytes);
+  } else if (static_cast<int64_t>(w) * h <= max_pixels_) {
+    kept->img = img;
+  } else {
+    try {
+      const auto [rh, rw] = muse_smart_resize(h, w, factor, most);
+      kept->img = shrink(img, rh, rw);
+    } catch (const std::exception &ex) {
+      status = 503;
+      err = std::string("the image could not be resized: ") + ex.what();
+      return false;
     }
   }
-  if (base_row < 0) {
-    status = 503;
-    err = "vision store full (" + std::to_string(cap_rows_) + " rows busy); retry";
+  const int64_t kept_bytes = kept->bytes();
+  const auto now = std::make_shared<util::Image>(std::move(img));
+  auto encode = [this, kept = std::move(kept), original = std::weak_ptr<util::Image>(now), w, h]() -> core::LazyMediaStore::EmbPtr {
+    std::string why;
+    util::Image again;
+    const std::shared_ptr<util::Image> at_hand = original.lock();
+    const util::Image *im = at_hand ? at_hand.get() : &kept->img;
+    if (!at_hand && !kept->file.empty()) {
+      if (!util::decode_image(reinterpret_cast<const uint8_t *>(kept->file.data()), kept->file.size(), again, why))
+        throw std::runtime_error(why);
+      im = &again;
+    }
+    auto e = std::make_shared<core::LazyMediaStore::Emb>();
+    double ms = 0.0;
+    if (!enc_->encode_image(*im, max_pixels_, e->rows, e->n, ms, why)) throw std::runtime_error(why);
+    std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", w, h, e->n, ms,
+                 enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
+    return e;
+  };
+  core::LazyMediaStore::AddResult r;
+  try {
+    if (!lazy_.add(src.hash, n, std::move(encode), r, kept_bytes)) {
+      status = 503;
+      err = r.sources_full ? "the images of all running requests take too much memory; retry later or send fewer images"
+                           : "no image token ids are free; retry later";
+      return false;
+    }
+  } catch (const std::exception &ex) {
+    status = 400;
+    err = ex.what();
     return false;
   }
-
-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, cached->emb.data(),
-              cached->emb.size() * sizeof(uint16_t));
-  auto st = alloc_;
-  out.lease = std::shared_ptr<void>(nullptr, [st, base_row, n_merged, owner](void *) {
-    st->release(base_row, n_merged, owner);
-  });
-  out.base = vocab_ + base_row;
-  out.count = n_merged;
-  if (cache_hit) {
-    std::fprintf(stderr, "muse vision: cache hit %dx%d -> %d tokens (0.0 ms, ViT skipped)\n", img.w, img.h, n_merged);
-  } else {
-    std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", img.w, img.h, n_merged, ms,
-                 enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
-  }
+  out.lease = std::move(r.lease);
+  out.base = vocab_ + r.base;
+  out.count = n;
+  if (r.how == core::LazyMediaStore::Added::Cached)
+    std::fprintf(stderr, "muse vision: cache hit %dx%d -> %d tokens (0.0 ms, ViT skipped)\n", w, h, n);
+  else if (r.how == core::LazyMediaStore::Added::Deferred)
+    std::fprintf(stderr, "muse vision: named %dx%d -> %d tokens (encoded if prompt processing reaches it)\n", w, h, n);
   return true;
 }
 
-const uint16_t *MuseVisionStore::row_ptr(int64_t row) const {
-  if (row < 0 || row >= cap_rows_) vfail("vision row " + std::to_string(row) + " out of range 0.." + std::to_string(cap_rows_ - 1));
-  return pool_.data() + static_cast<size_t>(row) * text_hidden_;
+// #166-D: the image is already named by a live request, so the store drops the source anyway. Name it again without
+// copying the pixels and without keeping a source: the caller's `img` is only read for its size.
+bool MuseVisionStore::add_image_ref(const util::Image &img, server::MediaHook::Source &&src, server::MediaHook::Tokens &out,
+                                    int &status, std::string &err) {
+  const int n = muse_image_rows(*enc_, max_pixels_, img, status, err);
+  if (n < 1) return false;
+  core::LazyMediaStore::AddResult r;
+  try {
+    // The store already holds this hash, so add() drops the encode and counts no source: an empty encode is never called.
+    if (!lazy_.add(src.hash, n, core::LazyMediaStore::Encode{}, r, /*source_bytes=*/0)) {
+      status = 503;
+      err = r.sources_full ? "the images of all running requests take too much memory; retry later or send fewer images"
+                           : "no image token ids are free; retry later";
+      return false;
+    }
+  } catch (const std::exception &ex) {
+    status = 400;
+    err = ex.what();
+    return false;
+  }
+  out.lease = std::move(r.lease);
+  out.base = vocab_ + r.base;
+  out.count = n;
+  if (r.how == core::LazyMediaStore::Added::Cached)
+    std::fprintf(stderr, "muse vision: cache hit %dx%d -> %d tokens (0.0 ms, ViT skipped)\n", img.w, img.h, n);
+  else if (r.how == core::LazyMediaStore::Added::Deferred)
+    std::fprintf(stderr, "muse vision: named %dx%d -> %d tokens (encoded if prompt processing reaches it)\n", img.w, img.h, n);
+  return true;
 }
 
 std::string resolve_vision_pack_dir(const std::string &vision_model_opt, const std::string &model_dir) {

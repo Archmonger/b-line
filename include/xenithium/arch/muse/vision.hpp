@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/core/lazy_media_store.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/util/video.hpp"
 #include "xenithium/util/image.hpp"
@@ -57,6 +58,7 @@ struct ImageEmbedSpan {
   int row0 = 0;
   int len = 0;
   const uint16_t *data = nullptr;  // [len][text_hidden] bf16 on host
+  std::shared_ptr<const void> hold;  // keeps data valid
 };
 
 class MuseVisionEncoder {
@@ -74,6 +76,9 @@ class MuseVisionEncoder {
   bool encode_image(const util::Image &img, int64_t max_pixels, std::vector<uint16_t> &out_bf16, int &n_merged,
                     double &encode_ms, std::string &err);
 
+  // The rows encode_image makes of an image of this size.
+  int tokens_for(int w, int h, int64_t max_pixels) const;
+
   // Direct patch-input forward (for exact PyTorch golden parity verification): pv is [gh * gw][1176] fp32.
   void encode_patches(const float *pv, int gh, int gw, std::vector<uint16_t> &out_bf16, double &encode_ms);
 
@@ -82,36 +87,43 @@ class MuseVisionEncoder {
   std::unique_ptr<Impl> impl_;
 };
 
-// Host-RAM image embedding ring store (0.00 GiB GPU VRAM) shared across TP1 / TP2 / TP4 ranks.
+// The images of live requests, in host RAM (0.00 GiB GPU VRAM), shared across TP1 / TP2 / TP4 ranks. An image is encoded when
+// it arrives or, past max_images full-size images waiting that way, when prompt processing reaches it (core::LazyMediaStore):
+// a request can carry as many images as its context holds.
 class MuseVisionStore {
  public:
   MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t vocab, int64_t max_pixels, int max_images);
-  ~MuseVisionStore();
   MuseVisionStore(const MuseVisionStore &) = delete;
   MuseVisionStore &operator=(const MuseVisionStore &) = delete;
 
   int64_t vocab() const { return vocab_; }
-  int64_t capacity_rows() const { return cap_rows_; }
-  int text_hidden() const { return text_hidden_; }
+  int64_t id_space() const { return lazy_.id_space(); }      // image token ids are vocab() .. vocab() + id_space() - 1
+  int64_t ahead_rows() const { return lazy_.ahead_rows(); }  // rows encoded ahead of prompt processing at most
+  // #166-C: deprecated alias kept for callers that sized a prompt from the old row-pool capacity. The pool is gone; the
+  // id space is now the only bound, so this returns it.
+  [[deprecated("use id_space()")]] int64_t capacity_rows() const { return lazy_.id_space(); }
+  int text_hidden() const { return enc_->config().text_hidden; }
   int64_t max_pixels() const { return max_pixels_; }
   const VisionPackConfig &config() const { return enc_->config(); }
   const VisionStats &stats() const { return enc_->stats(); }
 
-  // Encode & reserve rows in the host ring; returns virtual token IDs [base, base + count) + RAII lease.
-  bool add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err, uint64_t owner = 0);
+  // Names the image: virtual token IDs [base, base + count) + RAII lease.
+  bool add_image(util::Image &&img, server::MediaHook::Source &&src, server::MediaHook::Tokens &out, int &status, std::string &err);
+  // The same for an image the store already holds: no pixels are copied and no source is kept (#166-D).
+  bool add_image_ref(const util::Image &img, server::MediaHook::Source &&src, server::MediaHook::Tokens &out, int &status,
+                     std::string &err);
+  // Whether a live request already names this image (its rows are cached, pinned or still to be encoded).
+  bool has_hash(const core::MediaHash128 &hash) const { return lazy_.has_hash(hash); }
 
-  // Pointer to bf16 embedding row `row` (0 <= row < capacity_rows()). Caller holds active request lease.
-  const uint16_t *row_ptr(int64_t row) const;
+  // The embeddings of image token `row` (id - vocab()) and up to want - 1 after it. The caller holds the request's lease and
+  // keeps the view's hold until the rows are copied. Throws util::MediaRowsError.
+  core::LazyMediaStore::View view(int64_t row, int want) { return lazy_.view(row, want); }
 
  private:
-  struct AllocState;
   std::unique_ptr<MuseVisionEncoder> enc_;
   int64_t vocab_ = 0;
   int64_t max_pixels_ = 1048576;
-  int64_t cap_rows_ = 0;
-  int text_hidden_ = 6656;
-  std::vector<uint16_t> pool_;  // [cap_rows_][text_hidden_] bf16 on host (0 GPU VRAM)
-  std::shared_ptr<AllocState> alloc_;
+  core::LazyMediaStore lazy_;
 };
 
 // OpenAI / Anthropic MediaHook backed by MuseVisionStore.
@@ -124,7 +136,19 @@ class MuseMediaHook final : public server::MediaHook {
     }
   }
   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner = 0) override {
-    return store_.add_image(img, out, status, err, owner);
+    (void)owner;
+    Source src;
+    src.hash = core::media_image_hash_128(img.rgb.data(), img.rgb.size(), img.w, img.h, "muse-emb-v1", store_.max_pixels());
+    // #166-D: hash first and only copy the RGB buffer when the store does not already hold this image. The old code
+    // copied ~3 MiB of pixels on every request, including cache hits. The server's own path (add_image_source) already
+    // hands the pixels over by move, so this copy only ever happens for a caller that has no bytes to give.
+    if (store_.has_hash(src.hash)) return store_.add_image_ref(img, std::move(src), out, status, err);
+    util::Image copy = img;
+    return store_.add_image(std::move(copy), std::move(src), out, status, err);
+  }
+  bool add_image_source(util::Image &&img, Source &&src, Tokens &out, int &status, std::string &err, uint64_t owner = 0) override {
+    (void)owner;
+    return store_.add_image(std::move(img), std::move(src), out, status, err);
   }
   bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
     if (tools_.ffmpeg.empty()) return false;

@@ -58,6 +58,17 @@ class MediaHook {
   // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). owner names the calling
   // request so the vision store can avoid waiting on rows the request holds for its own earlier images.
   virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner = 0) = 0;
+  // The same with what the image was decoded from, for a store that encodes an image only when prompt processing reaches it:
+  // it keeps the few hundred KB the client sent instead of the pixels. hash = the image's content hash (MediaSpan's).
+  struct Source {
+    std::string bytes;    // the file as sent
+    bool native = false;  // util::decode_image reads it (else it took decode_image_aux)
+    core::MediaHash128 hash;
+  };
+  virtual bool add_image_source(util::Image &&img, Source &&src, Tokens &out, int &status, std::string &err, uint64_t owner = 0) {
+    (void)src;
+    return add_image(img, out, status, err, owner);
+  }
   virtual int32_t image_token() const = 0;
   // Optional boundary tokens emitted around an image's virtual token span when the chat template only prints
   // image_token() (Muse expands <|patch|> -> <|image_start|> + N * <|patch|> + <|image_end|>); -1 = none (Qwen).
