@@ -79,6 +79,7 @@ xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B6
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(smallcard LIBS xenithium_util)  # 12 / 16 GB cards: the two opt-in presets, the budget script's numbers, SMALLCARD.md (no GPU)
 target_compile_definitions(xenithium-test-smallcard PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(b580-autodefaults-host LIBS xenithium_util)  # v1.5.13: the <= 16 GiB single-card auto-defaults (smallcard_defaults.hpp: VRAM classes, tp, explicit overrides, hot-rank seed, prefill-route seed, adaptive draft width); no GPU
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)

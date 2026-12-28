@@ -162,8 +162,9 @@ Flags:
   --mirror NAME         (native downloader) use only this mirror from scripts/data/mirrors.json (a third-party mirror is used
                         only when you name it)
   --from-source         (qwen4 only) download Qwen's BF16 originals (~106 GB) and bake locally instead of the pre-baked download
-  --small-cards         (qwen4 only) EXPERIMENTAL: also accept 12-16 GB Battlemage cards (Arc B580, Arc Pro B50): one card per
-                        copy, the smallcard preset (docs/SMALLCARD.md), most experts in host RAM. Without it those cards are listed and left alone.
+  --small-cards         (qwen4 only) no longer needed: 12-16 GB Battlemage cards (Arc B580, B570, Arc Pro B50) are accepted by
+                        default since v1.5.13 (one card per copy, the smallcard preset, docs/SMALLCARD.md, most experts in host
+                        RAM). Kept as a silent alias so existing scripts keep working.
   --low-ram MODE        auto (default) | on | off. On a host with less than 40 GiB of RAM (qwen4) the installer writes the
                         low-RAM settings XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3 into copies.env (issues #11, #12; see
                         docs/install.md "Low-RAM hosts") and prints what it chose; on / off force it.
@@ -193,7 +194,7 @@ while [ $# -gt 0 ]; do
     --bits) BITS=${2:?--bits 4|8}; BITS_SET=1; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
-    --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;; --small-cards) SMALL_OK=1 ;;
+    --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;; --small-cards) SMALL_OK=1 ;;   # v1.5.13: a silent no-op alias (10-16 GB cards are accepted by default)
     --copies-of) COPIES_OF=${2:?--copies-of 1|2|4}; COPIES_OF_SET=1; shift ;;
     --p2p) P2P_REQ=${2:?--p2p auto|peer|host|topo}; shift ;;
     --unsafe-cross-rc) UNSAFE_CROSS_RC=1 ;;
@@ -505,11 +506,10 @@ detect_cards() {
       e223) name="Arc Pro B70 (32 GB)" ;;
       e222) name="Arc Pro B65 (32 GB)" ;;
       e211) name="Arc Pro B60 (24 GB)" ;;
-      # 10-16 GB Battlemage (docs/SMALLCARD.md): only with --small-cards, else listed and left alone. PCI ids from the xe
-      # driver's list (B580 e20b, B570 e20c, Pro B50 e212); not seen on a native card by us.
+      # 10-16 GB Battlemage (docs/SMALLCARD.md): accepted by default since v1.5.13 (--small-cards is a silent alias now).
+      # PCI ids from the xe driver's list (B580 e20b, B570 e20c, Pro B50 e212); not seen on a native card by us.
       e20b|e20c|e212)
-        case $dev in e20b) name="Arc B580 (12 GB)" ;; e20c) name="Arc B570 (10 GB)" ;; *) name="Arc Pro B50 (16 GB)" ;; esac
-        if [ "$SMALL_OK" != 1 ]; then SMALL_SEEN+=("$name at $(basename "$d")"); OTHER_INTEL=$((OTHER_INTEL+1)); continue; fi ;;
+        case $dev in e20b) name="Arc B580 (12 GB)" ;; e20c) name="Arc B570 (10 GB)" ;; *) name="Arc Pro B50 (16 GB)" ;; esac ;;
       # Alchemist (Xe-HPG: A770 56a0 / A750 56a1 / A580 56a2 / A380 56a5 ...): the kernels here are Xe2 (Battlemage) only
       56a0|56a1|56a2|56a5|56a6|5690|5691|5692|5693|5694|5695|5696|5697|56b0|56b1|56b2|56b3)
         UNSUPPORTED_SEEN+=("Arc Alchemist (A-series) $dev at $(basename "$d")"); OTHER_INTEL=$((OTHER_INTEL+1)); continue ;;
@@ -630,7 +630,7 @@ layout_summary() {
   elif [ "$N_SMALL" -gt 0 ]; then
     if [ "$SMALL_CLASS" = 12 ]; then info "speed (measured on a 32 GB B70 capped to 12 GB, with the drafter; not measured on a native 12 GB card): 101-159 tok/s for one user depending on the text, 137 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"
     else info "speed (measured on a 32 GB B70 capped to 16 GB, with the drafter; not measured on a native 16 GB card): 152-270 tok/s for one user depending on the text, 210 on a mixed benchmark; answer quality equal to the full card on our 97.1 % test set (docs/SMALLCARD.md)"; fi
-    info "one user per copy; a long chat is limited to $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072) tokens"
+    info "one user per copy; a long chat is limited to $([ "$SMALL_CLASS" = 12 ] && echo 262,144 || echo 131,072) tokens"
   elif [ "$N_B60" = "$USE_CARDS" ]; then
     if [ -z "$ROUTER_PORT" ]; then
       if [ $t2 = 1 ]; then info "speed (measured on 2 x Arc Pro B60, 24 GB, tester report #4): 1 user 332 tok/s (16 users not measured)"
@@ -758,16 +758,14 @@ fi
 detect_cards
 NC=${#CARD_ADDR[@]}
 if [ "$NC" = 0 ]; then
-  for m in ${SMALL_SEEN[@]+"${SMALL_SEEN[@]}"}; do warn "found $m: a 10-16 GB card. B-Line can try it with --small-cards (experimental, docs/SMALLCARD.md)."; done
   for m in ${UNSUPPORTED_SEEN[@]+"${UNSUPPORTED_SEEN[@]}"}; do warn "found $m: not supported (the kernels need an Xe2 / Battlemage card)."; done
-  die "no Arc Pro B70 / B65 / B60 card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -iE 'e223|e222|e211')."
+  die "no Arc Pro B70 / B65 / B60 card found. Check that the card is seated and powered, and that the kernel's xe driver is loaded (lspci | grep -iE 'e223|e222|e211|e20b|e20c|e212')."
 fi
 ok "cards: $NC found"
 for i in "${!CARD_ADDR[@]}"; do
   cw=${CARD_WIDTH[$i]%%/*}; rest=${CARD_WIDTH[$i]#*/}; mw=${rest%% *}; sp=${rest#* }
   info "card $i: ${CARD_NAME[$i]}  at ${CARD_ADDR[$i]}  slot link x$cw (up to x$mw, $sp)  driver ${CARD_DRV[$i]}"
 done
-for m in ${SMALL_SEEN[@]+"${SMALL_SEEN[@]}"}; do warn "found $m: 10-16 GB, not used. Add --small-cards to try it (experimental, docs/SMALLCARD.md)."; done
 for m in ${UNSUPPORTED_SEEN[@]+"${UNSUPPORTED_SEEN[@]}"}; do warn "found $m: not supported (the kernels need an Xe2 / Battlemage card); not used."; done
 [ "$OTHER_INTEL" = 0 ] || info "also found $OTHER_INTEL other Intel graphics device(s) (for example the CPU's): not used."
 ALL_ADDR=("${CARD_ADDR[@]}")
@@ -868,14 +866,14 @@ recommend_model() {
 }
 recommend_model
 if [ "$N_SMALL" -gt 0 ]; then
-  [ "$MODEL_KIND" = qwen4 ] || die "--small-cards is for --model qwen4 only (Qwen3.8-Flash-Next needs four 32 GB cards)."
+  [ "$MODEL_KIND" = qwen4 ] || die "10-16 GB cards are for --model qwen4 only (Qwen3.8-Flash-Next needs four 32 GB cards)."
   if [ "$N_SMALL12" -gt 0 ] && [ "$N_SMALL16" -gt 0 ]; then die "12 GB (B580 / B570) and 16 GB (Pro B50) cards are both selected: each class has its own preset. Pick one kind with --pci."; fi
   if [ $((N_B70 + N_B65 + N_B60)) -gt 0 ]; then die "10-16 GB cards and 24-32 GB cards are both selected: they need different presets (copies.env is shared). Pick one kind with --pci."; fi
   [ "$N_SMALL12" -gt 0 ] && SMALL_CLASS=12 || SMALL_CLASS=16
   # small cards: one card per copy (a 2-card copy of 12 GB cards is not what the preset budgets)
   COPIES_OF=1
-  [ "$BITS" = 4 ] || die "--small-cards works with the 4-bit model only (the 8-bit experts are twice the size: 30 GiB in host RAM per copy over a 12-16 GB card)."
-  warn "10-16 GB card(s) found (--small-cards): EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072), 1 user per copy, DFlash 2 drafter on, no vision); not measured on a native ${SMALL_CLASS} GB card yet (speeds were measured on a capped 32 GB B70; docs/SMALLCARD.md)."
+  [ "$BITS" = 4 ] || die "10-16 GB cards work with the 4-bit model only (the 8-bit experts are twice the size: 30 GiB in host RAM per copy over a 12-16 GB card)."
+  warn "10-16 GB card(s) found: EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 262,144 || echo 131,072), 1 user per copy, DFlash 2 drafter on, no vision); not measured on a native ${SMALL_CLASS} GB card yet (speeds were measured on a capped 32 GB B70; docs/SMALLCARD.md)."
   [ "$N_B570" = 0 ] || warn "Arc B570 (10 GB) is below the 12 GB preset's budget: fewer experts stay in VRAM, so it is slower again. Untested."
   info "host RAM: expect to need about 45 GiB free for a copy (the 21 GB table + the experts that stay in RAM + working room); a 32 GB host: set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is then read from disk)."
 fi
