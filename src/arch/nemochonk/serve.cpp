@@ -4,6 +4,7 @@
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/memory_governor.hpp"
 #include <sycl/sycl.hpp>
 #include "placement.hpp"
 #include "experts.hpp"
@@ -98,6 +99,8 @@ double engram_graft_gib(const serve::Options &o) {
   return std::max(0.16, bytes / 1073741824.0);
 }
 class Backend final : public serve::Backend {
+  std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives model_ and loop-hook captures
+  int card_index_ = 0;
   ::xenithium::nemochonk::Model model_;
   std::unique_ptr<engram_graft::GraftLayer> engram_layer_;
   std::unique_ptr<PixtralVisionStore> vision_store_;
@@ -120,7 +123,8 @@ public:
     return dp;
   }
   explicit Backend(const serve::Options &o)
-      : model_(o.model_dir, int(o.context), snapshots(o), o.graphs,
+      : card_index_(o.tp == 1 ? o.card : 0),
+        model_(o.model_dir, int(o.context), snapshots(o), o.graphs,
                resolve_mtp_dir(o, true),
                resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
                parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
@@ -213,6 +217,47 @@ public:
     }
     return result;
   }
+  // The never-OOM memory governor (util/memory_governor.hpp): one poll per scheduler loop, throttled by
+  // XEN_NEVER_OOM_POLL_MS (250 ms by default).
+  void governor_poll(core::BatchEngine &be) {
+    if (!gov_) return;
+    const util::PressureLevel lvl = gov_->poll();
+    if (lvl == util::PressureLevel::green) {
+      be.set_admission_paused(false);
+      return;
+    }
+    const util::ActionPlan p = gov_->plan();
+    be.set_admission_paused(p.pause_admission);
+    if (p.trim_prefix_cache_to_spill) be.governor_trim_prefix_cache();
+    // Runtime hooks not yet exposed on nemochonk::Model (future work per util/memory_governor.hpp):
+    // freeze_secondary_graphs / evict_secondary_graphs, shrink_hot_experts, spill_cold_kv,
+    // fallback_mmap_to_pread, halve_prefill_chunk (outer/chunk_ fixed at load), and cap_active_slots.
+  }
+
+  void init_governor(core::BatchEngine &be) {
+    const util::GovernorEnv ge = util::governor_env_from_environ();
+    util::GovernorHooks hooks;
+    hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
+      std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
+    };
+    gov_ = std::make_unique<util::MemoryGovernor>(
+        util::make_system_probe([this]() -> int64_t {
+          const double gib = serve::card0_vram_free_gib(card_index_);
+          return gib < 0.0 ? int64_t{-1} : static_cast<int64_t>(gib * 1073741824.0);
+        }),
+        ge.thresholds, std::move(hooks));
+    gov_->set_enabled(ge.enabled);
+    be.set_loop_hook([this, &be] { governor_poll(be); });
+    std::fprintf(stderr, "server: never-OOM governor %s (YELLOW %.2f GiB VRAM / %.1f GiB RAM, ORANGE %.2f / %.1f, RED %.2f / %.1f, poll %llu ms)\n",
+                 ge.enabled ? "on" : "off (XEN_NEVER_OOM=0)", static_cast<double>(ge.thresholds.yellow_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.yellow_ram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.orange_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.orange_ram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.red_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.red_ram_bytes) / 1073741824.0,
+                 static_cast<unsigned long long>(ge.thresholds.poll_interval_ms));
+  }
+
   void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warm) override {
     if (engram_layer_) engram_layer_->bind_recipient_tokenizer(&tok);
     engine.set_warmup_pending(true);
@@ -224,6 +269,7 @@ public:
       r.params.ignore_eos = true;
       engine.warm_up({{r}});
     }
+    init_governor(engine);
     engine.set_warmup_pending(false);
   }
 };

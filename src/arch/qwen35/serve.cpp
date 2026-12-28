@@ -494,7 +494,22 @@ class Backend final : public serve::Backend {
   void governor_poll(core::BatchEngine &be) {
     if (!gov_) return;
     const util::PressureLevel lvl = gov_->poll();
-    if (lvl == util::PressureLevel::green) return;
+    if (lvl == util::PressureLevel::green) {
+      be.set_admission_paused(false);
+      if (model_) {
+        const int base = model_->options().prefill_chunk;
+        if (model_->prefill_chunk() != base) {
+          ModelOptions mo = model_->options();
+          mo.prefill_chunk_run = base;
+          try {
+            model_->set_prefill_options(mo);
+          } catch (const std::exception &e) {
+            std::fprintf(stderr, "governor: prefill chunk restore to %d refused (%s); keeping %d\n", base, e.what(), model_->prefill_chunk());
+          }
+        }
+      }
+      return;
+    }
     const util::ActionPlan p = gov_->plan();
     // RED: pause admitting new queued requests (running requests decode on; the queue keeps its order and deadline).
     be.set_admission_paused(p.pause_admission);
@@ -623,6 +638,7 @@ class Backend final : public serve::Backend {
     serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), m.cards() > 1 ? static_cast<double>(m.snap_bytes(1)) : 0.0, o_);
   }
 
+  std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives loader_/fab_/model_ and loop-hook captures
   serve::Options o_;
   std::string arch_;
   std::unique_ptr<l0::Loader> loader_;
@@ -631,7 +647,6 @@ class Backend final : public serve::Backend {
   std::unique_ptr<StepModelAdapter> adapter_;
   std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the model and the fabric
   std::unique_ptr<server::MediaHook> hook_;
-  std::unique_ptr<util::MemoryGovernor> gov_;  // the never-OOM governor (XEN_NEVER_OOM=0: built but disabled)
 };
 
 }  // namespace

@@ -23,6 +23,7 @@
 #include "xenithium/model/hybrid_kv.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/memory_governor.hpp"
 #include "xenithium/util/video.hpp"
 #include "xenithium/vision/hy41_vision.hpp"
 
@@ -359,10 +360,63 @@ class Backend final : public serve::Backend {
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 80.0; }
-  void start(core::BatchEngine &, const text::Tokenizer &, bool) override {}
+  void start(core::BatchEngine &be, const text::Tokenizer &, bool) override { init_governor(be); }
   server::MediaHook *media() override { return media_hook_.get(); }
   std::vector<server::Device> devices() const override { return model_.devices(); }
   std::string drafter() const override { return model_.drafter_name(); }
+
+  // The never-OOM memory governor (util/memory_governor.hpp): one poll per scheduler loop, throttled by
+  // XEN_NEVER_OOM_POLL_MS (250 ms by default), so the steady-state cost is one clock read per loop. The probe reads
+  // sysman free VRAM (the tighter card, when the platform reports it: WSL2 and integrated GPUs report none, and the
+  // governor then decides from host RAM alone) plus /proc/meminfo MemAvailable.
+  void governor_poll(core::BatchEngine &be) {
+    if (!gov_) return;
+    const util::PressureLevel lvl = gov_->poll();
+    if (lvl == util::PressureLevel::green) {
+      be.set_admission_paused(false);
+      return;
+    }
+    const util::ActionPlan p = gov_->plan();
+    // RED: pause admitting new queued requests (running requests decode on; the queue keeps its order and deadline).
+    be.set_admission_paused(p.pause_admission);
+    // YELLOW and worse: trim the least recently used parked prefix-cache slot to the Tier-2 spill store.
+    if (p.trim_prefix_cache_to_spill) be.governor_trim_prefix_cache();
+    // The rest of the plan has no runtime hook in this arch yet (see the arch hook contract in
+    // util/memory_governor.hpp): the hybrid command-graph bucket cache (freeze_secondary_graphs /
+    // evict_secondary_graphs), the W-TinyLFU hot-expert VRAM ceiling (shrink_hot_experts), cold sparse KV spill
+    // (spill_cold_kv), the mmap -> pread table switch (fallback_mmap_to_pread), the prefill chunk cap
+    // (halve_prefill_chunk: ModelOptions::batch is fixed at load, the scratch arena is sized from it) and the
+    // active-slot cap (cap_active_slots) all stay as they are today; the ActionPlan still reports them.
+  }
+
+  void init_governor(core::BatchEngine &be) {
+    const util::GovernorEnv ge = util::governor_env_from_environ();
+    util::GovernorHooks hooks;
+    hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
+      std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
+    };
+    // The probe reads sysman free VRAM through the model's own Level Zero loader and fabric (this backend does not
+    // own them: Model does), and reports -1 when the platform cannot report it (WSL2, an integrated GPU), so the
+    // governor decides from host RAM alone instead of reading a missing figure as zero free VRAM.
+    gov_ = std::make_unique<util::MemoryGovernor>(
+        util::make_system_probe([this]() -> int64_t {
+          const double gib = model_.vram_free_gib();
+          return gib < 0.0 ? int64_t{-1} : static_cast<int64_t>(gib * 1073741824.0);
+        }),
+        ge.thresholds, std::move(hooks));
+    gov_->set_enabled(ge.enabled);
+    // One poll per scheduler loop iteration, on the loop thread, before admission (the governor throttles its own
+    // probe, so the steady-state cost is one clock read per loop). XEN_NEVER_OOM=0 leaves the hook a no-op.
+    be.set_loop_hook([this, &be] { governor_poll(be); });
+    std::fprintf(stderr, "server: never-OOM governor %s (YELLOW %.2f GiB VRAM / %.1f GiB RAM, ORANGE %.2f / %.1f, RED %.2f / %.1f, poll %llu ms)\n",
+                 ge.enabled ? "on" : "off (XEN_NEVER_OOM=0)", static_cast<double>(ge.thresholds.yellow_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.yellow_ram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.orange_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.orange_ram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.red_vram_bytes) / 1073741824.0,
+                 static_cast<double>(ge.thresholds.red_ram_bytes) / 1073741824.0,
+                 static_cast<unsigned long long>(ge.thresholds.poll_interval_ms));
+  }
 
  private:
   static ModelOptions make_opts(const serve::Options &o) {
@@ -412,6 +466,7 @@ class Backend final : public serve::Backend {
     return mo;
   }
 
+  std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives model_ and loop-hook captures
   Model model_;
   std::unique_ptr<Hy41VisionStore> vision_store_;
   std::unique_ptr<Hy41MediaHook> media_hook_;

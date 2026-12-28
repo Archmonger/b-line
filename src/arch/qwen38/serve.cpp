@@ -714,6 +714,7 @@ class Backend final : public serve::Backend {
                  layouts.size(), n, static_cast<long long>(kLayoutBoundMax), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0,
                  serve::vram_free_gib(*loader_, *fab_));
   }
+  std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives loader_/fab_/model_ and loop-hook captures
   serve::Options o_;
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
@@ -721,7 +722,6 @@ class Backend final : public serve::Backend {
   std::unique_ptr<StepModelAdapter> adapter_;
   std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the fabric
   std::unique_ptr<server::MediaHook> hook_;
-  std::unique_ptr<util::MemoryGovernor> gov_;  // the never-OOM governor (XEN_NEVER_OOM=0: built but disabled)
 };
 
 }  // namespace
