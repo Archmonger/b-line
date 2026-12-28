@@ -1938,7 +1938,7 @@
         "4_cards": "102.0 tok/s plain, 139.0 avg / 237.0 peak tok/s w/ DBlaze-V3, 2,495-2,859 tok/s prefill (4K-120K), 331.2 tok/s C=8 on 4x B70 (INT4-Main); 161.6 avg / 228.9 peak (IQ2_XXS-Mix)",
         "3_cards": "73.4-75.5 tok/s plain, 114.4 avg / 139.7 peak tok/s, 1,188 tok/s 4K prefill in 23.72 GiB/card pure VRAM on 3x B70 (3xB70-96GB-IQ3S-Flagship, KL 0.01240)",
         "2_cards": "71.5 tok/s plain, 130.0 avg / 190.6 peak tok/s w/ DBlaze-V3, 2,144 tok/s 4K prefill on 2x B70 (IQ2_XXS-Mix; 183.3 peak on IQ2_S-Mix); pure VRAM 22.28 GiB/card on 2x B60",
-        "1_card": "40.6 tok/s plain, 73.7 unseen avg / 117.5 peak tok/s w/ DBlaze-V3 (55.5 avg / 92.8 peak on 16T desktop), 1,236-1,278 tok/s prefill, C=8 136.4 tok/s on 1x B70; 30-38 tok/s on B50 (16 GB); 25-28 tok/s on B580 (12 GB)",
+        "1_card": "40.6 tok/s plain, 75.9 / 73.3 unseen (121.1 pk) q8 & 80.9 / 78.6 unseen (128.6 pk) nvfp4_clean w/ DBlaze-V3, 1,108-1,152 zero-flag 2048-chunk prefill (1,200.4 --hot 310), 1M NIAH 710 PP / 51.1 TG on 1x B70; B50/B580 nvfp4_clean 41.2 / 34.5 tok/s (682.5 / 643.2 PP)",
         "longest_prompt": "1M tokens (NIAH PASS in 27.60 GiB total VRAM on 1x B70 and 26.18 GiB/card on 4x B70)",
         "source": "B-Line v1.5.7 live Intel Arc benchmarks & nxtlvltech/Tencent-Hy4.1-Flash-B-Line model card (NEO 26.44.40734.8, FAULT_DELTA=0)"
       },
@@ -2018,7 +2018,7 @@
           "subfolder": "2xB60-48GB-IQ2XXS-Mix",
           "igpu_ok": true,
           "label": "1x B70 / 2x B60 / B50 (16 GB) / B580 (12 GB) / 64 GB Panther Lake — Universal IQ2_XXS-Mix (45.98 GiB, 86.4% 44-task)",
-          "summary": "Universal high-accuracy pack (38/44 = 86.4%): 73.7 avg / 117.5 peak tok/s & 1M ctx on 1x B70, pure VRAM on 2x B60 / 2x-4x B70, and zero-flag auto-fit on 16 GB B50, 12 GB B580, and 64 GB Panther Lake.",
+          "summary": "Universal high-accuracy pack (38/44 = 86.4%): 75.9 / 73.3 unseen (121.1 pk) q8 & 80.9 / 78.6 unseen (128.6 pk) nvfp4_clean & 1M ctx (710 PP) on 1x B70, pure VRAM on 2x B60 / 2x-4x B70, and zero-flag auto-fit on 16 GB B50 (41.2 tok/s), 12 GB B580 (34.5 tok/s), and 64 GB Panther Lake.",
           "min_vram_per_card_gib": 12,
           "min_igpu_vram_gib": 48,
           "min_vram_per_card_gib_by_tp": {
@@ -2202,7 +2202,7 @@
         "1": 54
       },
       "best_for": "Flagship frontier reasoning, coding, tool calling, 1M-token documents, and AnyRes vision from 1x GPU/laptop to 4x B70",
-      "summary": "Tencent's 42-layer 512-expert MoE + 96-tensor XMX Sparse Indexer + 0-VRAM HY41ENG1 Engram flagship. Runs 100% in VRAM on 2x-4x GPUs (139 avg / 237 peak tok/s on 4x B70) and hits 73.7 unseen avg / 117.5 peak tok/s with 1M context on 1x B70 — plus zero-flag auto-fit on 16 GB B50, 12 GB B580, and 64 GB Panther Lake!",
+      "summary": "Tencent's 42-layer 512-expert MoE + 96-tensor XMX Sparse Indexer + 0-VRAM HY41ENG1 Engram flagship. Runs 100% in VRAM on 2x-4x GPUs (190.3 / 186.0 unseen, 324.7 peak tok/s on 4x B70) and hits 75.9 / 73.3 unseen (121.1 pk) q8 & 80.9 / 78.6 unseen (128.6 pk) nvfp4_clean with 1M context (710 PP) on 1x B70 — plus zero-flag auto-fit on 16 GB B50, 12 GB B580, and 64 GB Panther Lake!",
       "recommended_hardware": "4x B70 (INT4-Main), 3x B70 / 4x B60 (IQ3_S Flagship), 2x B70 (IQ2_S-Mix), or 1x B70 / 2x B60 / 1x B50 (16 GB) / 1x B580 (12 GB) / 64 GB Panther Lake iGPU (IQ2_XXS-Mix)",
       "footprint_summary": "46-81 GB weights (+61.5 GB Engram-FP8 or 33.2 GB Engram-NF4-G32 at 0 GB VRAM); 8.0-28.8 GiB VRAM/card; 16 GiB RAM on 2x-4x GPUs, 24 GiB RAM on 1x B70 (>= 54 GiB combined VRAM+RAM on 1-card setups; 64+ GiB for INT4-Main hybrid)",
       "kv_note": "Hybrid int4-swa8 KV cache (8-bit on 30 sliding-window layers + 4-bit on 12 sparse MLA layers) fits a full 1,048,576-token context window in just 4.63 GiB VRAM!"
