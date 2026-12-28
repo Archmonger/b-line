@@ -895,6 +895,20 @@ class Model {
   MoeCpuStats moe_cpu_stats() const;
   void set_learning(bool on);
   void save_ranking();
+  // ---- small-card (<= 16 GiB, one card) helpers: docs/SMALLCARD.md, smallcard_defaults.hpp ----
+  // (a) Prefill-route hot-expert pre-warming: the prompt's own routing counts, weighted by `scale` (one prompt row
+  // against one decode step: prefill_seed_scale), into the live exchange's candidate scores, so the prompt's hottest
+  // experts promote before decode token 1. Reads the chunk's routing from the cards (one D2H of the segment lists per
+  // layer, at the end of a prompt call: no extra sync inside the layers). No-op unless the exchange is on and some
+  // expert is cold (hot < total): pure-VRAM launches do zero work here.
+  void seed_exchange_from_prefill(double scale);
+  // (b) Latency-adaptive hybrid draft width: the cold-expert share of the last decode step (ms) and the step's own
+  // time (ms), from the step's own timers (no extra sync). 0 = not measured yet.
+  double cold_step_ms() const { return cold_ms_; }
+  double step_ms() const { return step_ms_; }
+  // The hot / total expert counts of the placement (hot < total = hybrid: some experts are read over PCIe).
+  int64_t hot_experts() const { return ls_.hot[0]; }
+  int64_t total_experts() const { return ls_.hot[0] + ls_.cold[0]; }
 
   // ---- calibration (xenithium-bake) ------------------------------------------------------
   // The multi-stream state between two layers of a prefill chunk of m rows (card 0's copy; both cards
@@ -1218,6 +1232,9 @@ class Model {
   };
   void exchange_setup(const ModelOptions &opt, const std::vector<double> *rank);
   void exchange_tick();
+  // The cold-expert share of the last decode step (ms) and the step's own time (ms): the exchange's host time is the
+  // cold path's cost (the copies and the table updates it does between steps), the step's own time is StepTimes.
+  double cold_ms_ = 0.0, step_ms_ = 0.0;
   void exchange_step_stage1();
   void exchange_step_stage2();
   void exchange_quiesce(bool finish_stage1);

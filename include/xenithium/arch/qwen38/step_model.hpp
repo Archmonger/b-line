@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "xenithium/arch/qwen38/smallcard_defaults.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
@@ -115,7 +117,22 @@ class StepModelAdapter final : public core::StepModel {
   int draft_depth(int sequences) const override {
     if (!m_.has_drafter() && !m_.has_dflash()) return 0;
     if (!m_.mtp_drafts(std::max(1, sequences))) {  // the DFlash drafter: up to its block - 1, a segment's rows <= seg_rows_max()
-      const int cap = std::min(depth_, seg_rows_max() - 1);
+      int cap = std::min(depth_, seg_rows_max() - 1);
+      if (m_.hot_experts() < m_.total_experts()) {
+        static const bool adapt = [] {
+          const char *v = std::getenv("XEN_HYBRID_DRAFT_ADAPT");
+          return !v || v[0] == '\0' || std::string_view(v) != "0";
+        }();
+        if (adapt) {
+          HybridDraftInputs hi;
+          hi.hot = m_.hot_experts();
+          hi.total = m_.total_experts();
+          hi.max_width = cap;
+          hi.step_ms = m_.step_ms();
+          hi.cold_ms = m_.cold_step_ms();
+          cap = std::min(cap, hybrid_draft_width(hi));
+        }
+      }
       if (sequences <= 1) return cap;
       return std::max(0, std::min(cap, step_rows_at(sequences) / sequences - 1));
     }

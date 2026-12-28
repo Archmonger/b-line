@@ -5,6 +5,7 @@
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/qwen38/decode_profile.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
+#include "xenithium/arch/qwen38/smallcard_defaults.hpp"
 #include "xenithium/arch/qwen38/tail_guard.hpp"
 
 #include <algorithm>
@@ -3487,6 +3488,40 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
   std::snprintf(b, sizeof b, "on: %zu spare blobs per card, a round every %d decode steps (up to %d per layer, %zu in all)", x_spare_[0].size(),
                 opt.exchange_period, opt.exchange_budget, x_spare_[0].size());
   ls_.exchange = b;
+}
+
+// (a) Prefill-route hot-expert pre-warming (smallcard_defaults.hpp: prefill_route_seed / prefill_seed_scale).
+// Reads the chunk's segment list from card 0 (MoeRowsScratch::seg: [segments][4] = expert, first list position, rows, -)
+// ONCE for the final layer (L - 1), because MoeRowsScratch::seg is a single shared scratch buffer overwritten per layer
+// during prefill. Zero extra sync inside the layers and zero misattribution across layers 0..L-2.
+// No-op unless the exchange is on and some expert is cold (hot < total): pure-VRAM launches do zero work.
+void Model::seed_exchange_from_prefill(double scale) {
+  if (!xpl_ || !experts_ || !learn_ || !(scale > 0.0)) return;
+  const int L = cfg_.layers, E = cfg_.experts, per = experts_->per_card();
+  if (L <= 0 || E <= 0 || per != E) return;  // the exchange needs every expert on every card
+  if (ls_.cold[0] == 0) return;  // pure VRAM: nothing to promote
+  const size_t n = static_cast<size_t>(L) * static_cast<size_t>(E);
+  std::vector<double> counts(n, 0.0);
+  const int seg_cap = k::moe_rows_max_segs(ms_.shape_of(0), opt_.prefill_chunk + 4);
+  if (seg_cap <= 0) return;
+  std::vector<int32_t> seg(static_cast<size_t>(seg_cap) * 4);
+  std::vector<int32_t> seg_n(16);
+  Card &K0 = *cards_[0];
+  if (!K0.pf.moe.seg || !K0.pf.moe.seg_n) return;
+  const int l = L - 1;
+  fab_.compute(0).memcpy(seg_n.data(), K0.pf.moe.seg_n, seg_n.size() * 4).wait();
+  const int ns = std::min(seg_n[0], seg_cap);
+  if (ns <= 0) return;
+  fab_.compute(0).memcpy(seg.data(), K0.pf.moe.seg, static_cast<size_t>(ns) * 4 * 4).wait();
+  for (int s = 0; s < ns; ++s) {
+    const int e = seg[static_cast<size_t>(s) * 4 + 0];
+    const int rows = seg[static_cast<size_t>(s) * 4 + 2];
+    if (e < 0 || e >= E || rows <= 0) continue;
+    counts[static_cast<size_t>(l) * static_cast<size_t>(E) + static_cast<size_t>(e)] += static_cast<double>(rows);
+  }
+  std::vector<double> delta(n, 0.0);
+  prefill_route_seed(counts.data(), n, scale, delta.data());
+  xpl_->add_counts(delta);
 }
 
 void Model::exchange_apply(int c, const XUpd *u, int n) {

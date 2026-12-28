@@ -24,9 +24,11 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xenithium/arch/qwen38/dense_hint.hpp"
+#include "xenithium/arch/qwen38/smallcard_defaults.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -2093,6 +2095,16 @@ void Model::pf_finish() {
   // A chunk flips the HC state indices as one step does (each mixer once), so it advances the step
   // parity by one: recorded step graphs key on the parity and check the indices against it. Relative
   // to the parity now (decode steps may have run between the call's parts).
+  // (a) small-card prefill-route seeding (smallcard_defaults.hpp): the chunk's own routing counts, weighted by
+  // prefill_seed_scale(m), into the live exchange's candidate scores, so the prompt's hottest experts promote before
+  // decode token 1. Strictly guarded: only when the exchange is on and some expert is cold (hot < total), and only
+  // when XEN_EXCHANGE_PREFILL_SEED is not "0". Pure-VRAM launches (hot >= total) do zero work here, and the head has
+  // already waited above, so the per-layer D2H reads add no sync inside the layers.
+  if (hot_experts() < total_experts()) {
+    const char *sv = std::getenv("XEN_EXCHANGE_PREFILL_SEED");
+    if (!sv || sv[0] == '\0' || std::string_view(sv) != "0")
+      seed_exchange_from_prefill(prefill_seed_scale(m));
+  }
   step_parity_ ^= 1;
   const size_t gdn_commits = R.lanes.empty() ? 1 : R.lanes.size();  // each lane commits its rows as a call does
   sq.gdn_par = gp0 ^ static_cast<int>(gdn_commits & 1);

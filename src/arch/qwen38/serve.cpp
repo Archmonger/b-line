@@ -18,6 +18,7 @@
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/smallcard_defaults.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/arch/qwen38/step_vram.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -81,7 +82,78 @@ void check_expert_forms(const serve::Options &o, const Config &c) {
 // the tower loads after the model.
 serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig &cfg) { return serve::vision_plan(o, cfg, o.tp); }
 
-ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
+// ---- small-card (<= 16 GiB, one card) engine-level auto-defaults: docs/SMALLCARD.md, smallcard_defaults.hpp ----------
+// A 12 GB B580 / 10 GB B570 / 16 GB Pro B50 gets the small-card settings even when the server is started directly
+// (xenithium-server) instead of through scripts/b70/serve-smallcard.sh. The decision itself is the pure helper
+// apply_smallcard_defaults(); this is only the I/O around it: the card's VRAM (sysman, one read), the seed file, and
+// the explicit-override bits. Every explicit user setting wins (the *_explicit bits below).
+//
+// The seed ranking the launcher puts in place on a first start (models/hot-rank/qwen4-35b-a3b.xrc, route counts only):
+// looked up beside the model directory's repo root, then beside the executable, so a source checkout and an installed
+// tree both find it. "" = not found (nothing is seeded).
+std::string smallcard_rank_seed(const std::string &model_dir) {
+  constexpr const char *kSeed = "models/hot-rank/qwen4-35b-a3b.xrc";
+  std::vector<std::string> roots;
+  {  // the model's own tree: <root>/models/<name> -> <root>
+    std::string d = model_dir;
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    for (int up = 0; up < 3 && !d.empty(); ++up) {
+      const size_t slash = d.find_last_of('/');
+      d = slash == std::string::npos ? std::string() : d.substr(0, slash);
+      if (!d.empty()) roots.push_back(d);
+    }
+  }
+  roots.push_back(".");  // the working directory (the launchers run from the repo root)
+  for (const std::string &r : roots) {
+    const std::string p = r + "/" + kSeed;
+    if (std::FILE *f = std::fopen(p.c_str(), "rb")) {
+      std::fclose(f);
+      return p;
+    }
+  }
+  return {};
+}
+
+// The card's discrete VRAM in GiB (sysman's total, not the free figure: the class is a property of the card), -1 when
+// unknown. One read, only for tp == 1: two and four cards are never a small card.
+double smallcard_vram_gib(const l0::Loader &loader, const serve::Options &o) {
+  if (o.tp != 1) return -1.0;
+  try {
+    if (static_cast<size_t>(o.card) >= loader.size()) return -1.0;
+    const auto vs = l0::vram_state(loader.info(static_cast<size_t>(o.card)));
+    return vs.ok ? static_cast<double>(vs.size) / 1073741824.0 : -1.0;
+  } catch (...) {
+    return -1.0;
+  }
+}
+
+// The small-card decision for this launch, from the parsed options and the card. `card_vram_gib` <= 0 (unknown, or
+// tp != 1) leaves everything as the user set it. The explicit bits: an option the user named on the command line or in
+// the environment is never overwritten. serve::Options carries no *_explicit bit for these five, so the environment is
+// consulted directly (the same variables the launcher and docs/server-env.md name) and a non-default value counts as
+// explicit.
+SmallCardDecision smallcard_decision(const serve::Options &o, double card_vram_gib) {
+  SmallCardInputs in;
+  in.tp = o.tp;
+  in.card_vram_gib = card_vram_gib;
+  in.prefill_chunk = o.prefill_chunk;
+  in.prefill_chunk_explicit = o.prefill_chunk != 0 || std::getenv("XEN_PREFILL_CHUNK") != nullptr;
+  in.kv_lend = o.kv_lend == "on";
+  in.kv_lend_explicit = o.kv_lend != "on" || std::getenv("XEN_KV_LEND") != nullptr;
+  in.expert_exchange = o.expert_exchange == "on";
+  in.expert_exchange_explicit = o.expert_exchange != "on" || std::getenv("XEN_EXPERT_EXCHANGE") != nullptr;
+  in.moe_cpu = o.moe_cpu;
+  in.moe_cpu_explicit = o.moe_cpu != "off" || std::getenv("XEN_MOE_CPU") != nullptr;
+  in.copy_lookup = o.copy_lookup;
+  in.copy_lookup_explicit = o.copy_lookup != 0 || std::getenv("XEN_COPY_LOOKUP") != nullptr || std::getenv("XEN_MUSE_COPY_LOOKUP") != nullptr;
+  in.hot_rank = o.hot_rank;
+  in.hot_rank_explicit = !o.hot_rank.empty() || std::getenv("XEN_HOT_RANK") != nullptr;
+  in.hot_rank_seed = smallcard_rank_seed(o.model_dir);
+  return apply_smallcard_defaults(in);
+}
+
+// `sc` = the small-card decision for this launch (smallcard_decision; applies == false leaves every option as parsed).
+ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg, const SmallCardDecision &sc = SmallCardDecision{}) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
   Config tc0 = Config::parse(cfg);
@@ -111,6 +183,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
+  if (sc.applies && sc.prefill_chunk > 0) mo.prefill_chunk = sc.prefill_chunk;  // small card: capped to 1,024 rows
   mo.prefill_moe_a8 = prefill_moe_of(o, tc0) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
@@ -129,7 +202,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.decode_moe_wire_i8 = o.tp > 1 && o.decode_moe_wire == "auto" && q4_wire_i8;
   // v1.4.5 Wave-2: Level-Zero BCS 3-stage prefill AllReduce default ON on TP2 when --prefill-wire is auto (XEN_QWEN4_BCS_PREFILL=0 disables).
   mo.prefill_bcs = o.tp == 2 && o.prefill_wire == "auto" && env_default_on("XEN_QWEN4_BCS_PREFILL");
-  mo.copy_lookup = o.copy_lookup != 0;
+  mo.copy_lookup = (sc.applies ? sc.copy_lookup : o.copy_lookup) != 0;
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -137,8 +210,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_cold_stage = o.prefill_cold_stage;
   mo.prefill_fetch = o.prefill_fetch;
   mo.ple_dir = o.ple_dir;  // --ple-dir: the n-gram table from another folder (empty: the model's)
-  mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
-  mo.exchange = o.expert_exchange == "on";
+  mo.kv_lend = (sc.applies ? sc.kv_lend : (o.kv_lend == "on")), mo.kv_lend_keep = o.kv_lend_keep;
+  mo.exchange = sc.applies ? sc.expert_exchange : (o.expert_exchange == "on");
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   {  // --w4-tensors: plan matrices as int4 RTN at load (the model refuses a match without a W4 consumer)
     std::stringstream ss(o.w4_tensors);
@@ -192,8 +265,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
-  mo.rank_file = o.hot_rank;  // read when it exists (the placement), recorded while serving
-  mo.moe_cpu.mode = o.moe_cpu;  // the decode MoE's CPU path for cold experts
+  mo.rank_file = (sc.applies && !sc.hot_rank.empty()) ? sc.hot_rank : o.hot_rank;  // read when it exists (the placement), recorded while serving
+  mo.moe_cpu.mode = (sc.applies && !sc.moe_cpu.empty()) ? sc.moe_cpu : o.moe_cpu;  // the decode MoE's CPU path for cold experts
   mo.moe_cpu.threads = o.moe_cpu_threads;
   mo.moe_cpu.pct = o.moe_cpu_pct;
   mo.moe_cpu.min_rows = o.moe_cpu_min_rows;
@@ -376,7 +449,9 @@ class Backend final : public serve::Backend {
                      (o_.slots - kernels::kSegs16) * per);
       }
     }
-    const ModelOptions mo = model_options(o_, cfg);
+    const SmallCardDecision sc = smallcard_decision(o_, smallcard_vram_gib(*loader_, o_));
+    if (sc.applies && !sc.note.empty()) std::fprintf(stderr, "server: %s\n", sc.note.c_str());
+    const ModelOptions mo = model_options(o_, cfg, sc);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
