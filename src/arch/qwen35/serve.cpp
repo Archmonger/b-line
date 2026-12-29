@@ -553,7 +553,8 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: KV lending %s\n", model_->kv_lend_note().c_str());  // --kv-lend
     // The never-OOM memory governor: XEN_NEVER_OOM=0 turns it off (level stays GREEN, no action, no hook).
     {
-      const util::GovernorEnv ge = util::governor_env_from_environ(serve::vram_total_gib(*loader_, *fab_));
+      util::GovernorEnv ge = util::governor_env_from_environ(serve::vram_total_gib(*loader_, *fab_));
+      util::settle_vram_thresholds(ge, static_cast<int64_t>(serve::vram_free_gib(*loader_, *fab_) * 1073741824.0));
       util::GovernorHooks hooks;
       hooks.on_level_change = [](util::PressureLevel from, util::PressureLevel to) {
         std::fprintf(stderr, "server: never-OOM governor %s -> %s\n", util::to_string(from), util::to_string(to));
