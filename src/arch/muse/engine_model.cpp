@@ -12,6 +12,7 @@
 // partials are summed on the two-card wire (kernels/comm/wire.hpp pair_reduce_rows); attention splits the q / kv heads
 // (16 q + 1 kv head per card), the residual and the norms are replicated on both cards.
 #include "xenithium/arch/muse/engine_model.hpp"
+#include "xenithium/arch/muse/host_exchange.hpp"
 #include "engram_graft/graft_adapter.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/arch/muse/vision.hpp"
@@ -114,6 +115,7 @@ struct EngineModel::Impl {
   // ---- TP4 prefill lane exchange: the o / down all-reduce as quantise -> copy-engine hop -> pair sum -> copy-engine hop -> fused tail,
   // software-pipelined over row lanes so the copies run under the next lane's GEMM (XEN_MUSE_PF_LANES=N, 0 = the in-kernel mailbox).
   int lane_n = 0;
+  bool host_lanes = false;  // TP2 only: wait for D2H on the host, then copy to local VRAM
   bool lanes_ran = false;  // this run() used the lanes: lane_check() before its result is read
   size_t lane_stride_b = 0;
   uint32_t lane_use = 0;
@@ -121,6 +123,7 @@ struct EngineModel::Impl {
   // the flags are cleared. At the start of a call, every card idle.
   uint32_t lane_clear_at = 3800;
   void lane_flags_refresh() {
+    if (host_lanes) return;  // no peer flags on this path
     if (static_cast<int32_t>(lane_use - lane_clear_at) < 0) return;
     for (size_t c = 0; c < lx.size(); ++c) {
       if (lx[c].side) lx[c].side->wait();
@@ -131,6 +134,7 @@ struct EngineModel::Impl {
   }
   struct LaneCard {
     uint8_t *send1 = nullptr, *send2 = nullptr;
+    uint8_t *local_peer = nullptr;
     uint8_t *recv1[2] = {nullptr, nullptr}, *recv2[2] = {nullptr, nullptr};
     uint32_t *flags = nullptr;  // peer-written: [hop 2][par 2][lane 8] x 4 words
     uint32_t *tab = nullptr;    // tab[v * 4 + k] = v
@@ -2206,18 +2210,15 @@ struct EngineModel::Impl {
   }
 
   void lane_init() {
-    // (host-staged: the lanes' flags would be polled in host RAM: the wait timed out there on 4x B60)
-    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0 && !fab.host_staged();
+    const bool eligible = !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0;
     const char *e = std::getenv("XEN_MUSE_PF_LANES");
-    lane_n = (e && *e) ? std::atoi(e) : (lane_elig ? (C == 2 ? 2 : 4) : 0);
-    if (lane_n < 1) { lane_n = 0; return; }
-    if (!lane_elig) {
-      if (e && *e)
-        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN, direct-peer cards)\n");
-      lane_n = 0;
+    lane_n = prefill_lane_count(C, fab.host_staged(), eligible, e);
+    if (!lane_n) {
+      if (e && std::atoi(e) > 0)
+        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2 or direct-peer TP4, column split, int8 wire, QAT oneDNN)\n");
       return;
     }
-    lane_n = std::min(lane_n, 8);
+    host_lanes = fab.host_staged();
     if (C == 4) {
       const char *w = std::getenv("XEN_MUSE_PF_WAVE"); wave_n = w ? std::min(8, std::max(0, std::atoi(w))) : 0;
       const char *k = std::getenv("XEN_MUSE_PF_SKEW"); wave_skew = k ? std::max(1, std::atoi(k)) : 1;
@@ -2238,14 +2239,19 @@ struct EngineModel::Impl {
         L.recv1[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
         if (C == 4) L.recv2[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
       }
-      L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kLaneFlagWords * 4));
-      L.tab = alloc<uint32_t>(c, tab.size());
-      L.pos = alloc<int32_t>(c, 8);
-      sycl::queue &qc = fab.compute(static_cast<size_t>(c));
-      qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
-      qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
+      if (host_lanes) {
+        L.local_peer = alloc<uint8_t>(c, R * B);
+      } else {
+        L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kLaneFlagWords * 4));
+        L.tab = alloc<uint32_t>(c, tab.size());
+        L.pos = alloc<int32_t>(c, 8);
+        sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+        qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
+        qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
+      }
       L.side = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
     }
+    if (host_lanes) std::fprintf(stderr, "muse: TP2 prefill host staging (D2H + local H2D, rows > 32)\n");
     std::fprintf(stderr, "muse: TP%d prefill lane exchange on: %d lanes, blob %zu B/row (XEN_MUSE_PF_LANES=0 disables)\n", C, lane_n, B);
   }
 
@@ -2281,7 +2287,8 @@ struct EngineModel::Impl {
             gemm_lane(c, r0, m);
             sycl::event e1 = kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D, L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr);
             L.ev1[t] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
-            L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
+            if (!host_lanes)
+              L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
             L.have1[t] = true;
           }
       }
@@ -2312,7 +2319,13 @@ struct EngineModel::Impl {
             const LaneTail tl = tail_of(c);
             const uint8_t *own_b = (C == 4 ? L.send2 : L.send1) + static_cast<size_t>(r0) * B;
             const uint8_t *peer_b = (C == 4 ? L.recv2[par] : L.recv1[par]) + static_cast<size_t>(r0) * B;
-            kernels::muse_lane_wait(q, L.flags + lane_flag_off(wait_hop, par, i), val, lane_err(c));
+            if (host_lanes) {
+              auto *local = L.local_peer + static_cast<size_t>(r0) * B;
+              stage_prefill_lane(q, lx[static_cast<size_t>(c ^ 1)].ev1[i], peer_b, local, static_cast<size_t>(m) * B);
+              peer_b = local;
+            } else {
+              kernels::muse_lane_wait(q, L.flags + lane_flag_off(wait_hop, par, i), val, lane_err(c));
+            }
             kernels::muse_lane_post_norm_rmsnorm_qat(
                 q, own_b, peer_b, S.res + static_cast<size_t>(r0) * D, tl.post,
                 tl.next, D, cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
@@ -3039,7 +3052,7 @@ struct EngineModel::Impl {
     }
     for (int l = l_lo; l < (wave_ok ? 0 : l_hi); ++l) {
       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
-      const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
+      const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= (host_lanes ? 33 : 256) && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
           [&] { for (int c = 0; c < C; ++c) { const LayerW &w = cs[static_cast<size_t>(c)].layers[static_cast<size_t>(l)];
                   if (!(w.o4.w && w.o4.corr && !w.o_m.valid() && w.down4.w && w.down4.corr && !w.mlp_down_m.valid())) return false; } return true; }();
       // res holds layer l - 1's output here: one of the drafter's taps (feature layers 1, 13, 25, 37, 49)

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "xenithium/arch/muse/config.hpp"
+#include "xenithium/arch/muse/host_exchange.hpp"
 #include "xenithium/arch/muse/kvqsa_select.hpp"
 #include "xenithium/arch/muse/model.hpp"
 #include "xenithium/arch/muse/weights.hpp"
@@ -276,6 +277,34 @@ void test_kvqsa_multislot_invariants() {
 }
 
 
+void test_prefill_lanes() {
+  using muse::prefill_lane_count;
+  CHECK(prefill_lane_count(2, true, true, nullptr) == 0, "host lanes default off");
+  CHECK(prefill_lane_count(2, true, true, "0") == 0, "explicit off");
+  CHECK(prefill_lane_count(2, true, true, "2") == 2, "host TP2 opt-in");
+  CHECK(prefill_lane_count(2, true, false, "2") == 0, "unsupported wire or weights");
+  CHECK(prefill_lane_count(4, true, true, "4") == 0, "no staged TP4");
+  CHECK(prefill_lane_count(2, false, true, nullptr) == 2, "direct TP2 default");
+  CHECK(prefill_lane_count(4, false, true, "") == 4, "direct TP4 default");
+  CHECK(prefill_lane_count(4, false, true, "16") == 8, "lane limit");
+
+  struct Event {
+    bool done = false;
+    void wait_and_throw() { done = true; }
+  } incoming;
+  struct Queue {
+    Event &sender;
+    void memcpy(void *dst, const void *src, size_t n) {
+      CHECK(sender.done, "sender D2H finishes before the local copy");
+      std::memcpy(dst, src, n);
+    }
+  } q{incoming};
+  const uint8_t src[] = {4, 5, 6, 7};
+  uint8_t dst[4] = {};
+  muse::stage_prefill_lane(q, incoming, src + 1, dst + 1, 2);
+  CHECK(dst[0] == 0 && dst[1] == 5 && dst[2] == 6 && dst[3] == 0, "copy only the current lane");
+}
+
 void test_muse_v152_ux_policies() {
   namespace fs = std::filesystem;
   using namespace xenithium::arch::muse;
@@ -431,6 +460,7 @@ int main() {
   test_tiny_forward();
   test_kvqsa_multislot_invariants();
   test_kvqsa_deterministic_select();
+  test_prefill_lanes();
   test_muse_v152_ux_policies();
   test_real_checkpoint();
   std::printf("muse-host: %d checks, %d failed\n", g_checks, g_failures);
