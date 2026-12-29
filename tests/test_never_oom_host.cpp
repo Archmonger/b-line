@@ -507,6 +507,37 @@ int main() {
           "explicit XEN_NEVER_OOM_RED_VRAM_MIB overrides small-card default cleanly");
   }
 
+  // ---- 17. a server that filled its cards on purpose starts in GREEN -------------------------------------------
+  {
+    const auto none = [](const char *) -> const char * { return nullptr; };
+    // The free VRAM of real servers right after the load: NemoChonk on 2x B70 (1159 MiB), Qwen4 at the graph floor
+    // (0.5 GiB with KV lending, 0.125 GiB without). Each is YELLOW or worse against the fixed thresholds.
+    for (const uint64_t mib : {1159ull, 512ull, 128ull}) {
+      GovernorEnv env = governor_env_from_for_vram(none, 31.9);
+      const uint64_t free = mib * kMiB;
+      check(MemoryGovernor(nullptr, env.thresholds).classify(vram_only(free)) != PressureLevel::green,
+            "fixed thresholds call a freshly loaded, full card pressure");
+      check(settle_vram_thresholds(env, static_cast<int64_t>(free)), "thresholds settle on a full card");
+      MemoryGovernor gov(nullptr, env.thresholds);
+      check(gov.observe(vram_only(free)) == PressureLevel::green, "settled: the loaded server starts in GREEN");
+      check(gov.observe(vram_only(free * 3 / 4)) == PressureLevel::green, "settled: a quarter of the room used stays GREEN");
+      check(gov.observe(vram_only(free * 2 / 5)) == PressureLevel::yellow, "settled: under half of the room is YELLOW");
+      check(gov.observe(vram_only(free / 8)) == PressureLevel::red, "settled: an eighth of the room is RED");
+      for (int i = 0; i < 3; ++i) gov.observe(vram_only(free));
+      check(gov.level() == PressureLevel::green, "settled: back at the loaded state it recovers to GREEN");
+      check(gov.observe(both(free, 3ull * kGiB)) == PressureLevel::orange, "settled: host RAM still votes as before");
+    }
+    GovernorEnv roomy = governor_env_from_for_vram(none, 31.9);
+    check(!settle_vram_thresholds(roomy, 4ll * 1024 * 1024 * 1024) && roomy.thresholds.yellow_vram_bytes == 1536ull * kMiB,
+          "a card with 4 GiB free keeps the default thresholds");
+    check(!settle_vram_thresholds(roomy, -1) && !settle_vram_thresholds(roomy, 0), "free VRAM not reported: unchanged");
+    GovernorEnv set = governor_env_from_for_vram(
+        [](const char *n) -> const char * { return std::string(n) == "XEN_NEVER_OOM_YELLOW_VRAM_MIB" ? "1400" : nullptr; }, 31.9);
+    check(set.vram_explicit && !settle_vram_thresholds(set, 1159ll * 1024 * 1024) &&
+              set.thresholds.yellow_vram_bytes == 1400ull * kMiB,
+          "a VRAM threshold set by hand is kept");
+  }
+
   std::printf("\n%s (%d failure%s)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail, g_fail == 1 ? "" : "s");
   return g_fail == 0 ? 0 : 1;
 }

@@ -358,6 +358,7 @@ GovernorEnv governor_env_from_for_vram(const std::function<const char *(const ch
       continue;
     }
     *f.dst = n * f.scale;
+    if (std::strstr(f.name, "VRAM") != nullptr) out.vram_explicit = true;
   }
   // A non-monotonic set (red > orange, or orange > yellow) is rejected as a whole: the defaults stay.
   if (!(out.thresholds.red_vram_bytes <= out.thresholds.orange_vram_bytes &&
@@ -370,6 +371,17 @@ GovernorEnv governor_env_from_for_vram(const std::function<const char *(const ch
   }
   sanitize_thresholds(out.thresholds);
   return out;
+}
+
+bool settle_vram_thresholds(GovernorEnv &env, int64_t free_bytes) {
+  GovernorThresholds &t = env.thresholds;
+  if (env.vram_explicit || free_bytes <= 0 || t.yellow_vram_bytes == 0) return false;
+  if (static_cast<uint64_t>(free_bytes) > t.yellow_vram_bytes + t.hysteresis_vram_bytes) return false;
+  const double k = 0.5 * static_cast<double>(free_bytes) / static_cast<double>(t.yellow_vram_bytes);
+  for (uint64_t *v : {&t.yellow_vram_bytes, &t.orange_vram_bytes, &t.red_vram_bytes, &t.hysteresis_vram_bytes})
+    *v = static_cast<uint64_t>(static_cast<double>(*v) * k);
+  sanitize_thresholds(t);
+  return true;
 }
 
 GovernorEnv governor_env_from(const std::function<const char *(const char *)> &get) {

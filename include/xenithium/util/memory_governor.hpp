@@ -234,7 +234,15 @@ struct GovernorEnv {
   bool enabled = true;
   GovernorThresholds thresholds{};
   bool warned = false;  // an override was rejected (the caller may log it once)
+  bool vram_explicit = false;  // a VRAM threshold came from the environment: settle_vram_thresholds leaves them alone
 };
+
+// A server that has loaded its weights and sized its KV pool from the card has filled it on purpose: what is still free
+// then is its normal state, not pressure. When that is at or under YELLOW + the recovery margin, the VRAM thresholds
+// (and the margin) shrink by one factor so that YELLOW sits at half of it. Call once, after the load and the warm-up.
+// free_bytes <= 0 (not reported), a card with room to spare and thresholds set by hand change nothing.
+// Returns true when the thresholds changed.
+bool settle_vram_thresholds(GovernorEnv &env, int64_t free_bytes);
 
 GovernorEnv governor_env_from_environ(double card_vram_gib = 0.0);
 // The same, from an explicit name -> value lookup (the tests pass a map instead of touching the process env).
