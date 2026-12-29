@@ -1696,19 +1696,20 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   // XEN_MUSE_ATTN_SPLIT caps it (16: as before).
   static const int full_split = [] { const char *e = std::getenv("XEN_MUSE_ATTN_SPLIT"); return e ? std::clamp(std::atoi(e), 2, kFaSplitHi) : kFaSplitHi; }();
   const bool use_trained = !windowed && trained && trained->pages && trained->counts && trained->masks;
-  if constexpr (KV == QsaKv::i4 && G == 8) {
-    // XEN_MUSE_I4_ATTN=1: the int4 codes stay integers (attn_i4); 32-row blocks for prompt calls, 16 for decode steps and segments.
-    static const bool pipe = [] { const char *e = std::getenv("XEN_MUSE_ATTN_PIPE"); return e && std::string(e) == "1"; }();
-    static const bool i4_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return e && std::string(e) == "1"; }();
+  if constexpr (KV == QsaKv::i4 && (G == 8 || G == 16)) {
+    // XEN_MUSE_I4_ATTN: the int4 codes stay integers (attn_i4); 32-row blocks for TP4 prompt calls, 16 for TP1/TP2 and decode/segments.
+    static const bool pipe = [] { const char *e = std::getenv("XEN_MUSE_ATTN_PIPE"); return !e || std::string(e) != "0"; }();
+    static const bool i4_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return !e || std::string(e) != "0"; }();
     if (i4_on && !use_trained) {
       const int seg = g_fa_dec.seg_m;
-      static const bool win_fast = [] { const char *e = std::getenv("XEN_MUSE_WIN_FAST"); return e && std::string(e) == "1"; }();
+      static const bool win_fast = [] { const char *e = std::getenv("XEN_MUSE_WIN_FAST"); return !e || std::string(e) != "0"; }();
       const int row_span = seg > 0 ? seg : (m < 16 ? m : 16), win_groups = (seg > 0 ? m / seg : (m + 15) / 16) * s.hkv() * G * (row_span > 8 ? 2 : 1);
-      // one wave only (a core has 32 threads at 256 GRF), one core left over
+      // one wave only (a core has 32 threads at 256 GRF); leave one core over when ahead runs
+      const int pad = ahead ? 1 : 0;
       if (win_fast && windowed && s.window > 0 && c.ring_pages > 0 && s.window + row_span + 30 <= 16 * (32 * 4 + 4)) {
         const int cores = rt::launch_profile(q.get_device()).xe_cores;
-        if (win_groups < cores) return attn_i4_win<G, 32>(q, s, m, c, pos_word, qb, attn, ahead);
-        if (win_groups < 2 * cores) return attn_i4_win<G, 16>(q, s, m, c, pos_word, qb, attn, ahead);
+        if (win_groups + pad <= cores) return attn_i4_win<G, 32>(q, s, m, c, pos_word, qb, attn, ahead);
+        if (win_groups + pad <= 2 * cores) return attn_i4_win<G, 16>(q, s, m, c, pos_word, qb, attn, ahead);
       }
       auto run = [&]<int QB2>() {
         const FaTail t = windowed && !loc_split ? FaTail{}
@@ -1719,7 +1720,8 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         if (t.tail) e = attn_fa_merge<G, QB2, 128>(q, s, m, pos_word, nullptr, 0, attn, t);
         return e;
       };
-      return seg <= 0 && m > 32 ? run.template operator()<32>() : run.template operator()<16>();
+      if constexpr (G == 8) return seg <= 0 && m > 32 ? run.template operator()<32>() : run.template operator()<16>();
+      else return run.template operator()<16>();
     }
   }
   constexpr int QB = 16;
