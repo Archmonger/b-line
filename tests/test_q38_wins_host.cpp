@@ -112,11 +112,13 @@ int run_start_server_dry(const std::string &script, const std::vector<std::pair<
   const pid_t pid = ::fork();
   if (pid < 0) return -1;
   if (pid == 0) {
-    // Clean environment for deterministic validation
+    // Clean environment for deterministic validation; pin _bline_auto_tp's inputs so the
+    // dry run never reads host /sys or an inherited affinity mask.
     for (const char *kname : {"XEN_DECODE_WIRE", "XEN_DECODE_MOE_WIRE", "XEN_MOE_WIRE_BF16", "XEN_DFLASH_WIRE_BF16",
                               "XEN_DEC_OWNER_MIN_ROWS", "XEN_DEC_SKIP_FINAL_RES_SHARE", "XEN_Q38_DRAFTER_INT4",
-                              "XEN_HC_PAIR_NORM", "XEN_P2P_MODE", "XEN_MODEL_ENV"})
+                              "XEN_HC_PAIR_NORM", "XEN_P2P_MODE", "XEN_MODEL_ENV", "ZE_AFFINITY_MASK"})
       unsetenv(kname);
+    setenv("BLINE_SYSFS", "/nonexistent-q38-wins-sysfs", 1);
     setenv("SERVE_DRY_RUN", "1", 1);
     setenv("XEN_MODEL_ENV", "/nonexistent-q38-wins-test.env", 1);
     for (const auto &[kname, kval] : env_kv) setenv(kname.c_str(), kval.c_str(), 1);
