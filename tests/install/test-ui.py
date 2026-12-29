@@ -1679,9 +1679,10 @@ def sec_auditor(work):
     all_src = html + "\n" + all_js
 
     # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched),
-    # plus strictly the four official static anchor links in index.html (never scripts, styles, images, or fetch()).
+    # plus strictly the five official static anchor links in index.html (never scripts, styles, images, or fetch()).
     svg_ns = 'var SVG_NS = "http://www.w3.org/2000/svg";'
     allowed_urls = (
+        "https://nxtlvl.studio",
         "https://github.com/nxtlvlyt/b-line",
         "https://huggingface.co/nxtlvltech",
         "https://x.com/nxtlvltech",
@@ -1691,7 +1692,7 @@ def sec_auditor(work):
     html_no_links = html
     for _u in allowed_urls:
         html_no_links = html_no_links.replace('href="%s"' % _u, 'href=""')
-    check(S, "no unexpected external URLs (http/https) across index.html + JS assets; only SVG namespace + 4 official anchor links",
+    check(S, "no unexpected external URLs (http/https) across index.html + JS assets; only SVG namespace + 5 official anchor links",
           not re.search(r"https?://", js_no_svg) and not re.search(r"https?://", html_no_links)
           and all_src.count("http://www.w3.org/2000/svg") == 1)
     # Strip comments before checking tags

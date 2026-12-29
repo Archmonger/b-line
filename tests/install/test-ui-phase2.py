@@ -354,15 +354,22 @@ def main():
 
     footer_m = re.search(r'<footer class="app-footer">.*?</footer>', html, re.S)
     footer_html = footer_m.group(0) if footer_m else ""
+    header_m = re.search(r'<header class="app-header">.*?</header>', html, re.S)
+    header_html = header_m.group(0) if header_m else ""
     official = (
+        "https://nxtlvl.studio",
         "https://github.com/nxtlvlyt/b-line",
         "https://huggingface.co/nxtlvltech",
         "https://x.com/nxtlvltech",
         "https://github.com/sponsors/nxtlvlyt",
     )
-    check("footer includes all 4 official links with target=_blank rel=noopener noreferrer",
+    check("footer includes all 5 official links with target=_blank rel=noopener noreferrer",
           all(f'href="{u}" target="_blank" rel="noopener noreferrer"' in footer_html for u in official),
           footer_html)
+    brand_official = official[:4]
+    check("header brand strip shows official handles for screenshots (nxtlvl.studio, GitHub, HF, X)",
+          all(f'href="{u}" target="_blank" rel="noopener noreferrer"' in header_html for u in brand_official),
+          header_html)
     chat_m = re.search(r'<section id="panel-chat".*?</section>', html, re.S)
     chat_html = chat_m.group(0) if chat_m else ""
     check("Chat panel stays completely free of promo/external links",

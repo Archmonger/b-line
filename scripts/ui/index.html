@@ -152,6 +152,16 @@ body {
   border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   border-radius: 999px; padding: 2px 8px; white-space: nowrap;
 }
+.brand-links {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-size: 11px; font-family: var(--mono); color: var(--dim);
+  padding-left: 8px; margin-left: 2px; border-left: 1px solid var(--line);
+  min-width: 0;
+}
+.brand-links a {
+  color: var(--dim); text-decoration: none; white-space: nowrap;
+}
+.brand-links a:hover { color: var(--accent); text-decoration: underline; }
 .header-right {
   margin-left: auto;
   display: flex;
@@ -1056,13 +1066,13 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 /* ---- footer ---- */
 .app-footer {
   padding: 13px 16px 18px; text-align: center; font-size: 12px;
-  color: var(--faint); border-top: 1px solid var(--line-soft);
+  color: var(--dim); border-top: 1px solid var(--line-soft);
   display: flex; flex-direction: column; align-items: center; gap: 6px;
 }
 .footer-links { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
 .footer-links a { color: var(--dim); text-decoration: none; font-weight: 550; }
 .footer-links a:hover { color: var(--accent); text-decoration: underline; }
-.footer-sep { color: var(--faint); user-select: none; }
+.footer-sep { color: var(--dim); opacity: 0.85; user-select: none; }
 
 /* ---- responsive ---- */
 @media (max-width: 1180px) {
@@ -1089,7 +1099,8 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 @media (max-width: 768px) {
   :root { --pad: 12px; --gap: 10px; --tap: 44px; }
   .app-header { padding: 8px 12px; gap: 8px; }
-  .brand { width: 100%; justify-content: flex-start; }
+  .brand { width: 100%; justify-content: flex-start; flex-wrap: wrap; }
+  .brand-links { width: 100%; padding-left: 0; margin-left: 0; border-left: 0; padding-top: 2px; gap: 5px; font-size: 10.5px; }
   .header-right { margin-left: 0; width: 100%; justify-content: flex-start; gap: 6px; }
   .model-pill { max-width: 100%; flex: 1 1 auto; }
   .model-pill-name { max-width: 140px; }
@@ -1405,6 +1416,15 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offs
     </span>
     <span class="brand-name">B-Line</span>
     <span class="brand-sub">Ops Console</span>
+    <nav class="brand-links" aria-label="B-Line official links">
+      <a href="https://nxtlvl.studio" target="_blank" rel="noopener noreferrer">nxtlvl.studio</a>
+      <span class="footer-sep" aria-hidden="true">&middot;</span>
+      <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">github.com/nxtlvlyt/b-line</a>
+      <span class="footer-sep" aria-hidden="true">&middot;</span>
+      <a href="https://huggingface.co/nxtlvltech" target="_blank" rel="noopener noreferrer">hf.co/nxtlvltech</a>
+      <span class="footer-sep" aria-hidden="true">&middot;</span>
+      <a href="https://x.com/nxtlvltech" target="_blank" rel="noopener noreferrer">@nxtlvltech</a>
+    </nav>
   </div>
   <div class="header-right">
     <span class="status-pill" id="health-wrap" role="status" aria-live="polite">
@@ -1968,11 +1988,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offs
 </main>
 
 <footer class="app-footer">
-  <div>B-Line, built on Niluthon's Xenithium &middot; Local only &middot; No telemetry</div>
+  <div>NxTLvL Studio &middot; B-Line, built on Niluthon's Xenithium &middot; Local only &middot; No telemetry</div>
   <nav class="footer-links" aria-label="B-Line links">
-    <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">GitHub</a>
+    <a href="https://nxtlvl.studio" target="_blank" rel="noopener noreferrer">nxtlvl.studio</a>
     <span class="footer-sep" aria-hidden="true">&middot;</span>
-    <a href="https://huggingface.co/nxtlvltech" target="_blank" rel="noopener noreferrer">Hugging Face</a>
+    <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">github.com/nxtlvlyt/b-line</a>
+    <span class="footer-sep" aria-hidden="true">&middot;</span>
+    <a href="https://huggingface.co/nxtlvltech" target="_blank" rel="noopener noreferrer">hf.co/nxtlvltech</a>
     <span class="footer-sep" aria-hidden="true">&middot;</span>
     <a href="https://x.com/nxtlvltech" target="_blank" rel="noopener noreferrer">X (@nxtlvltech)</a>
     <span class="footer-sep" aria-hidden="true">&middot;</span>
