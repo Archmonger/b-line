@@ -101,7 +101,7 @@ Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64
 Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mode only when >= 96 GiB free per copy
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
-MODEL_KIND=qwen4 MODEL_SET=0 BITS_SET=0
+MODEL_KIND=qwen4 MODEL_SET=0 BITS_SET=0 WIZARD=0 HF_REPO= GENERIC_HF=0 HF_FAMILY= HF_ARCH=
 SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0 NO_UI=0
 CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT= UI_ON=0 UI_FRONT=0
 IDLE_UNLOAD_S= WAKE_TIMEOUT= LAZY_START=0
@@ -115,6 +115,9 @@ usage() { sed -n '5,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<'EOF'
 Flags:
   --wizard              launch the First-Launch Setup Interview Wizard (scripts/bline-setup.py; accepts --dry-run, --yes, --model, --models-dir, --answers, --json)
   --model qwen4|qwen38  which model to install: qwen4 (Qwen4-35B-A3B, default) or qwen38 (Qwen3.8-Flash-Next, 4-card preset)
+  --hf-repo ORG/NAME    auto-detect any compatible Hugging Face repo via scripts/hf_autodetect.py (Qwen4, Qwen3.8, Muse);
+                        known B-Line/Intel checkpoints use this installer's pinned pipeline, other repos get a generic
+                        download + launch plan; unsupported architectures stop with a plain message
   --dry-run             print every action, change nothing (reads the machine only)
   --yes                 answer yes to downloads and disk questions (it never covers sudo; see --sudo)
   --sudo                allow the steps that need root (apt for oneAPI, card clocks) without asking each time
@@ -187,6 +190,7 @@ unset _arg
 while [ $# -gt 0 ]; do
   case $1 in
     --model) MODEL_KIND=${2:?--model qwen4|qwen38}; MODEL_SET=1; shift ;;
+    --hf-repo) HF_REPO=${2:?--hf-repo ORG/NAME}; shift ;;
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;; --build-from-source) BUILD_FROM_SOURCE=1 ;;
     --downloader) DOWNLOADER=${2:?--downloader hf|native}; shift; case $DOWNLOADER in hf|native) ;; *) echo "install.sh: --downloader takes hf or native" >&2; exit 2 ;; esac ;;
     --import-dir) IMPORT_DIRS+=("$(realpath -m "${2:?--import-dir DIR}")"); shift ;;
@@ -220,6 +224,294 @@ case $MODEL_KIND in qwen4|qwen38) ;; *) echo "install.sh: --model must be qwen4 
 [[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
 case $LOW_RAM_REQ in auto|on|off) ;; *) echo "install.sh: --low-ram must be auto, on or off" >&2; exit 2 ;; esac
 case $P2P_REQ in auto|peer|host|topo) ;; *) echo "install.sh: --p2p must be auto, peer, host or topo" >&2; exit 2 ;; esac
+
+# ---- Hugging Face repo auto-detection (--hf-repo / --wizard) -------------------------------------------------------
+# scripts/hf_autodetect.py reads the repo's config.json and shard sizes only (no weights) and emits JSON launch defaults.
+# BLINE_HF_AUTODETECT is for the tests only; defaults to the repo's script.
+HF_AUTODETECT=${BLINE_HF_AUTODETECT:-$REPO/scripts/hf_autodetect.py}
+MODEL_KIND_FROM_FLAG=$MODEL_KIND
+hf_supported= hf_family= hf_arch= hf_error= hf_fit= hf_engine= hf_slots= hf_context= hf_kv= hf_vision= hf_drafter= hf_vram= hf_ram= hf_tp= hf_command= HF_PIPELINE= HF_CARD_KEYS= HF_NO_CARDS=0
+
+hf_card_keys() {  # card list for scripts/hf_autodetect.py from $SYSFS (b580/b60/b65/b70 only)
+  local d dev k out=()
+  for d in "$SYSFS"/bus/pci/devices/*/device; do
+    [ -r "$d" ] || continue
+    dev=$(cat "$d" 2>/dev/null) || continue
+    dev=${dev#0x}; dev=${dev,,}
+    case $dev in
+      e223) k=b70 ;; e222) k=b65 ;; e211) k=b60 ;; e20b|e20c) k=b580 ;; *) continue ;;
+    esac
+    [ "${#out[@]}" -lt 16 ] && out+=("$k")
+  done
+  if [ "${#out[@]}" = 0 ]; then HF_NO_CARDS=1; HF_CARD_KEYS=; else HF_CARD_KEYS=$(IFS=,; printf '%s' "${out[*]}"); fi
+}
+
+validate_hf_repo() {
+  local r=$1
+  [[ $r =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
+    echo "install.sh: --hf-repo takes a Hugging Face repo id like org/name (got '$r')" >&2; exit 2
+  }
+  case $r in *..*|./*|*/.*) echo "install.sh: --hf-repo '$r' is not a safe Hugging Face repo id" >&2; exit 2 ;; esac
+}
+
+_hf_extract_err() {  # _hf_extract_err FILE : best-effort error text from a detector JSON file
+  python3 -I - "$1" 2>/dev/null <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+def one(v):
+    if isinstance(v, dict):
+        for k in ("message", "error", "reason", "detail", "summary", "text"):
+            if isinstance(v.get(k), (str, int, float)) and str(v.get(k)).strip():
+                return " ".join(str(v[k]).split())
+        return ""
+    if isinstance(v, list):
+        return "; ".join(" ".join(str(x).split()) for x in v if x)
+    return " ".join(str(v).split()) if v is not None else ""
+if isinstance(d, dict):
+    print(one(d.get("error") or d.get("message") or d.get("unsupported_reason") or d.get("fit") or d.get("status")))
+PY
+}
+
+run_hf_autodetect() {
+  local tmp_json tmp_parsed tmp_err rc msg jmsg
+  validate_hf_repo "$HF_REPO"
+  if [ ! -f "$HF_AUTODETECT" ]; then
+    echo "install.sh: $HF_AUTODETECT is missing; cannot auto-detect $HF_REPO (restore scripts/hf_autodetect.py, or use --model qwen4|qwen38)" >&2
+    exit 1
+  fi
+  tmp_json=$(mktemp) || exit 1
+  tmp_parsed=$(mktemp) || { rm -f "$tmp_json"; exit 1; }
+  tmp_err=$(mktemp) || { rm -f "$tmp_json" "$tmp_parsed"; exit 1; }
+  hf_card_keys
+  local hf_args=(--repo "$HF_REPO")
+  [ -z "$HF_CARD_KEYS" ] || hf_args+=(--cards "$HF_CARD_KEYS")
+  [ -z "${BLINE_FAKE_RAM_GB:-}" ] || hf_args+=(--ram-gib "$BLINE_FAKE_RAM_GB")
+  rc=0
+  python3 -I "$HF_AUTODETECT" "${hf_args[@]}" >"$tmp_json" 2>"$tmp_err" || rc=$?
+  python3 -I - "$tmp_json" >"$tmp_parsed" <<'PY'
+import json, sys
+def one(v):
+    if isinstance(v, dict):
+        for k in ("message", "summary", "reason", "text", "detail"):
+            if isinstance(v.get(k), (str, int, float)) and str(v.get(k)).strip():
+                return " ".join(str(v[k]).split())
+        parts = []
+        if v.get("status"):
+            parts.append(str(v["status"]))
+        for k in ("reasons", "notes"):
+            if isinstance(v.get(k), list) and v[k]:
+                parts.append("; ".join(str(x) for x in v[k]))
+        return " ".join(" ".join(str(p).split()) for p in parts if p)
+    if isinstance(v, list):
+        return "; ".join(" ".join(str(x).split()) for x in v if x)
+    return " ".join(str(v).split()) if v is not None else ""
+def clean(v):
+    return one(v).replace("\x1f", " ").replace("\n", " ").strip()
+def family_norm(fam, arch):
+    f = clean(fam).lower()
+    a = clean(arch).lower().replace("-", "_").replace(".", "")
+    if "qwen3.8" in f or "qwen38" in f:
+        return "qwen38"
+    if "qwen4" in f:
+        return "qwen4"
+    if "muse" in f:
+        return "muse"
+    if "qwen38" in a or "qwen4exp" in a or "qwen3_8" in a or "qwen3.8" in clean(arch).lower():
+        return "qwen38"
+    if "qwen4" in a:
+        return "qwen4"
+    if "muse" in a:
+        return "muse"
+    return f or "unknown"
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as e:
+    fields = ["0", "unknown", "", "invalid JSON from hf_autodetect.py: %s" % one(e), "", "", "", "", "", "", "", "", "", "", ""]
+    print("\x1f".join(clean(x) for x in fields))
+    raise SystemExit(0)
+if not isinstance(d, dict):
+    fields = ["0", "unknown", "", "hf_autodetect.py did not return a JSON object", "", "", "", "", "", "", "", "", "", "", ""]
+    print("\x1f".join(clean(x) for x in fields))
+    raise SystemExit(0)
+containers = [d]
+for k in ("detected", "model", "specs", "analysis", "result", "summary", "details", "probe", "metadata"):
+    if isinstance(d.get(k), dict):
+        containers.append(d[k])
+def pick(*keys):
+    for c in containers:
+        for k in keys:
+            if k in c and c[k] not in (None, "", [], {}):
+                return c[k]
+    return None
+family_raw = pick("family", "model_family", "family_id", "detected_family", "model_family_id")
+arch_raw = pick("arch", "architecture", "model_type", "arch_name", "architecture_name")
+supported = pick("supported", "is_supported", "ok")
+status = clean(pick("status", "state")).lower()
+err = pick("error", "unsupported_reason", "reason", "message", "detail")
+fit = d.get("fit") if isinstance(d.get("fit"), dict) else pick("fit", "compatibility", "memory_fit")
+reason_text = clean(pick("reason"))
+warnings_raw = pick("warnings")
+warnings_list = [clean(w) for w in warnings_raw if clean(w)] if isinstance(warnings_raw, list) else []
+fits_val = pick("fits")
+req = pick("requirements")
+fit_parts = []
+if isinstance(fit, dict) or fit is not None:
+    fit_msg = clean(fit)
+else:
+    fit_msg = clean(pick("fit_message", "plain_english", "summary_message", "recommendation", "assessment"))
+if reason_text:
+    fit_parts.append(reason_text)
+for w in warnings_list:
+    if w and w not in fit_parts:
+        fit_parts.append(w)
+if isinstance(req, dict):
+    vram_req = req.get("vram_gib_per_card")
+    ram_req = req.get("host_ram_gib_per_copy") or req.get("host_ram_gib")
+    cpc_req = req.get("cards_per_copy")
+    bits = []
+    if vram_req is not None:
+        bits.append("%s GB VRAM/card" % vram_req)
+    if ram_req is not None:
+        bits.append("%s GiB host RAM/copy" % ram_req)
+    if cpc_req is not None:
+        bits.append("%s card(s)/copy" % cpc_req)
+    if bits:
+        fit_parts.append("needs " + ", ".join(bits))
+if not fit_msg and fit_parts:
+    fit_msg = "; ".join(fit_parts)
+if fit_msg and isinstance(fits_val, bool) and not reason_text:
+    fit_msg = ("fits: " if fits_val else "does not fit: ") + fit_msg
+launch = d.get("launch") if isinstance(d.get("launch"), dict) else None
+if launch is None:
+    for k in ("launch_defaults", "defaults", "start", "serve", "run"):
+        if isinstance(d.get(k), dict):
+            launch = d[k]
+            break
+def lget(*keys):
+    if isinstance(launch, dict):
+        for k in keys:
+            if k in launch and launch[k] not in (None, "", [], {}):
+                return launch[k]
+    return pick(*keys)
+if launch is None:
+    launch = {k: lget(k) for k in ("engine_binary", "engine", "slots", "context", "kv_dtype", "kv", "tp", "cards_per_copy", "vision", "drafter", "command", "cmd")}
+family = family_norm(family_raw, arch_raw)
+if supported is None:
+    supported = not (bool(err) or status in ("unsupported", "error", "failed", "fail"))
+if isinstance(supported, str):
+    supported = supported.strip().lower() in ("1", "true", "yes", "ok", "supported")
+engine = lget("engine_binary", "engine", "binary", "bin", "executable")
+slots = lget("slots")
+context = lget("context", "ctx", "max_context")
+kv = lget("kv_dtype", "kv", "kv_type")
+tp = lget("tp", "tensor_parallel", "cards_per_copy")
+vision = lget("vision", "vision_enabled")
+drafter = lget("drafter", "drafter_enabled", "draft")
+command = lget("command", "cmd")
+model_obj = d.get("model") if isinstance(d.get("model"), dict) else {}
+if vision is None and isinstance(model_obj.get("vision"), dict):
+    v = model_obj["vision"]
+    vision = ("available" if v.get("available") else "not available") + ((", %s" % v.get("note")) if v.get("note") else "")
+if drafter is None and isinstance(model_obj.get("drafter"), dict):
+    dr = model_obj["drafter"]
+    drafter = dr.get("recommended_repo") or (dr.get("format") or "none")
+if isinstance(drafter, dict):
+    drafter = drafter.get("recommended_repo") or drafter.get("format") or "enabled"
+req_vram = pick("required_vram_gb", "required_vram_gib", "vram_gb", "vram_gib", "min_vram_gb", "min_vram_gib", "vram_required_gb")
+req_ram = pick("required_ram_gb", "required_ram_gib", "ram_gb", "ram_gib", "min_ram_gb", "min_ram_gib", "ram_required_gb")
+if isinstance(req, dict):
+    if req_vram is None:
+        req_vram = req.get("vram_gib_per_card")
+    if req_ram is None:
+        req_ram = req.get("host_ram_gib_per_copy") or req.get("host_ram_gib")
+if isinstance(fit, dict):
+    if req_vram is None:
+        req_vram = fit.get("required_vram_gb") or fit.get("vram_gb") or fit.get("vram_gib")
+    if req_ram is None:
+        req_ram = fit.get("required_ram_gb") or fit.get("ram_gb") or fit.get("ram_gib")
+supported_flag = "1" if supported and family in ("qwen4", "qwen38", "muse") else "0"
+err_text = clean(err) if err else ""
+if supported_flag == "0" and not err_text:
+    err_text = fit_msg or ("architecture '%s' (family '%s') is not supported by this installer" % (clean(arch_raw) or "unknown", clean(family_raw) or family))
+fields = [supported_flag, family, clean(arch_raw), err_text, fit_msg, clean(engine), clean(slots), clean(context),
+          clean(kv), clean(tp), clean(vision), clean(drafter), clean(req_vram), clean(req_ram), clean(command)]
+print("\x1f".join(fields))
+PY
+  if ! IFS=$'\x1f' read -r hf_supported hf_family hf_arch hf_error hf_fit hf_engine hf_slots hf_context hf_kv hf_tp hf_vision hf_drafter hf_vram hf_ram hf_command <"$tmp_parsed"; then
+    rm -f "$tmp_json" "$tmp_parsed" "$tmp_err"
+    echo "install.sh: hf_autodetect.py returned no usable output for $HF_REPO" >&2
+    exit 1
+  fi
+  rm -f "$tmp_json" "$tmp_parsed" "$tmp_err"
+  HF_FAMILY=$hf_family
+  HF_ARCH=$hf_arch
+  if [ "$hf_supported" != 1 ]; then
+    case $hf_error in
+      metadata\ fetch\ failed*|cannot\ read*|invalid\ JSON*|could\ not*|HTTP\ *)
+        echo "install.sh: hf_autodetect.py could not read $HF_REPO: ${hf_error:-exit $rc}" >&2
+        exit 1 ;;
+    esac
+    echo "install.sh: unsupported Hugging Face repo '$HF_REPO'${hf_arch:+ (architecture $hf_arch)}: ${hf_error:-architecture not supported by this installer}. Supported families: qwen4, qwen38, muse." >&2
+    exit 2
+  fi
+  if [ "$hf_family" != qwen4 ] && [ "$hf_family" != qwen38 ] && [ "$hf_family" != muse ]; then
+    echo "install.sh: unsupported architecture '${hf_arch:-unknown}' in '$HF_REPO' (family '${hf_family:-unknown}'); supported families: qwen4, qwen38, muse" >&2
+    exit 2
+  fi
+}
+
+apply_hf_detection() {
+  run_hf_autodetect
+  case $hf_family in
+    qwen4|qwen38)
+      if [ "$HF_REPO" = "$BAKED_REPO" ] || [ "$HF_REPO" = "$BAKED8_REPO" ] || [ "$HF_REPO" = "$QWEN_REPO" ] || [ "$HF_REPO" = "$Q38_REPO" ]; then
+        if [ "$hf_family" = qwen4 ]; then MODEL_KIND=qwen4; else MODEL_KIND=qwen38; fi
+        [ "$HF_REPO" != "$QWEN_REPO" ] || FROM_SOURCE=1
+        [ "$HF_REPO" != "$BAKED8_REPO" ] || BITS=8
+        HF_PIPELINE=pinned
+      else
+        if [ "$hf_family" = qwen4 ]; then MODEL_KIND=qwen4; else MODEL_KIND=qwen38; fi
+        GENERIC_HF=1
+        HF_PIPELINE=generic
+      fi ;;
+    muse) MODEL_KIND=muse; GENERIC_HF=1; HF_PIPELINE=generic ;;
+    *) echo "install.sh: unsupported architecture '${hf_arch:-unknown}' in '$HF_REPO' (family '${hf_family:-unknown}'); supported families: qwen4, qwen38, muse" >&2; exit 2 ;;
+  esac
+  if [ "$MODEL_SET" = 1 ] && [ "$MODEL_KIND" != "$MODEL_KIND_FROM_FLAG" ]; then
+    echo "install.sh: --model $MODEL_KIND_FROM_FLAG conflicts with --hf-repo $HF_REPO (auto-detected $MODEL_KIND)" >&2
+    exit 2
+  fi
+}
+
+wizard_menu() {
+  local ans
+  if [ ! -t 0 ]; then
+    echo "install.sh: --wizard needs a terminal to ask on; pass --hf-repo ORG/NAME or --model qwen4|qwen38 instead" >&2
+    exit 2
+  fi
+  printf '%s\n' "B-Line installer wizard" \
+    "  1) Qwen4-35B-A3B (B-Line pre-baked 4-bit, the default)" \
+    "  2) Qwen3.8-Flash-Next (Intel AutoRound int4)" \
+    "  3) Paste any Hugging Face repo id (org/name): Qwen4, Qwen3.8, Muse, ... (auto-detected)"
+  read -r -p "Choose 1, 2 or 3 [1], or paste org/name: " ans || ans=
+  case $ans in
+    ""|1) MODEL_KIND=qwen4 ;;
+    2) MODEL_KIND=qwen38 ;;
+    3) read -r -p "Hugging Face repo id (org/name): " HF_REPO || HF_REPO=
+       [ -n "$HF_REPO" ] || { echo "install.sh: no repo id entered" >&2; exit 2; }
+       apply_hf_detection ;;
+    */*) HF_REPO=$ans; apply_hf_detection ;;
+    *) echo "install.sh: wizard choice '$ans' is not 1, 2, 3 or an org/name repo id" >&2; exit 2 ;;
+  esac
+}
+
+if [ "$WIZARD" = 1 ]; then wizard_menu; fi
+if [ -n "$HF_REPO" ]; then apply_hf_detection; fi
+# --model muse is not a user flag: muse comes only from --hf-repo / --wizard detection
+case $MODEL_KIND in qwen4|qwen38) ;; muse) [ "$GENERIC_HF" = 1 ] || { echo "install.sh: --model must be qwen4 or qwen38" >&2; exit 2; } ;; *) echo "install.sh: --model must be qwen4 or qwen38" >&2; exit 2 ;; esac
 # What the model choice decides (paths, served name, the 8-bit download); run again when step 1's model choice changes it.
 derive_model_vars() {
   if [ "$MODEL_KIND" = qwen38 ]; then
@@ -243,7 +535,14 @@ derive_model_vars() {
   fi
   SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT"); Q38_DRAFT_OUT=$(realpath -m "$Q38_DRAFT_OUT")
 }
-derive_model_vars
+if [ "$MODEL_KIND" = muse ]; then
+  SRC_DIR=$(realpath -m "${MODELS_ROOT:-$HOME/models}")
+  MODEL_OUT=$(realpath -m "${MODELS_ROOT:-$HOME/models}/${HF_REPO##*/}")
+  Q38_DRAFT_OUT=$(realpath -m "${MODELS_ROOT:-$HOME/models}")
+  SERVED_NAME=muse
+else
+  derive_model_vars
+fi
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$UI_PORT" ] || { [[ $UI_PORT =~ ^[0-9]+$ ]] && [ "$UI_PORT" -ge 1024 ] && [ "$UI_PORT" -le 65000 ] || { echo "install.sh: --ui-port must be 1024-65000" >&2; exit 2; }; }
 [ -z "$IDLE_UNLOAD_S" ] || { [[ $IDLE_UNLOAD_S =~ ^[0-9]+$ ]] || { echo "install.sh: --idle-unload-s must be a non-negative integer (seconds)" >&2; exit 2; }; }
@@ -325,6 +624,53 @@ confirm_sudo() {  # confirm_sudo "why" ; 0 = allowed
   info "needs root (sudo): $1. No terminal to ask on: run again with --sudo, or do it yourself and run this again."; return 1
 }
 
+# ---- auto-detected Hugging Face repo summary and generic flow -----------------------------------------------------
+if [ -n "$HF_REPO" ]; then
+  info "auto-detected $HF_REPO: family $hf_family, architecture ${hf_arch:-unknown}$([ -z "$hf_fit" ] || echo "; $hf_fit")"
+  [ "$HF_NO_CARDS" = 0 ] || warn "no supported Intel Arc B580/B60/B65/B70 card found in $SYSFS; the fit above assumes one Arc Pro B70 (32 GB)"
+fi
+generic_hf_flow() {
+  local root local_name dest launch_cmd
+  root=${MODELS_ROOT:-$HOME/models}
+  local_name=${HF_REPO##*/}
+  dest=$(realpath -m "$root/$local_name")
+  if [ -n "$hf_command" ]; then
+    launch_cmd=${hf_command//\{model\}/$dest}
+  else
+    launch_cmd="${hf_engine:-bline-server} --model $dest"
+    [ -z "$hf_tp" ] || launch_cmd="$launch_cmd --tp $hf_tp"
+    [ -z "$hf_slots" ] || launch_cmd="$launch_cmd --slots $hf_slots"
+    [ -z "$hf_context" ] || launch_cmd="$launch_cmd --context $hf_context"
+    [ -z "$hf_kv" ] || launch_cmd="$launch_cmd --kv $hf_kv"
+  fi
+  say ""
+  say "${B}Auto-detected Hugging Face repo${Z}"
+  ok "detected: $HF_REPO -> family $hf_family${hf_arch:+, architecture $hf_arch}"
+  [ -z "$hf_fit" ] || info "fit: $hf_fit"
+  [ -z "$hf_vram" ] || info "VRAM needed: $hf_vram GB per card"
+  [ -z "$hf_ram" ] || info "RAM needed: $hf_ram GiB"
+  [ -z "$hf_engine" ] || info "engine binary: $hf_engine"
+  [ -z "$hf_slots" ] || info "default slots: $hf_slots"
+  [ -z "$hf_context" ] || info "default context: $hf_context"
+  [ -z "$hf_kv" ] || info "default KV dtype: $hf_kv"
+  [ -z "$hf_vision" ] || info "vision: $hf_vision"
+  [ -z "$hf_drafter" ] || info "drafter: $hf_drafter"
+  if [ "$DRY" = 1 ]; then
+    plan "download $HF_REPO into $dest with scripts/download-model.sh $HF_REPO $local_name"
+    plan "serve with: $launch_cmd"
+    say ""
+    say "Dry run finished: nothing was changed. This is the plan for $HF_REPO (auto-detected)."
+    return 0
+  fi
+  confirm "download $HF_REPO into $dest?"
+  [ -f "$REPO/scripts/download-model.sh" ] || die "scripts/download-model.sh is missing; cannot download $HF_REPO"
+  MODELS_DIR="$root" bash "$REPO/scripts/download-model.sh" "$HF_REPO" "$local_name" || die "download of $HF_REPO failed; run the same command again to resume"
+  ok "downloaded $HF_REPO into $dest"
+  info "serve with: $launch_cmd"
+  info "(generic HF repos are downloaded and a launch command is printed; pass --model qwen4|qwen38 for the managed pipeline)"
+  return 0
+}
+if [ "$GENERIC_HF" = 1 ]; then generic_hf_flow; exit 0; fi
 # ---- state ----------------------------------------------------------------------------------------------------------
 STATE=$BLINE_HOME/state ADDED=$BLINE_HOME/added.list CONF=$BLINE_HOME/paths.conf
 mkhome() { mkdir -p "$BLINE_HOME" && chmod 700 "$BLINE_HOME"; }   # yours only: the key, and KV spill files of your chats
