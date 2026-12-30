@@ -1547,7 +1547,8 @@ struct EngineModel::Impl {
     if (qat_full) {
       std::vector<model::DenseSpec> keep;
       for (auto &sp : plan)
-        if (sp.store != model::DenseSpec::Store::w4 || sp.key == "embed" || sp.key == "lm_head") keep.push_back(std::move(sp));
+        if (sp.store != model::DenseSpec::Store::w4 || sp.key == "embed" || (sp.key == "lm_head" && !(qat_head && qat_onednn && !mix_on)))
+          keep.push_back(std::move(sp));
       plan.swap(keep);
     }
     if (std::getenv("XEN_MUSE_QAT_DEBUG")) {
@@ -1567,7 +1568,7 @@ struct EngineModel::Impl {
     for (int c = 0; c < C; ++c) {
       CardState &S = cs[static_cast<size_t>(c)];
       if (has_w4("model.language_model.embed_tokens")) S.embed = w4_of(c, "embed");
-      if (has_w4("lm_head")) S.head = w4_of(c, "lm_head");
+      if (has_w4("lm_head") && !(qat_full && qat_head && qat_onednn && !mix_on)) S.head = w4_of(c, "lm_head");
       S.final_norm = raw_of(c, "final_norm");
       S.layers.resize(static_cast<size_t>(cfg.layers));
       for (int l = 0; l < cfg.layers; ++l) {
@@ -1883,8 +1884,7 @@ struct EngineModel::Impl {
               sycl::queue &qc = fab.compute(static_cast<size_t>(c));
               kernels::onednn_qat_g256_repack(qc, tmp_w[static_cast<size_t>(c)], qm.s, tmp_o[static_cast<size_t>(c)], n_qkvg, D,
                                               const_cast<uint8_t *>(qm.w), cb);
-              qc.wait();
-              qm.corr = cb;
+              qm.corr = cb;  // wait deferred: in-order queue; tmp freed after layer loop
               qm.o = nullptr;
             }
             continue;
@@ -1902,8 +1902,7 @@ struct EngineModel::Impl {
             sycl::queue &qc = fab.compute(static_cast<size_t>(c));
             kernels::onednn_qat_g256_repack(qc, tmp_w[static_cast<size_t>(c)], m.s, tmp_o[static_cast<size_t>(c)], nc, kc,
                                             const_cast<uint8_t *>(m.w), cb);
-            qc.wait();
-            m.corr = cb;
+            m.corr = cb;  // wait deferred: in-order queue; tmp freed after layer loop
             m.o = nullptr;
           } else {
             m.o = static_cast<const sycl::half *>(static_cast<const void *>(alloc<uint8_t>(c, nsb_c)));
@@ -1943,6 +1942,7 @@ struct EngineModel::Impl {
       const size_t nb_c = static_cast<size_t>(Vl) * D / 2;
       const size_t nsb_c = static_cast<size_t>(D / 256) * Vl * 2;
       const size_t ng_pad = ((static_cast<size_t>(D) / 256) + 15) & ~static_cast<size_t>(15);
+      std::vector<std::pair<uint8_t *, sycl::half *>> head_tmps(static_cast<size_t>(C));
       for (int c = 0; c < C; ++c) {
         const uint8_t *pb = hb.data(), *ps = hs.data(), *po = ho.data();
         std::vector<uint8_t> sb, ss, so;
@@ -1987,11 +1987,15 @@ struct EngineModel::Impl {
         upload(c, const_cast<sycl::half *>(S.head4.s), ps, nsb_c);
         upload(c, to, po, nsb_c);
         kernels::onednn_qat_g256_repack(qc, tw, S.head4.s, to, Vl, D, const_cast<uint8_t *>(S.head4.w), cb);
-        qc.wait();
-        sycl::free(tw, qc);
-        sycl::free(to, qc);
-        S.head4.corr = cb;
+        head_tmps[static_cast<size_t>(c)] = {tw, to};
+        S.head4.corr = cb;  // wait/free deferred until all cards launched
         S.head4.o = nullptr;
+      }
+      for (int c = 0; c < C; ++c) {
+        sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+        qc.wait();
+        if (head_tmps[static_cast<size_t>(c)].first) sycl::free(head_tmps[static_cast<size_t>(c)].first, qc);
+        if (head_tmps[static_cast<size_t>(c)].second) sycl::free(head_tmps[static_cast<size_t>(c)].second, qc);
       }
       std::fprintf(stderr, "muse: qat g256 lm_head loaded from %s (Vl=%d, TP%d)\n", hpath.c_str(), Vl, C);
       std::fflush(stderr);
