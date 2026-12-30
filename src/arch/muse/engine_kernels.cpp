@@ -738,25 +738,7 @@ void qk_prep_i8_impl(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in
     });
   });
 }
-}
-void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, int8_t *kcache, int8_t *vcache,
-                float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
-                float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
-                int ld_q, int ld_k, int ld_v,
-                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
-                const int32_t *page_table) {
-  qk_prep_i8_impl<float>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim,
-                         qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table);
-}
-void qk_prep_i8(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, int8_t *kcache, int8_t *vcache,
-                float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
-                float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
-                int ld_q, int ld_k, int ld_v,
-                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
-                const int32_t *page_table) {
-  qk_prep_i8_impl<bf16>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim,
-                        qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table);
-}
+}  // namespace
 
 // ---- Q/K per-head norm, RoPE (local only), randomized Hadamard H_128*D, and asymmetric g64 int4 KV write -----------
 namespace {
@@ -771,7 +753,9 @@ bool fast_helpers() {
 namespace {
 namespace ei = sycl::ext::intel::esimd;
 template <class T> class QkPrepI4FastK;
+template <class T> class QkPrepI8FastK;
 template <class T> class GateUnrotFastK;
+template <class T> class GateStridedFastK;
 template <class T> class SwiGluFastK;
 class SwiGluFastCorrK;
 class SwiGluFastCorrTileK;
@@ -1114,7 +1098,122 @@ void qk_prep_fast(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in, b
     i4_store(x, (is_v ? vcache : kcache) + tok_idx * 64, (is_v ? vscale : kscale) + tok_idx * 2);
   });
 }
+template <class T>
+void qk_prep_i8_fast(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in, bf16 *q_out, int8_t *kcache, int8_t *vcache,
+                     float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads,
+                     float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
+                     int64_t stride_q, int64_t stride_k, int64_t stride_v, int slot_id, int slot_pages,
+                     const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos, const int32_t *page_table) {
+  const int units = heads + 2 * kv_heads;
+  q.parallel_for<QkPrepI8FastK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * units, units), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int hi = static_cast<int>(it.get_local_id(0)), row = static_cast<int>(it.get_group(0));
+    const bool is_q = hi < heads, is_v = hi >= heads + kv_heads;
+    const T *src = is_q ? q_in + static_cast<int64_t>(row) * stride_q + static_cast<int64_t>(hi) * 128
+                 : is_v ? v_in + static_cast<int64_t>(row) * stride_v + static_cast<int64_t>(hi - heads - kv_heads) * 128
+                        : k_in + static_cast<int64_t>(row) * stride_k + static_cast<int64_t>(hi - heads) * 128;
+    ei::simd<float, 128> x = load_f<128>(src);
+    int64_t pos, pos_rope;
+    int slot = slot_id;
+    if (row_pos) {
+      if (row_slots) slot = row_slots[row];
+      pos = row_pos[row];
+      pos_rope = row_rope_pos ? static_cast<int64_t>(row_rope_pos[row]) : pos;
+    } else {
+      const int64_t p_base = pos_word ? static_cast<int64_t>(pos_word[0]) : pos0;
+      pos = p_base + row;
+      pos_rope = tree_depths ? (p_base + static_cast<int64_t>(tree_depths[row])) : pos;
+    }
+    if (!is_v) {
+      ei::simd<float, 64> a = x.template select<64, 1>(0), b = x.template select<64, 1>(64);
+      const float ss = ei::reduce<float>(ei::simd<float, 64>(a * a + b * b), std::plus<>());
+      const float inv = ei::div_ieee(ei::simd<float, 1>(1.0f), ei::sqrt_ieee(ei::simd<float, 1>(ss / 128.0f + eps)))[0] * (is_q ? qk_scale : 1.0f);
+      a *= inv, b *= inv;
+      if (rope) {
+        ei::simd<float, 64> sn, cs;
+        sincos64(ei::block_load<float, 64>(inv_freq) * static_cast<float>(static_cast<int32_t>(pos_rope)), sn, cs);
+        x.template select<64, 1>(0) = a * cs - b * sn;
+        x.template select<64, 1>(64) = b * cs + a * sn;
+      } else {
+        x.template select<64, 1>(0) = a;
+        x.template select<64, 1>(64) = b;
+      }
+      if (!is_q) x = bfr<128>(x);
+    }
+    if (is_q) {
+      ei::block_store<bf16, 128>(q_out + (static_cast<int64_t>(row) * heads + hi) * 128, ei::simd<bf16, 128>(x));
+      return;
+    }
+    const int kh = is_v ? hi - heads - kv_heads : hi - heads;
+    const int32_t pg = static_cast<int32_t>(pos >> 6), page_in_slot = ring_pages > 0 ? pg % ring_pages : pg;
+    const int64_t page = (page_table && ring_pages == 0)
+                             ? static_cast<int64_t>(page_table[static_cast<size_t>(slot) * static_cast<size_t>(slot_pages) + static_cast<size_t>(page_in_slot)])
+                             : static_cast<int64_t>(slot) * slot_pages + page_in_slot;
+    const size_t tok_idx = (static_cast<size_t>(page) * kv_heads + kh) * 64 + static_cast<size_t>(pos & 63);
+    const float amax = ei::hmax<float>(ei::abs(x));
+    const float sc = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const float inv_s = amax > 0.0f ? 127.0f / amax : 0.0f;
+    (is_v ? vscale : kscale)[tok_idx] = sc;
+    ei::simd<float, 128> qv = ei::rnde<float, 128>(x * inv_s);
+    qv = ei::max<float, 128>(ei::min<float, 128>(qv, ei::simd<float, 128>(127.f)), ei::simd<float, 128>(-127.f));
+    ei::simd<int8_t, 128> qb = ei::simd<int32_t, 128>(qv);
+    ei::block_store<uint32_t, 32>(reinterpret_cast<uint32_t *>((is_v ? vcache : kcache) + tok_idx * 128),
+                                  qb.template bit_cast_view<uint32_t>().read());
+  });
+}
+template <class T>
+void gate_strided_fast(sycl::queue &q, const bf16 *attn, const T *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs) {
+  const int ng = cols / 256, ng_pad = (ng + 15) & ~15, nblk = ng_pad / kFastWg;
+  q.parallel_for<GateStridedFastK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * nblk * kFastWg, kFastWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    ei::slm_init<kFastWg * 8>();
+    const int grp = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+    const int r = grp / nblk, blk = grp % nblk, g0 = blk * kFastWg, g = g0 + lid;
+    const bool active = g < ng;
+    ei::simd<float, 256> x(0.0f);
+    if (active) {
+#pragma unroll
+      for (int i = 0; i < 256; i += 128) {
+        const ei::simd<float, 128> a = ei::block_load<bf16, 128>(attn + static_cast<size_t>(r) * cols + static_cast<size_t>(g) * 256 + i);
+        const ei::simd<float, 128> gv = load_f<128>(gate + static_cast<size_t>(r) * ld_gate + static_cast<size_t>(g) * 256 + i);
+        const ei::simd<float, 128> sg = bfr<128>(ei::inv(ei::simd<float, 128>(1.f + ei::exp<float, 128>(-gv))));
+        x.template select<128, 1>(i) = bfr<128>(a * sg);
+      }
+    }
+    qat_store_blk(x, aq + static_cast<size_t>(r) * cols, sa + static_cast<size_t>(r) * ng, rs + static_cast<size_t>(r) * ng_pad, lid, g0, g, ng, active);
+  });
+}
 }  // namespace
+void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, int8_t *kcache, int8_t *vcache,
+                float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
+                float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
+                int ld_q, int ld_k, int ld_v,
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+                const int32_t *page_table) {
+  if (head_dim == 128 && fast_helpers()) {
+    const int64_t sq = ld_q > 0 ? ld_q : static_cast<int64_t>(heads) * 128;
+    const int64_t sk = ld_k > 0 ? ld_k : static_cast<int64_t>(kv_heads) * 128;
+    const int64_t sv = ld_v > 0 ? ld_v : static_cast<int64_t>(kv_heads) * 128;
+    return qk_prep_i8_fast<float>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads,
+                                  qk_scale, eps, rope, ring_pages, pos_word, tree_depths, sq, sk, sv, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table);
+  }
+  qk_prep_i8_impl<float>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim,
+                         qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table);
+}
+void qk_prep_i8(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, int8_t *kcache, int8_t *vcache,
+                float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
+                float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
+                int ld_q, int ld_k, int ld_v,
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+                const int32_t *page_table) {
+  if (head_dim == 128 && fast_helpers()) {
+    const int64_t sq = ld_q > 0 ? ld_q : static_cast<int64_t>(heads) * 128;
+    const int64_t sk = ld_k > 0 ? ld_k : static_cast<int64_t>(kv_heads) * 128;
+    const int64_t sv = ld_v > 0 ? ld_v : static_cast<int64_t>(kv_heads) * 128;
+    return qk_prep_i8_fast<bf16>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads,
+                                 qk_scale, eps, rope, ring_pages, pos_word, tree_depths, sq, sk, sv, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table);
+  }
+  qk_prep_i8_impl<bf16>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim,
+                        qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table);
+}
 void gate_unrot_fast_f32(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs, const CorrIn &corr) {
   gate_unrot_fast<float>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs, corr);
 }
@@ -1567,10 +1666,16 @@ void gate_apply_strided_qat_prequant_impl(sycl::queue &q, const bf16 *attn, cons
 
 void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
                                      int8_t *aq, float *sa, bf16 *rs_bf16) {
+  if (rows < 1 || cols < 256 || (cols % 256) != 0 || ld_gate < cols)
+    throw std::invalid_argument("gate_apply_strided_qat_prequant: invalid dims");
+  if (fast_helpers()) return gate_strided_fast<float>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16);
   gate_apply_strided_qat_prequant_impl<float>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16);
 }
 void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const bf16 *gate, int rows, int cols, int ld_gate,
                                      int8_t *aq, float *sa, bf16 *rs_bf16) {
+  if (rows < 1 || cols < 256 || (cols % 256) != 0 || ld_gate < cols)
+    throw std::invalid_argument("gate_apply_strided_qat_prequant: invalid dims");
+  if (fast_helpers()) return gate_strided_fast<bf16>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16);
   gate_apply_strided_qat_prequant_impl<bf16>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16);
 }
 

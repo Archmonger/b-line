@@ -16,8 +16,10 @@
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/arch/muse/vision.hpp"
 
+#include <level_zero/ze_api.h>
 #include <sys/mman.h>
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include <algorithm>
 #include <array>
@@ -120,9 +122,17 @@ struct EngineModel::Impl {
   // The flags' values repeat after 4,094 uses, and a lane that no call used in between still holds its last one: before that can match,
   // the flags are cleared. At the start of a call, every card idle.
   uint32_t lane_clear_at = 3800;
+  static void bcs_drain(ze_command_list_handle_t list, ze_event_handle_t sync_ev) {
+    if (!list || !sync_ev) return;
+    (void)zeEventHostReset(sync_ev);
+    if (zeCommandListAppendBarrier(list, sync_ev, 0, nullptr) == ZE_RESULT_SUCCESS) {
+      (void)zeEventHostSynchronize(sync_ev, UINT64_MAX);
+    }
+  }
   void lane_flags_refresh() {
     if (static_cast<int32_t>(lane_use - lane_clear_at) < 0) return;
     for (size_t c = 0; c < lx.size(); ++c) {
+      if (lx[c].bcs_on) bcs_drain(lx[c].bcs_list, lx[c].bcs_sync_ev);
       if (lx[c].side) lx[c].side->wait();
       fab.compute(c).wait();
     }
@@ -130,12 +140,23 @@ struct EngineModel::Impl {
     lane_clear_at = lane_use + 3800;
   }
   struct LaneCard {
+    static constexpr int kBcsEvRing = 8;
     uint8_t *send1 = nullptr, *send2 = nullptr;
+    uint8_t *send1_b[2] = {nullptr, nullptr};
     uint8_t *recv1[2] = {nullptr, nullptr}, *recv2[2] = {nullptr, nullptr};
     uint32_t *flags = nullptr;  // peer-written: [hop 2][par 2][lane 8] x 4 words
     uint32_t *tab = nullptr;    // tab[v * 4 + k] = v
     int32_t *pos = nullptr;     // wavefront: per-lane first position (device)
     std::unique_ptr<sycl::queue> side;
+    // Hardware Level-Zero BCS immediate command list (copy-only engine group 1) for zero-CCS-contention P2P DMA
+    ze_command_list_handle_t bcs_list = nullptr;
+    ze_event_pool_handle_t bcs_epool = nullptr;
+    ze_event_handle_t bcs_mid[2][8] = {};
+    ze_event_handle_t bcs_done[2][8] = {};
+    ze_event_handle_t bcs_sync_ev = nullptr;
+    sycl::event bcs_q_ev[kBcsEvRing][8] = {};
+    bool bcs_q_used[kBcsEvRing][8] = {};
+    bool bcs_on = false;
     // The last payload copy out of send1 / send2 per lane: the next quantise into those rows follows it. (The send buffers have no
     // parity copy, so one event per lane. The cuts are fixed within a call, and run() drains every card before it returns.)
     sycl::event ev1[8], ev2[8];
@@ -305,7 +326,18 @@ struct EngineModel::Impl {
     uint8_t *kv_pf_k = nullptr, *kv_pf_v = nullptr;
     float *kv_pf_ks = nullptr, *kv_pf_vs = nullptr;
     int32_t *kv_pf_pages = nullptr;
-    std::unique_ptr<sycl::queue> kv_copy_q;  // async H2D host-KV prefix prefetch overlapped behind local layers
+    std::unique_ptr<sycl::queue> kv_copy_q;  // fallback SYCL copy queue when L0 BCS is unavailable
+    // Hardware Level-Zero BCS immediate command list for true concurrent H2D global-KV prefix DMA
+    static constexpr int kKvBcsEvs = 24;
+    ze_command_list_handle_t kv_bcs_list = nullptr;
+    ze_event_pool_handle_t kv_bcs_epool = nullptr;
+    ze_event_handle_t kv_bcs_ev[kKvBcsEvs] = {};
+    ze_event_handle_t kv_bcs_sync_ev = nullptr;
+    uint32_t *kv_bcs_flag = nullptr;
+    uint32_t *kv_bcs_tab = nullptr;
+    uint32_t kv_bcs_use = 0;
+    sycl::event kv_bcs_after_ev{};
+    bool kv_bcs_on = false;
     std::vector<uint8_t *> kv_k4, kv_v4;
     std::vector<uint32_t *> kv_ks4, kv_vs4;
     int32_t *picks_d = nullptr;  // verify/decode: the rows' device argmax picks
@@ -1405,10 +1437,31 @@ struct EngineModel::Impl {
     step_graphs.clear();
     gpu_sampler.reset();
     kvqsa.reset();
+    for (auto &L : lx) {
+      if (L.bcs_on) bcs_drain(L.bcs_list, L.bcs_sync_ev);
+      if (L.side) { try { L.side->wait(); } catch (...) {} }
+      for (int p = 0; p < 2; ++p)
+        for (int t = 0; t < 8; ++t) {
+          if (L.bcs_mid[p][t]) { zeEventDestroy(L.bcs_mid[p][t]); L.bcs_mid[p][t] = nullptr; }
+          if (L.bcs_done[p][t]) { zeEventDestroy(L.bcs_done[p][t]); L.bcs_done[p][t] = nullptr; }
+        }
+      if (L.bcs_sync_ev) { zeEventDestroy(L.bcs_sync_ev); L.bcs_sync_ev = nullptr; }
+      if (L.bcs_epool) { zeEventPoolDestroy(L.bcs_epool); L.bcs_epool = nullptr; }
+      if (L.bcs_list) { zeCommandListDestroy(L.bcs_list); L.bcs_list = nullptr; }
+      L.bcs_on = false;
+    }
     for (int c = 0; c < static_cast<int>(cs.size()); ++c) {
       sycl::queue &qc = fab.compute(static_cast<size_t>(c));
-      try { qc.wait(); } catch (...) {}
       auto &S = cs[static_cast<size_t>(c)];
+      if (S.kv_bcs_on) bcs_drain(S.kv_bcs_list, S.kv_bcs_sync_ev);
+      if (S.kv_copy_q) { try { S.kv_copy_q->wait(); } catch (...) {} }
+      try { qc.wait(); } catch (...) {}
+      for (int i = 0; i < CardState::kKvBcsEvs; ++i)
+        if (S.kv_bcs_ev[i]) { zeEventDestroy(S.kv_bcs_ev[i]); S.kv_bcs_ev[i] = nullptr; }
+      if (S.kv_bcs_sync_ev) { zeEventDestroy(S.kv_bcs_sync_ev); S.kv_bcs_sync_ev = nullptr; }
+      if (S.kv_bcs_epool) { zeEventPoolDestroy(S.kv_bcs_epool); S.kv_bcs_epool = nullptr; }
+      if (S.kv_bcs_list) { zeCommandListDestroy(S.kv_bcs_list); S.kv_bcs_list = nullptr; }
+      S.kv_bcs_on = false;
       if (S.head.w) kernels::w4_clear_cached(S.head.w);
       for (void *p : {static_cast<void *>(S.ids_h), static_cast<void *>(S.pos_h), static_cast<void *>(S.tree_rec_h),
                       static_cast<void *>(S.tree_depths_h), static_cast<void *>(S.tree_ancm_h), static_cast<void *>(S.path_h),
@@ -2154,10 +2207,64 @@ struct EngineModel::Impl {
         pf_q.memcpy(S.kv_pf_pages, pf_pt.data(), pf_pt.size() * sizeof(int32_t));
         pf_q.wait();
         S.kv_copy_q = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
+        const bool want_kv_bcs = [] { const char *e = std::getenv("XEN_MUSE_BCS_KV"); return !e || std::string(e) != "0"; }();
+        if (want_kv_bcs && fab.copy(static_cast<size_t>(c)).handle()) {
+          ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(c));
+          ze_command_queue_desc_t qd{};
+          qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+          qd.ordinal = fab.copy(static_cast<size_t>(c)).ordinal();
+          qd.index = 0;
+          qd.flags = 0;
+          qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+          qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+          if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &S.kv_bcs_list) == ZE_RESULT_SUCCESS) {
+            ze_event_pool_desc_t epd{};
+            epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+            epd.flags = 0;
+            epd.count = static_cast<uint32_t>(CardState::kKvBcsEvs + 1);
+            if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &S.kv_bcs_epool) == ZE_RESULT_SUCCESS) {
+              bool ev_ok = true;
+              for (int i = 0; i < CardState::kKvBcsEvs && ev_ok; ++i) {
+                ze_event_desc_t ed{};
+                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
+                ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE;
+                ed.index = static_cast<uint32_t>(i);
+                if (zeEventCreate(S.kv_bcs_epool, &ed, &S.kv_bcs_ev[i]) != ZE_RESULT_SUCCESS) ev_ok = false;
+              }
+              if (ev_ok) {
+                ze_event_desc_t ed{};
+                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.index = static_cast<uint32_t>(CardState::kKvBcsEvs);
+                if (zeEventCreate(S.kv_bcs_epool, &ed, &S.kv_bcs_sync_ev) != ZE_RESULT_SUCCESS) ev_ok = false;
+              }
+              if (ev_ok) {
+                S.kv_bcs_flag = alloc<uint32_t>(c, 16);
+                S.kv_bcs_tab = alloc<uint32_t>(c, 4096 * 4);
+                std::vector<uint32_t> tab(4096 * 4);
+                for (uint32_t v = 0; v < 4096; ++v)
+                  for (int k = 0; k < 4; ++k) tab[v * 4 + static_cast<uint32_t>(k)] = v;
+                pf_q.memset(S.kv_bcs_flag, 0, 64);
+                pf_q.memcpy(S.kv_bcs_tab, tab.data(), tab.size() * 4).wait();
+                S.kv_bcs_on = true;
+              } else {
+                for (int i = 0; i < CardState::kKvBcsEvs; ++i)
+                  if (S.kv_bcs_ev[i]) { zeEventDestroy(S.kv_bcs_ev[i]); S.kv_bcs_ev[i] = nullptr; }
+                if (S.kv_bcs_sync_ev) { zeEventDestroy(S.kv_bcs_sync_ev); S.kv_bcs_sync_ev = nullptr; }
+                zeEventPoolDestroy(S.kv_bcs_epool); S.kv_bcs_epool = nullptr;
+                zeCommandListDestroy(S.kv_bcs_list); S.kv_bcs_list = nullptr;
+              }
+            } else {
+              zeCommandListDestroy(S.kv_bcs_list); S.kv_bcs_list = nullptr;
+            }
+          }
+        }
         if (!opts.quiet)
-          std::fprintf(stderr, "muse: prefill KV stage on card %d: %.1f MiB VRAM (%zu pages, XEN_MUSE_PF_KV_STAGE=1)\n", c,
+          std::fprintf(stderr, "muse: prefill KV stage on card %d: %.1f MiB VRAM (%zu pages, XEN_MUSE_PF_KV_STAGE=1, bcs=%d)\n", c,
                        static_cast<double>(pn * 2 + sn * 2 * sizeof(float) + pf_pt.size() * sizeof(int32_t)) / 1048576.0,
-                       static_cast<size_t>(glob_pages));
+                       static_cast<size_t>(glob_pages), static_cast<int>(S.kv_bcs_on));
       }
     }
     kv_upload_glob();
@@ -2285,9 +2392,12 @@ struct EngineModel::Impl {
     std::vector<uint32_t> tab(4096 * 4);
     for (uint32_t v = 0; v < 4096; ++v) for (int k = 0; k < 4; ++k) tab[v * 4 + static_cast<uint32_t>(k)] = v;
     lx.resize(static_cast<size_t>(C));
+    const bool want_bcs_lane = [] { const char *e = std::getenv("XEN_MUSE_BCS_LANE"); return !e || std::string(e) != "0"; }();
+    int bcs_cards = 0;
     for (int c = 0; c < C; ++c) {
       LaneCard &L = lx[static_cast<size_t>(c)];
       L.send1 = alloc<uint8_t>(c, R * B);
+      L.send1_b[0] = L.send1;
       if (C == 4) L.send2 = alloc<uint8_t>(c, R * B);
       for (int p = 0; p < 2; ++p) {
         L.recv1[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
@@ -2300,8 +2410,67 @@ struct EngineModel::Impl {
       qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
       qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
       L.side = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
+      if (want_bcs_lane && C == 2 && !fab.host_staged() && fab.copy(static_cast<size_t>(c)).handle()) {
+        ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(c));
+        ze_command_queue_desc_t qd{};
+        qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qd.ordinal = fab.copy(static_cast<size_t>(c)).ordinal();
+        qd.index = 0;
+        qd.flags = 0;
+        qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &L.bcs_list) == ZE_RESULT_SUCCESS) {
+          ze_event_pool_desc_t epd{};
+          epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+          epd.flags = 0;
+          epd.count = 33u;  // 2 * 8 * 2 device events + 1 host drain event
+          if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &L.bcs_epool) == ZE_RESULT_SUCCESS) {
+            bool ev_ok = true;
+            for (int pr = 0; pr < 2 && ev_ok; ++pr) {
+              for (int t = 0; t < 8 && ev_ok; ++t) {
+                ze_event_desc_t ed{};
+                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
+                ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE;
+                ed.index = static_cast<uint32_t>((pr * 8 + t) * 2);
+                if (zeEventCreate(L.bcs_epool, &ed, &L.bcs_mid[pr][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+                ed.index = static_cast<uint32_t>((pr * 8 + t) * 2 + 1);
+                if (ev_ok && zeEventCreate(L.bcs_epool, &ed, &L.bcs_done[pr][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+              }
+            }
+            if (ev_ok) {
+              ze_event_desc_t ed{};
+              ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+              ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+              ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+              ed.index = 32u;
+              if (zeEventCreate(L.bcs_epool, &ed, &L.bcs_sync_ev) != ZE_RESULT_SUCCESS) ev_ok = false;
+            }
+            if (ev_ok) {
+              L.send1_b[1] = alloc<uint8_t>(c, R * B);
+              L.bcs_on = true;
+              ++bcs_cards;
+            } else {
+              for (int pr = 0; pr < 2; ++pr)
+                for (int t = 0; t < 8; ++t) {
+                  if (L.bcs_mid[pr][t]) { zeEventDestroy(L.bcs_mid[pr][t]); L.bcs_mid[pr][t] = nullptr; }
+                  if (L.bcs_done[pr][t]) { zeEventDestroy(L.bcs_done[pr][t]); L.bcs_done[pr][t] = nullptr; }
+                }
+              if (L.bcs_sync_ev) { zeEventDestroy(L.bcs_sync_ev); L.bcs_sync_ev = nullptr; }
+              zeEventPoolDestroy(L.bcs_epool); L.bcs_epool = nullptr;
+              zeCommandListDestroy(L.bcs_list); L.bcs_list = nullptr;
+            }
+          } else {
+            zeCommandListDestroy(L.bcs_list); L.bcs_list = nullptr;
+          }
+        }
+      }
     }
-    std::fprintf(stderr, "muse: TP%d prefill lane exchange on: %d lanes, blob %zu B/row (XEN_MUSE_PF_LANES=0 disables)\n", C, lane_n, B);
+    if (bcs_cards != C) {
+      for (int c = 0; c < C; ++c) lx[static_cast<size_t>(c)].bcs_on = false;
+    }
+    std::fprintf(stderr, "muse: TP%d prefill lane exchange on: %d lanes, blob %zu B/row, bcs=%d (XEN_MUSE_PF_LANES=0 disables)\n",
+                 C, lane_n, B, static_cast<int>(bcs_cards == C && C == 2));
   }
 
   // One QAT g256 projection on rows [r0, r0 + m) of the activation scratch (aq/sa/rs rows are k, k/256, ng_pad(k) wide).
@@ -2341,14 +2510,37 @@ struct EngineModel::Impl {
             LaneCard &L = lx[static_cast<size_t>(c)], &P = lx[static_cast<size_t>(c ^ 1)];
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
             gemm_lane(c, r0, m);
-            sycl::event e1 = b16
-                ? kernels::muse_lane_quant(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
-                                           L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr)
-                : kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D,
-                                           L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr, corr_of(c, r0));
-            L.ev1[t] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
-            L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
-            L.have1[t] = true;
+            if (L.bcs_on && C == 2) {
+              const int ring = static_cast<int>(use % static_cast<uint32_t>(LaneCard::kBcsEvRing));
+              if (L.bcs_q_used[ring][t]) L.bcs_q_ev[ring][t].wait();
+              uint8_t *sbuf = L.send1_b[par];
+              sycl::event e1 = b16
+                  ? kernels::muse_lane_quant(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
+                                             sbuf + static_cast<size_t>(r0) * B, nullptr)
+                  : kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D,
+                                             sbuf + static_cast<size_t>(r0) * B, nullptr, corr_of(c, r0));
+              L.bcs_q_ev[ring][t] = e1;
+              L.bcs_q_used[ring][t] = true;
+              ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(e1);
+              ze_event_handle_t mid = L.bcs_mid[par][t];
+              ze_event_handle_t done = L.bcs_done[par][t];
+              zeCommandListAppendMemoryCopy(L.bcs_list, P.recv1[par] + static_cast<size_t>(r0) * B, sbuf + static_cast<size_t>(r0) * B,
+                                            static_cast<size_t>(m) * B, mid, 1, &ev_q);
+              zeCommandListAppendMemoryCopy(L.bcs_list, P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4,
+                                            16, done, 1, &mid);
+              zeCommandListAppendBarrier(L.bcs_list, nullptr, 1, &done);
+              zeCommandListAppendEventReset(L.bcs_list, mid);
+              zeCommandListAppendEventReset(L.bcs_list, done);
+            } else {
+              sycl::event e1 = b16
+                  ? kernels::muse_lane_quant(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
+                                             L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr)
+                  : kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D,
+                                             L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr, corr_of(c, r0));
+              L.ev1[t] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
+              L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
+              L.have1[t] = true;
+            }
           }
       }
       if (C == 4 && t >= 1 && t - 1 < N) {
@@ -2376,7 +2568,7 @@ struct EngineModel::Impl {
             LaneCard &L = lx[static_cast<size_t>(c)];
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
             const LaneTail tl = tail_of(c);
-            const uint8_t *own_b = (C == 4 ? L.send2 : L.send1) + static_cast<size_t>(r0) * B;
+            const uint8_t *own_b = (C == 4 ? L.send2 : (L.bcs_on ? L.send1_b[par] : L.send1)) + static_cast<size_t>(r0) * B;
             const uint8_t *peer_b = (C == 4 ? L.recv2[par] : L.recv1[par]) + static_cast<size_t>(r0) * B;
             kernels::muse_lane_wait(q, L.flags + lane_flag_off(wait_hop, par, i), val, lane_err(c));
             kernels::muse_lane_post_norm_rmsnorm_qat(
@@ -2859,11 +3051,104 @@ struct EngineModel::Impl {
     std::array<bool, 4> qat_ready_head = {false, false, false, false};
     const int ng_pad_D = ((D / 256) + 15) & ~15;
 
+    // Async H2D host-KV prefix DMA prefetch (Basalt-style + L0 hardware BCS): overlap [0..pos0_pages) of the next
+    // global layer behind the 3 intervening local layers (works in BOTH wave_ok and standard prefill loops).
+    auto next_global_layer = [&](int from) -> int {
+      const int gl_hi = (sp.skip_head && !sp.decode_head && !debug && !cap_on && (!dflash || feat_of[static_cast<size_t>(cfg.layers - 1)] < 0))
+                            ? std::min(l_hi, cfg.layers - 1)
+                            : l_hi;
+      for (int gl = from; gl < gl_hi; ++gl)
+        if (cfg.local[static_cast<size_t>(gl)] == 0) return gl;
+      return -1;
+    };
+    const bool use_kv_async = pf_kv_async && kv_pf_stage && kv_i8 && kv_host_global && !rs && !sp.decode_head && !sp.is_tree &&
+                              !sp.multi_slot && rows > 32 && pos0_single >= 64;
+    int pf_kv_layer = -1;
+    std::array<sycl::event, 4> pf_kv_ev{};
+    std::array<uint32_t, 4> pf_kv_val{};
+    auto start_kv_prefetch = [&](int gl, const std::array<sycl::event, 4> *after) {
+      pf_kv_layer = -1;
+      if (!use_kv_async || gl < 0) return;
+      const int pfx_pages = static_cast<int>(pos0_single / 64);
+      if (pfx_pages <= 0) return;
+      for (int c = 0; c < C; ++c) {
+        CardState &S = cs[static_cast<size_t>(c)];
+        const int spg = S.slot_pages[static_cast<size_t>(gl)];
+        if ((!S.kv_bcs_on && !S.kv_copy_q) || !S.kv_pf_k || !S.kv_pf_v || !S.kv_pf_ks || !S.kv_pf_vs || pfx_pages > spg) return;
+      }
+      const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
+      const size_t scale_elems = static_cast<size_t>(64) * KVHl;
+      const size_t kv_bytes = static_cast<size_t>(pfx_pages) * page_elems;
+      const size_t ks_bytes = static_cast<size_t>(pfx_pages) * scale_elems * sizeof(float);
+      for (int c = 0; c < C; ++c) {
+        CardState &S = cs[static_cast<size_t>(c)];
+        const int spg = S.slot_pages[static_cast<size_t>(gl)];
+        const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
+        const size_t kv_off = page0 * page_elems;
+        const size_t ks_off = page0 * scale_elems;
+        if (S.kv_bcs_on) {
+          const uint32_t u = ++S.kv_bcs_use;
+          const uint32_t val = (u % 4094u) + 1u;
+          pf_kv_val[static_cast<size_t>(c)] = val;
+          ze_event_handle_t prev = nullptr;
+          if (after) {
+            S.kv_bcs_after_ev = (*after)[static_cast<size_t>(c)];
+            prev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(S.kv_bcs_after_ev);
+          }
+          int ev_i = 0;
+          auto bcs_copy_chunked = [&](void *dst, const void *src, size_t bytes) {
+            constexpr size_t kChunk = 64ull << 20;
+            for (size_t off = 0; off < bytes; off += kChunk) {
+              const size_t n = std::min(kChunk, bytes - off);
+              ze_event_handle_t sig = S.kv_bcs_ev[ev_i++];
+              zeCommandListAppendMemoryCopy(S.kv_bcs_list, static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off,
+                                            n, sig, prev ? 1u : 0u, prev ? &prev : nullptr);
+              prev = sig;
+            }
+          };
+          bcs_copy_chunked(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
+          bcs_copy_chunked(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
+          bcs_copy_chunked(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(gl)] + ks_off, ks_bytes);
+          bcs_copy_chunked(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(gl)] + ks_off, ks_bytes);
+          ze_event_handle_t done = S.kv_bcs_ev[ev_i++];
+          zeCommandListAppendMemoryCopy(S.kv_bcs_list, S.kv_bcs_flag, S.kv_bcs_tab + static_cast<size_t>(val) * 4,
+                                        16, done, prev ? 1u : 0u, prev ? &prev : nullptr);
+          zeCommandListAppendBarrier(S.kv_bcs_list, nullptr, 1, &done);
+          for (int j = 0; j < ev_i; ++j) zeCommandListAppendEventReset(S.kv_bcs_list, S.kv_bcs_ev[j]);
+        } else {
+          sycl::queue &cq = *S.kv_copy_q;
+          if (after) cq.ext_oneapi_submit_barrier({(*after)[static_cast<size_t>(c)]});
+          auto copy_chunked = [&](void *dst, const void *src, size_t bytes) -> sycl::event {
+            constexpr size_t kChunk = 64ull << 20;
+            sycl::event last{};
+            for (size_t off = 0; off < bytes; off += kChunk) {
+              const size_t n = std::min(kChunk, bytes - off);
+              last = cq.memcpy(static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off, n);
+            }
+            return last;
+          };
+          copy_chunked(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
+          copy_chunked(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
+          copy_chunked(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(gl)] + ks_off, ks_bytes);
+          pf_kv_ev[static_cast<size_t>(c)] = copy_chunked(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(gl)] + ks_off, ks_bytes);
+        }
+      }
+      pf_kv_layer = gl;
+    };
+    auto wait_kv_prefix = [&](int c, sycl::queue &q) {
+      CardState &S = cs[static_cast<size_t>(c)];
+      if (S.kv_bcs_on) {
+        kernels::muse_lane_wait(q, S.kv_bcs_flag, pf_kv_val[static_cast<size_t>(c)], S.kv_bcs_flag + 4);
+      } else {
+        q.ext_oneapi_submit_barrier({pf_kv_ev[static_cast<size_t>(c)]});
+      }
+    };
+
     // ---- wavefront prefill (XEN_MUSE_PF_WAVE=N): N row lanes each advance through every layer on their own; lane i's stage runs `skew`
     // stages behind lane i-1, so one lane's PCIe exchange hides under the other lanes' GEMM / attention.
     // TP4: 9 stages/layer (2 hops); TP2: 7 stages/layer (1 hop, skipping stages 3 and 7).
     // Each lane owns a private qat_aq/sa/rs region (row r0 at r0 * maxK) so no lane's prequant aliases another lane's GEMM input.
-    const bool wave_ok = !graft_on && (C == 2 || C == 4) && !(kv_host_global && kv_pf_stage) && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
+    const bool wave_ok = !graft_on && (C == 2 || C == 4) && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
         !sp.multi_slot && !sp.is_tree && qat_used(rows) && [&] {
           for (int l = 0; l < cfg.layers; ++l)
             for (int c = 0; c < C; ++c) {
@@ -2877,6 +3162,9 @@ struct EngineModel::Impl {
     if (wave_ok) {
       const std::vector<int> cut = wave_cuts(rows);
       const int N = static_cast<int>(cut.size()) - 1;
+      const int nst_check = (C == 4) ? 9 : 7;
+      const bool wave_kv_async = use_kv_async && ((N - 1) * wave_skew < 3 * nst_check);
+      if (wave_kv_async) start_kv_prefetch(next_global_layer(pl0), nullptr);
       lanes_ran = true;
       // a split call keeps its first part's flag base (the parts' flag values are the whole call's)
       if (pl0 == 0) lane_flags_refresh();
@@ -2940,6 +3228,29 @@ struct EngineModel::Impl {
         LaneCard &L = lx[static_cast<size_t>(c)], &P = lx[static_cast<size_t>(c ^ 1)];
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
+        if (L.bcs_on && C == 2) {
+          const int ring = static_cast<int>(use % static_cast<uint32_t>(LaneCard::kBcsEvRing));
+          if (L.bcs_q_used[ring][i]) L.bcs_q_ev[ring][i].wait();
+          uint8_t *sbuf = L.send1_b[par];
+          sycl::event e1 = b16
+              ? kernels::muse_lane_quant(fab.compute(static_cast<size_t>(c)), reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
+                                         sbuf + static_cast<size_t>(r0) * B, nullptr)
+              : kernels::muse_lane_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D,
+                                         sbuf + static_cast<size_t>(r0) * B, nullptr, corr);
+          L.bcs_q_ev[ring][i] = e1;
+          L.bcs_q_used[ring][i] = true;
+          ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(e1);
+          ze_event_handle_t mid = L.bcs_mid[par][i];
+          ze_event_handle_t done = L.bcs_done[par][i];
+          zeCommandListAppendMemoryCopy(L.bcs_list, P.recv1[par] + static_cast<size_t>(r0) * B, sbuf + static_cast<size_t>(r0) * B,
+                                        static_cast<size_t>(m) * B, mid, 1, &ev_q);
+          zeCommandListAppendMemoryCopy(L.bcs_list, P.flags + lane_flag_off(0, par, i), L.tab + static_cast<size_t>(val) * 4,
+                                        16, done, 1, &mid);
+          zeCommandListAppendBarrier(L.bcs_list, nullptr, 1, &done);
+          zeCommandListAppendEventReset(L.bcs_list, mid);
+          zeCommandListAppendEventReset(L.bcs_list, done);
+          return;
+        }
         sycl::event e1 = b16
             ? kernels::muse_lane_quant(fab.compute(static_cast<size_t>(c)), reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
                                        L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr)
@@ -2987,7 +3298,7 @@ struct EngineModel::Impl {
           return;
         }
         const int whop = (C == 4) ? 1 : 0;
-        const uint8_t *own_b = (C == 4 ? L.send2 : L.send1) + static_cast<size_t>(r0) * B;
+        const uint8_t *own_b = (C == 4 ? L.send2 : (L.bcs_on ? L.send1_b[par] : L.send1)) + static_cast<size_t>(r0) * B;
         const uint8_t *peer_b = (C == 4 ? L.recv2[par] : L.recv1[par]) + static_cast<size_t>(r0) * B;
         kernels::muse_lane_wait(q, L.flags + lane_flag_off(whop, par, i), val, lane_err(c));
         kernels::muse_lane_post_norm_rmsnorm_qat(
@@ -3022,10 +3333,6 @@ struct EngineModel::Impl {
                 bf16 *fd = parted && S.pf_feat ? S.pf_feat : sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
                 dflash->capture(c, q, feat_of[static_cast<size_t>(l - 1)], S.res + static_cast<size_t>(r0) * D, m, fd + static_cast<size_t>(r0) * fcols);
               }
-              if (kvqsa) {
-                const int gi = kvqsa->global_index(l);
-                if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
-              }
               wgemm(q, c, r0, m, w.qkvg4, S.qkvg_f, QKVGl_w, !wc_qkvg);
               break;
             }
@@ -3058,7 +3365,13 @@ struct EngineModel::Impl {
                 gpu::qk_prep(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k[static_cast<size_t>(l)], S.kv_v[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl,
                              HD, cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], nullptr, nullptr, posw, nullptr, QKVGl_w, QKVGl_w,
                              QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
-              if (last_kv_only) break;
+              if (last_kv_only) {
+                if (!local && kvqsa) {
+                  const int gi = kvqsa->global_index(l);
+                  if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
+                }
+                break;
+              }
               kernels::GqaShape as;
               as.hidden = D; as.q_heads = Hl; as.kv_heads = KVHl; as.cards = 1; as.card = 0; as.eps = cfg.rms_eps;
               as.kv = lay_i4 ? kernels::QsaKv::i4 : lay_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
@@ -3079,8 +3392,58 @@ struct EngineModel::Impl {
               gc.ring_pages = S.ring_pages[static_cast<size_t>(l)];
               gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
               gc.slot_pages = 0;
+              const bool stage_w = kv_pf_stage && lay_i8 && kv_host_global && !local && S.kv_pf_k && S.kv_pf_v && S.kv_pf_ks && S.kv_pf_vs && S.kv_pf_pages;
+              if (stage_w) {
+                const int p_end = static_cast<int>((pos0_single + r0 + m + 63) / 64);
+                if (p_end > 0 && p_end <= spg) {
+                  const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
+                  const size_t scale_elems = static_cast<size_t>(64) * KVHl;
+                  const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
+                  const size_t kv_off = page0 * page_elems;
+                  const size_t ks_off = page0 * scale_elems;
+                  auto stage_copy = [&](void *dst, const void *src, size_t bytes) {
+                    constexpr size_t kChunk = 64ull << 20;
+                    for (size_t off = 0; off < bytes; off += kChunk) {
+                      const size_t n = std::min(kChunk, bytes - off);
+                      q.memcpy(static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off, n);
+                    }
+                  };
+                  int p_start = 0;
+                  if (wave_kv_async && pf_kv_layer == l) {
+                    if (i == 0) wait_kv_prefix(c, q);
+                    p_start = static_cast<int>((pos0_single + r0) / 64);
+                  } else if (i > 0) {
+                    p_start = static_cast<int>((pos0_single + r0) / 64);
+                  }
+                  const int n_pg = p_end - p_start;
+                  if (n_pg > 0) {
+                    const size_t kv_t_off = static_cast<size_t>(p_start) * page_elems;
+                    const size_t ks_t_off = static_cast<size_t>(p_start) * scale_elems;
+                    const size_t kv_t_bytes = static_cast<size_t>(n_pg) * page_elems;
+                    const size_t ks_t_bytes = static_cast<size_t>(n_pg) * scale_elems * sizeof(float);
+                    stage_copy(S.kv_pf_k + kv_t_off, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]) + kv_off + kv_t_off, kv_t_bytes);
+                    stage_copy(S.kv_pf_v + kv_t_off, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]) + kv_off + kv_t_off, kv_t_bytes);
+                    stage_copy(S.kv_pf_ks + ks_t_off, S.kv_ks[static_cast<size_t>(l)] + ks_off + ks_t_off, ks_t_bytes);
+                    stage_copy(S.kv_pf_vs + ks_t_off, S.kv_vs[static_cast<size_t>(l)] + ks_off + ks_t_off, ks_t_bytes);
+                  }
+                  gc.k = S.kv_pf_k;
+                  gc.v = S.kv_pf_v;
+                  gc.ks = S.kv_pf_ks;
+                  gc.vs = S.kv_pf_vs;
+                  gc.pages = S.kv_pf_pages;
+                }
+              }
+              kernels::GqaTrainedPrefill qplan{};
+              const kernels::GqaTrainedPrefill *qplan_ptr = nullptr;
+              if (!local && kvqsa) {
+                const int gi = kvqsa->global_index(l);
+                if (gi >= 0) {
+                  qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
+                  if (qplan.pages && qplan.counts && qplan.masks) qplan_ptr = &qplan;
+                }
+              }
               kernels::gqa_attn_fa_muse(q, as, m, gc, posw, reinterpret_cast<const kernels::gqa_bf16 *>(qb), reinterpret_cast<kernels::gqa_bf16 *>(ab), local,
-                                        nullptr, nullptr, 0, nullptr, nullptr);
+                                        nullptr, nullptr, 0, nullptr, nullptr, qplan_ptr);
               if (lay_i4) {
                 if (wc_qkvg || wc_o) {
                   const gpu::CorrIn gate_corr = wc_qkvg ? gpu::CorrIn{rsp(c, r0), w.qkvg4.corr + QDl + 2 * KVDl, D / 256, ng_pad_D, QKVGl_w} : gpu::CorrIn{};
@@ -3133,6 +3496,11 @@ struct EngineModel::Impl {
             }
           }
         }
+        if (k == 1 && wave_kv_async && !local && !last_kv_only && i == N - 1 && pf_kv_layer == l) {
+          std::array<sycl::event, 4> attn_ev{};
+          for (int c = 0; c < C; ++c) attn_ev[static_cast<size_t>(c)] = fab.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier();
+          start_kv_prefetch(next_global_layer(l + 1), &attn_ev);
+        }
       };
       static const bool wtime = std::getenv("XEN_MUSE_PF_WAVE_TIME") != nullptr;
       const auto tw0 = std::chrono::steady_clock::now();
@@ -3157,58 +3525,7 @@ struct EngineModel::Impl {
                      std::chrono::duration<double, std::milli>(tw2 - tw0).count());
       }
     }
-    // Async H2D host-KV prefix DMA prefetch (Basalt-style): overlap [0..pos0_pages) of the next global layer behind the 3 intervening local layers.
-    const bool use_kv_async = !wave_ok && pf_kv_async && kv_pf_stage && kv_i8 && kv_host_global && !rs && !sp.decode_head && !sp.is_tree &&
-                              !sp.multi_slot && rows > 32 && pos0_single >= 64;
-    auto next_global_layer = [&](int from) -> int {
-      const int gl_hi = (sp.skip_head && !sp.decode_head && !debug && !cap_on && (!dflash || feat_of[static_cast<size_t>(cfg.layers - 1)] < 0))
-                            ? std::min(l_hi, cfg.layers - 1)
-                            : l_hi;
-      for (int gl = from; gl < gl_hi; ++gl)
-        if (cfg.local[static_cast<size_t>(gl)] == 0) return gl;
-      return -1;
-    };
-    int pf_kv_layer = -1;
-    std::array<sycl::event, 4> pf_kv_ev{};
-    auto start_kv_prefetch = [&](int gl, const std::array<sycl::event, 4> *after) {
-      pf_kv_layer = -1;
-      if (!use_kv_async || gl < 0) return;
-      const int pfx_pages = static_cast<int>(pos0_single / 64);
-      if (pfx_pages <= 0) return;
-      for (int c = 0; c < C; ++c) {
-        CardState &S = cs[static_cast<size_t>(c)];
-        const int spg = S.slot_pages[static_cast<size_t>(gl)];
-        if (!S.kv_copy_q || !S.kv_pf_k || !S.kv_pf_v || !S.kv_pf_ks || !S.kv_pf_vs || pfx_pages > spg) return;
-      }
-      const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
-      const size_t scale_elems = static_cast<size_t>(64) * KVHl;
-      const size_t kv_bytes = static_cast<size_t>(pfx_pages) * page_elems;
-      const size_t ks_bytes = static_cast<size_t>(pfx_pages) * scale_elems * sizeof(float);
-      for (int c = 0; c < C; ++c) {
-        CardState &S = cs[static_cast<size_t>(c)];
-        sycl::queue &cq = *S.kv_copy_q;
-        const int spg = S.slot_pages[static_cast<size_t>(gl)];
-        const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
-        const size_t kv_off = page0 * page_elems;
-        const size_t ks_off = page0 * scale_elems;
-        if (after) cq.ext_oneapi_submit_barrier({(*after)[static_cast<size_t>(c)]});
-        auto copy_chunked = [&](void *dst, const void *src, size_t bytes) -> sycl::event {
-          constexpr size_t kChunk = 64ull << 20;
-          sycl::event last{};
-          for (size_t off = 0; off < bytes; off += kChunk) {
-            const size_t n = std::min(kChunk, bytes - off);
-            last = cq.memcpy(static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off, n);
-          }
-          return last;
-        };
-        copy_chunked(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
-        copy_chunked(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
-        copy_chunked(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(gl)] + ks_off, ks_bytes);
-        pf_kv_ev[static_cast<size_t>(c)] = copy_chunked(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(gl)] + ks_off, ks_bytes);
-      }
-      pf_kv_layer = gl;
-    };
-    if (use_kv_async) start_kv_prefetch(next_global_layer(l_lo), nullptr);
+    if (!wave_ok && use_kv_async) start_kv_prefetch(next_global_layer(l_lo), nullptr);
     for (int l = l_lo; l < (wave_ok ? 0 : l_hi); ++l) {
       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
       const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
@@ -3463,7 +3780,7 @@ struct EngineModel::Impl {
                 if (use_kv_async && pf_kv_layer == l) {
                   const int pfx_pages = static_cast<int>(pos0_single / 64);
                   const int tail_pages = used_pages - pfx_pages;
-                  q.ext_oneapi_submit_barrier({pf_kv_ev[static_cast<size_t>(c)]});
+                  wait_kv_prefix(c, q);
                   if (tail_pages > 0) {
                     const size_t kv_t_off = static_cast<size_t>(pfx_pages) * page_elems;
                     const size_t ks_t_off = static_cast<size_t>(pfx_pages) * scale_elems;
@@ -3498,14 +3815,16 @@ struct EngineModel::Impl {
               if (gi >= 0) {
                 auto tq0 = now();
                 if (!sp.decode_head || cnt > MuseKvQsa::kMaxDecodeRows) {
-                  kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single, cnt, S.xn);
+                  qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single, cnt, S.xn);
+                  if (qplan.pages && qplan.counts && qplan.masks) qplan_ptr = &qplan;
                 } else {
                   qplan = kvqsa->decode_plan(c, q, gi, sp.slot0, S.pos_word_d, cnt, S.xn, sp.is_verify);
                   qplan_ptr = &qplan;
                 }
-                if (do_p) { q.wait(); PA.kvqsa_ms += ms(tq0, now()); t0 = now(); }
+                if (do_p && c == 0) { q.wait(); PA.kvqsa_ms += ms(tq0, now()); }
               }
             }
+            if (do_p && c == 0) t0 = now();
             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
                                       reinterpret_cast<kernels::gqa_bf16 *>(S.attn_b), local,
                                       (sp.is_tree && !wide_t) ? S.tree_rec_d : nullptr, nullptr, 0,
@@ -3872,8 +4191,11 @@ struct EngineModel::Impl {
       }
     }
     if (pf_kv_layer >= 0) {
-      for (int c = 0; c < C; ++c)
-        if (cs[static_cast<size_t>(c)].kv_copy_q) cs[static_cast<size_t>(c)].kv_copy_q->wait();
+      for (int c = 0; c < C; ++c) {
+        auto &S = cs[static_cast<size_t>(c)];
+        if (S.kv_bcs_on) bcs_drain(S.kv_bcs_list, S.kv_bcs_sync_ev);
+        else if (S.kv_copy_q) S.kv_copy_q->wait();
+      }
       pf_kv_layer = -1;
     }
     if (!final_part) {
