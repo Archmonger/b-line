@@ -83,8 +83,10 @@ class MuseKvQsa {
   // High-context sparse prefill: updates k_blk/k_raw_ring and, when pos0 >= XEN_MUSE_PF_QSA_MIN (default 65536)
   // and XEN_MUSE_PF_QSA != 0, scores pooled query groups via Xe2 FP16 XMX DPAS and builds a GqaTrainedPrefill plan.
   // Returns an empty plan when below the sparse threshold (caller runs dense attention).
+  // block_rows: query rows per sparse-plan block (16 for the i8/8-row kernels, 32/64 for the
+  // 16-row int4 prefill kernel). Values above 16 fall back to 16 when cnt <= 128.
   kernels::GqaTrainedPrefill prefill_plan(int card, sycl::queue &q, int gi, int slot, int64_t pos0, int cnt,
-                                          const sycl::ext::oneapi::bfloat16 *xn);
+                                          const sycl::ext::oneapi::bfloat16 *xn, int block_rows = 16);
 
   // Decode / verify path (1 <= cnt <= 32, single slot): project [Q0..Q3|K], norm, stage/commit K,
   // score all complete prior blocks, select top-K blocks per row via on-GPU radix histogram, and compact pages/masks.
@@ -148,6 +150,7 @@ class MuseKvQsa {
     int32_t *pf_plan_counts = nullptr;   // [rows_max/16] int32
     uint16_t *pf_plan_masks = nullptr;   // [rows_max * max_pages] uint16
     uint32_t *pf_page_used = nullptr;    // [(rows_max/16) * max_pages] uint32
+    uint32_t *pf_plan_subtiles = nullptr; // [(rows_max/16) * max_pages] uint32, indexed by compacted page walk
   };
 
   int hidden_ = 0;

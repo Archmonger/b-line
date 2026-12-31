@@ -36,6 +36,8 @@ class MuseQsaPfHistK;
 class MuseQsaPfThreshK;
 class MuseQsaPfPackMasksK;
 class MuseQsaPfCompactPagesK;
+class MuseQsaPfSubtilesK;
+class MuseQsaPfSubtilesK32;
 class MuseQsaDecodePrepK;
 class MuseQsaDecodeFlushK;
 class MuseQsaCommitAcceptedK;
@@ -132,6 +134,7 @@ MuseKvQsa::~MuseKvQsa() {
     if (cd.pf_plan_counts) sycl::free(cd.pf_plan_counts, q);
     if (cd.pf_plan_masks) sycl::free(cd.pf_plan_masks, q);
     if (cd.pf_page_used) sycl::free(cd.pf_page_used, q);
+    if (cd.pf_plan_subtiles) sycl::free(cd.pf_plan_subtiles, q);
   }
 }
 
@@ -387,8 +390,9 @@ void MuseKvQsa::prefill_keys(int card, sycl::queue &q, int gi, int slot, int64_t
 }
 
 kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int gi, int slot, int64_t pos0, int cnt,
-                                                   const bf16 *xn) {
+                                                   const bf16 *xn, int block_rows) {
   if (gi < 0 || gi >= n_global_ || cnt <= 0) return {};
+  const int br = (block_rows == 32 || block_rows == 64) && cnt > 128 ? block_rows : 16;
   static const bool pf_qsa_on = [] {
     const char *e = std::getenv("XEN_MUSE_PF_QSA");
     return !e || std::string(e) != "0";
@@ -416,6 +420,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
   }
 
   CardData &cd = cards_[static_cast<size_t>(card)];
+  // Size the scratch for the finest (16-row) plan so a later short plan still fits.
   const int max_blks_wg = (rows_max_ + 15) / 16;
   if (!cd.pf_q_h) {
     size_t vram_pf = 0;
@@ -424,6 +429,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
     cd.pf_plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg), vram_pf);
     cd.pf_plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(rows_max_) * static_cast<size_t>(max_pages_), vram_pf);
     cd.pf_page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(max_pages_), vram_pf);
+    cd.pf_plan_subtiles = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(max_pages_), vram_pf);
     if (card == 0) {
       std::fprintf(stderr, "muse: KVQSA sparse prefill active (min_pos=%lld, top_k=%d, stride=%d, %.1f MiB/card)\n",
                    static_cast<long long>(pf_min_pos), pf_topk, pf_stride, static_cast<double>(vram_pf) / 1048576.0);
@@ -446,11 +452,12 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
   int32_t *plan_counts = cd.pf_plan_counts;
   uint16_t *plan_masks = cd.pf_plan_masks;
   uint32_t *page_used = cd.pf_page_used;
+  uint32_t *plan_subtiles = cd.pf_plan_subtiles;
   const float eps = eps_;
   const int max_b = max_blocks_;
   const int max_p = max_pages_;
   const int n_total_pages = static_cast<int>(std::min<int64_t>((pos0 + cnt + kPageSize - 1) / kPageSize, max_pages_));
-  const int n_blks_wg = (cnt + 15) / 16;
+  const int n_blks_wg = (cnt + br - 1) / br;
   const int n_qgrp = (cnt + pf_stride - 1) / pf_stride;
   const int stride = pf_stride;
   const int topk_val = pf_topk;
@@ -702,7 +709,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
           const int tid = (wg % kPackWgsPerRow) * kPackThreads + static_cast<int>(it.get_local_id(0));
           const int row0 = (g0 + t) * stride;
           const int row1 = sycl::min(row0 + stride, cnt);
-          const int blk = row0 / 16;
+          const int blk = row0 / br;
           const float *rsc = scores + static_cast<size_t>(t) * max_b;
           const float cut_f = thresh_cut[t];
           for (int p = tid; p < seam_page; p += kPackStride) {
@@ -751,12 +758,75 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
         if (lid == 0) plan_counts[blk] = static_cast<int32_t>(base);
       });
 
+  // 5. Per compacted page, the union of row masks in 16-token subtiles. Low 4 bits are the
+  // block-wide union (what staging may skip); bits 4..7 and 8..11 are the same nibble per
+  // eight-row bundle, matching GqaTrainedPrefill's subtile convention for attn_i4.
+  if (br == 16) q.parallel_for<MuseQsaPfSubtilesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          const int r0 = blk * 16;
+          const int rn = sycl::min(r0 + 16, cnt);
+          uint32_t work = 0u;
+          for (int r = r0; r < rn; r += 8) {
+            uint16_t bits = 0u;
+            const int re = sycl::min(r + 8, rn);
+            for (int j = r; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble | (nibble << (4 + (r - r0) / 2));
+          }
+          dst_sub[w] = work;
+        }
+      });
+
+  // 5b. For wider blocks (32/64 rows) the low 4 bits still describe the block-wide
+  // staging union, while bits 4 + 4*item hold one nibble per 16-row item so the trained
+  // kernel can skip a whole item when its row range has no selected 4-token block.
+  else if (br == 32 || br == 64) q.parallel_for<MuseQsaPfSubtilesK32>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          const int r0 = blk * br;
+          const int rn = sycl::min(r0 + br, cnt);
+          uint32_t work = 0u;
+          for (int it16 = 0; it16 < br / 16; ++it16) {
+            const int rs = r0 + it16 * 16;
+            const int re = sycl::min(rs + 16, rn);
+            uint16_t bits = 0u;
+            for (int j = rs; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble;
+            work |= nibble << (4 + 4 * it16);
+          }
+          dst_sub[w] = work;
+        }
+      });
+
   kernels::GqaTrainedPrefill plan;
   plan.pages = plan_pages;
   plan.counts = plan_counts;
   plan.masks = plan_masks;
+  plan.subtiles = plan_subtiles;
   plan.pitch = max_p;
-  plan.rows_per_group = 16;
+  plan.rows_per_group = br;
   return plan;
 }
 

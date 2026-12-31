@@ -2213,8 +2213,9 @@ struct EngineModel::Impl {
         const size_t sn = static_cast<size_t>(glob_pages) * 64 * static_cast<size_t>(hkv_l);
         S.kv_pf_k = alloc<uint8_t>(c, pn);
         S.kv_pf_v = alloc<uint8_t>(c, pn);
-        S.kv_pf_ks = alloc<float>(c, sn);
-        S.kv_pf_vs = alloc<float>(c, sn);
+        // INT4 uses two packed uint32 (bf16 scale, bf16 zero) per (token, KV head): twice the INT8 float scale count.
+        S.kv_pf_ks = alloc<float>(c, sn * 2);
+        S.kv_pf_vs = alloc<float>(c, sn * 2);
         S.kv_pf_pages = alloc<int32_t>(c, static_cast<size_t>(glob_pages));
         std::vector<int32_t> pf_pt(static_cast<size_t>(glob_pages));
         for (size_t i = 0; i < pf_pt.size(); ++i) pf_pt[i] = static_cast<int32_t>(i);
@@ -2988,6 +2989,10 @@ struct EngineModel::Impl {
     auto t_step0 = now(), t0 = t_step0;
     const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
     static const bool kvqsa_graphs = [] { const char *e = std::getenv("XEN_MUSE_KVQSA_GRAPHS"); return !e || std::string(e) != "0"; }();
+    static const bool i4_attn_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return !e || std::string(e) != "0"; }();
+    const int qsa_br = (i4_attn_on && kv_i4 && !kv_i8 && (Hl == KVHl * 8 || Hl == KVHl * 16))
+                           ? (Hl == KVHl * 8 ? 64 : 32)
+                           : 16;
     const bool use_graph = sp.decode_head && graphs_on &&
                            (!kvqsa || (kvqsa_graphs && rows <= MuseKvQsa::kMaxDecodeRows && sp.n_segs <= MuseKvQsa::kMaxSegments)) &&
                            rows <= head_rows &&
@@ -3101,7 +3106,7 @@ struct EngineModel::Impl {
         if (cfg.local[static_cast<size_t>(gl)] == 0) return gl;
       return -1;
     };
-    const bool use_kv_async = pf_kv_async && kv_pf_stage && kv_i8 && kv_host_global && !rs && !sp.decode_head && !sp.is_tree &&
+    const bool use_kv_async = pf_kv_async && kv_pf_stage && (kv_i8 || kv_i4) && kv_host_global && !rs && !sp.decode_head && !sp.is_tree &&
                               !sp.multi_slot && rows > 32 && pos0_single >= 64;
     int pf_kv_layer = -1;
     std::array<sycl::event, 4> pf_kv_ev{};
@@ -3116,8 +3121,9 @@ struct EngineModel::Impl {
         const int spg = S.slot_pages[static_cast<size_t>(gl)];
         if ((!S.kv_bcs_on && !S.kv_copy_q) || !S.kv_pf_k || !S.kv_pf_v || !S.kv_pf_ks || !S.kv_pf_vs || pfx_pages > spg) return;
       }
-      const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
-      const size_t scale_elems = static_cast<size_t>(64) * KVHl;
+      const bool gi4 = layer_is_i4(gl);
+      const size_t page_elems = static_cast<size_t>(64) * KVHl * (gi4 ? HD / 2 : HD);
+      const size_t scale_elems = static_cast<size_t>(64) * KVHl * (gi4 ? 2 : 1);  // floats-equivalent: uint32 words for INT4
       const size_t kv_bytes = static_cast<size_t>(pfx_pages) * page_elems;
       const size_t ks_bytes = static_cast<size_t>(pfx_pages) * scale_elems * sizeof(float);
       for (int c = 0; c < C; ++c) {
@@ -3126,6 +3132,14 @@ struct EngineModel::Impl {
         const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
         const size_t kv_off = page0 * page_elems;
         const size_t ks_off = page0 * scale_elems;
+        const uint8_t *src_k = gi4 ? S.kv_k4[static_cast<size_t>(gl)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]);
+        const uint8_t *src_v = gi4 ? S.kv_v4[static_cast<size_t>(gl)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]);
+        const uint8_t *src_ks = gi4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(gl)])
+                                    : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(gl)]);
+        const uint8_t *src_vs = gi4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(gl)])
+                                    : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(gl)]);
+        uint8_t *dst_ks = reinterpret_cast<uint8_t *>(S.kv_pf_ks);
+        uint8_t *dst_vs = reinterpret_cast<uint8_t *>(S.kv_pf_vs);
         if (S.kv_bcs_on) {
           const uint32_t u = ++S.kv_bcs_use;
           const uint32_t val = (u % 4094u) + 1u;
@@ -3146,10 +3160,10 @@ struct EngineModel::Impl {
               prev = sig;
             }
           };
-          bcs_copy_chunked(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
-          bcs_copy_chunked(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
-          bcs_copy_chunked(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(gl)] + ks_off, ks_bytes);
-          bcs_copy_chunked(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(gl)] + ks_off, ks_bytes);
+          bcs_copy_chunked(S.kv_pf_k, src_k + kv_off, kv_bytes);
+          bcs_copy_chunked(S.kv_pf_v, src_v + kv_off, kv_bytes);
+          bcs_copy_chunked(dst_ks, src_ks + ks_off, ks_bytes);
+          bcs_copy_chunked(dst_vs, src_vs + ks_off, ks_bytes);
           ze_event_handle_t done = S.kv_bcs_ev[ev_i++];
           zeCommandListAppendMemoryCopy(S.kv_bcs_list, S.kv_bcs_flag, S.kv_bcs_tab + static_cast<size_t>(val) * 4,
                                         16, done, prev ? 1u : 0u, prev ? &prev : nullptr);
@@ -3167,10 +3181,10 @@ struct EngineModel::Impl {
             }
             return last;
           };
-          copy_chunked(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
-          copy_chunked(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]) + kv_off, kv_bytes);
-          copy_chunked(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(gl)] + ks_off, ks_bytes);
-          pf_kv_ev[static_cast<size_t>(c)] = copy_chunked(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(gl)] + ks_off, ks_bytes);
+          copy_chunked(S.kv_pf_k, src_k + kv_off, kv_bytes);
+          copy_chunked(S.kv_pf_v, src_v + kv_off, kv_bytes);
+          copy_chunked(dst_ks, src_ks + ks_off, ks_bytes);
+          pf_kv_ev[static_cast<size_t>(c)] = copy_chunked(dst_vs, src_vs + ks_off, ks_bytes);
         }
       }
       pf_kv_layer = gl;
@@ -3437,12 +3451,13 @@ struct EngineModel::Impl {
               gc.ring_pages = S.ring_pages[static_cast<size_t>(l)];
               gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
               gc.slot_pages = 0;
-              const bool stage_w = kv_pf_stage && lay_i8 && kv_host_global && !local && S.kv_pf_k && S.kv_pf_v && S.kv_pf_ks && S.kv_pf_vs && S.kv_pf_pages;
+              const bool stage_w = kv_pf_stage && (lay_i4 || lay_i8) && kv_host_global && !local && S.kv_pf_k && S.kv_pf_v && S.kv_pf_ks && S.kv_pf_vs && S.kv_pf_pages;
               if (stage_w) {
                 const int p_end = static_cast<int>((pos0_single + r0 + m + 63) / 64);
                 if (p_end > 0 && p_end <= spg) {
-                  const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
-                  const size_t scale_elems = static_cast<size_t>(64) * KVHl;
+                  const bool si4 = lay_i4;
+                  const size_t page_elems = static_cast<size_t>(64) * KVHl * (si4 ? HD / 2 : HD);
+                  const size_t scale_elems = static_cast<size_t>(64) * KVHl * (si4 ? 2 : 1);  // floats-equivalent: uint32 words for INT4
                   const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
                   const size_t kv_off = page0 * page_elems;
                   const size_t ks_off = page0 * scale_elems;
@@ -3466,10 +3481,17 @@ struct EngineModel::Impl {
                     const size_t ks_t_off = static_cast<size_t>(p_start) * scale_elems;
                     const size_t kv_t_bytes = static_cast<size_t>(n_pg) * page_elems;
                     const size_t ks_t_bytes = static_cast<size_t>(n_pg) * scale_elems * sizeof(float);
-                    stage_copy(S.kv_pf_k + kv_t_off, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]) + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(S.kv_pf_v + kv_t_off, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]) + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(S.kv_pf_ks + ks_t_off, S.kv_ks[static_cast<size_t>(l)] + ks_off + ks_t_off, ks_t_bytes);
-                    stage_copy(S.kv_pf_vs + ks_t_off, S.kv_vs[static_cast<size_t>(l)] + ks_off + ks_t_off, ks_t_bytes);
+                    const uint8_t *src_k = si4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
+                    const uint8_t *src_v = si4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
+                    const uint8_t *src_ks = si4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
+                                                : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
+                    const uint8_t *src_vs = si4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
+                                                : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
+                    const size_t ks_b_off = ks_off * sizeof(float), ks_b_step = ks_t_off * sizeof(float);
+                    stage_copy(S.kv_pf_k + kv_t_off, src_k + kv_off + kv_t_off, kv_t_bytes);
+                    stage_copy(S.kv_pf_v + kv_t_off, src_v + kv_off + kv_t_off, kv_t_bytes);
+                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_ks) + ks_b_step, src_ks + ks_b_off + ks_b_step, ks_t_bytes);
+                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_vs) + ks_b_step, src_vs + ks_b_off + ks_b_step, ks_t_bytes);
                   }
                   gc.k = S.kv_pf_k;
                   gc.v = S.kv_pf_v;
@@ -3483,7 +3505,7 @@ struct EngineModel::Impl {
               if (!local && kvqsa) {
                 const int gi = kvqsa->global_index(l);
                 if (gi >= 0) {
-                  qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
+                  qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D, qsa_br);
                   if (qplan.pages && qplan.counts && qplan.masks) qplan_ptr = &qplan;
                 }
               }
@@ -3815,13 +3837,14 @@ struct EngineModel::Impl {
             // XEN_MUSE_PF_KV_STAGE: a prompt chunk's query blocks each re-read the slot's whole global KV prefix. From
             // host RAM that is PCIe-bound and grows with depth; copy the used pages once per layer into VRAM scratch
             // (contiguous, identity page table) and attend there. Host RAM stays the canonical copy.
-            const bool stage_this = kv_pf_stage && kv_i8 && kv_host_global && !local && !rs && !sp.decode_head && !sp.is_tree && cnt > 32;
+            const bool stage_this = kv_pf_stage && (lay_i4 || lay_i8) && kv_host_global && !local && !rs && !sp.decode_head && !sp.is_tree && cnt > 32;
             bool staged_async = false;
             if (stage_this) {
               const int used_pages = static_cast<int>((pos0_single + cnt + 63) / 64);
               if (used_pages > 0 && used_pages <= spg && S.kv_pf_k && S.kv_pf_v && S.kv_pf_ks && S.kv_pf_vs && S.kv_pf_pages) {
-                const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
-                const size_t scale_elems = static_cast<size_t>(64) * KVHl;
+                const bool si4 = lay_i4;
+                const size_t page_elems = static_cast<size_t>(64) * KVHl * (si4 ? HD / 2 : HD);
+                const size_t scale_elems = static_cast<size_t>(64) * KVHl * (si4 ? 2 : 1);  // floats-equivalent: uint32 words for INT4
                 const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
                 const size_t kv_off = page0 * page_elems;
                 const size_t ks_off = page0 * scale_elems;
@@ -3841,19 +3864,33 @@ struct EngineModel::Impl {
                     const size_t ks_t_off = static_cast<size_t>(pfx_pages) * scale_elems;
                     const size_t kv_t_bytes = static_cast<size_t>(tail_pages) * page_elems;
                     const size_t ks_t_bytes = static_cast<size_t>(tail_pages) * scale_elems * sizeof(float);
-                    stage_copy(S.kv_pf_k + kv_t_off, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]) + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(S.kv_pf_v + kv_t_off, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]) + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(S.kv_pf_ks + ks_t_off, S.kv_ks[static_cast<size_t>(l)] + ks_off + ks_t_off, ks_t_bytes);
-                    stage_copy(S.kv_pf_vs + ks_t_off, S.kv_vs[static_cast<size_t>(l)] + ks_off + ks_t_off, ks_t_bytes);
+                    const uint8_t *src_k = si4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
+                    const uint8_t *src_v = si4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
+                    const uint8_t *src_ks = si4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
+                                                : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
+                    const uint8_t *src_vs = si4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
+                                                : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
+                    const size_t ks_b_off = ks_off * sizeof(float), ks_b_step = ks_t_off * sizeof(float);
+                    stage_copy(S.kv_pf_k + kv_t_off, src_k + kv_off + kv_t_off, kv_t_bytes);
+                    stage_copy(S.kv_pf_v + kv_t_off, src_v + kv_off + kv_t_off, kv_t_bytes);
+                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_ks) + ks_b_step, src_ks + ks_b_off + ks_b_step, ks_t_bytes);
+                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_vs) + ks_b_step, src_vs + ks_b_off + ks_b_step, ks_t_bytes);
                   }
                   staged_async = true;
                 } else {
                   const size_t kv_bytes = static_cast<size_t>(used_pages) * page_elems;
                   const size_t ks_bytes = static_cast<size_t>(used_pages) * scale_elems * sizeof(float);
-                  stage_copy(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]) + kv_off, kv_bytes);
-                  stage_copy(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]) + kv_off, kv_bytes);
-                  stage_copy(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(l)] + ks_off, ks_bytes);
-                  stage_copy(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(l)] + ks_off, ks_bytes);
+                  const uint8_t *src_k = si4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
+                  const uint8_t *src_v = si4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
+                  const uint8_t *src_ks = si4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
+                                              : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
+                  const uint8_t *src_vs = si4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
+                                              : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
+                  const size_t ks_b_off = ks_off * sizeof(float);
+                  stage_copy(S.kv_pf_k, src_k + kv_off, kv_bytes);
+                  stage_copy(S.kv_pf_v, src_v + kv_off, kv_bytes);
+                  stage_copy(S.kv_pf_ks, src_ks + ks_b_off, ks_bytes);
+                  stage_copy(S.kv_pf_vs, src_vs + ks_b_off, ks_bytes);
                 }
                 gc.k = S.kv_pf_k;
                 gc.v = S.kv_pf_v;
@@ -3870,7 +3907,7 @@ struct EngineModel::Impl {
               if (gi >= 0) {
                 auto tq0 = now();
                 if (!sp.decode_head || cnt > MuseKvQsa::kMaxDecodeRows) {
-                  qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single, cnt, S.xn);
+                  qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single, cnt, S.xn, qsa_br);
                   if (qplan.pages && qplan.counts && qplan.masks) qplan_ptr = &qplan;
                 } else {
                   qplan = kvqsa->decode_plan(c, q, gi, sp.slot0, S.pos_word_d, cnt, S.xn, sp.is_verify);
