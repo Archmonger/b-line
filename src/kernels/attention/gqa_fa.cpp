@@ -684,7 +684,7 @@ sycl::event attn_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   float *tbuf = tp.buf;
   return q.parallel_for<GqaMuseI4K<G, QB, FL, PL, TRAINED>>(
       sycl::nd_range<1>(static_cast<size_t>(whole + tail * split) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<2 * TB * kBufBytes>();
+        esimd::slm_init<2 * TB * kBufBytes + 2 * TB * 512>();
         const int gg = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
         const bool part = gg >= whole;
         const int tu = part ? (gg - whole) / split : 0, sp = part ? (gg - whole) % split : 0;
@@ -829,6 +829,26 @@ sycl::event attn_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               }
             }
           }
+          // Stage each tile's K scale/zero table once into SLM. Every item used to reload the
+          // same 512 bytes from global for its shared tile; with 32 items per group that was
+          // 16 KB of duplicate scale traffic per 64-token tile.
+          // Split each 512-byte scale table into four 128-byte chunks and give them
+          // to items that carry only one data unit, so staging stays balanced.
+          const int scale_item0 = NI - TB * 4;
+#pragma unroll
+          for (int wi = 0; wi < TB; ++wi) {
+            const int w = w0 + wi;
+            if (w >= ntiles) continue;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              if (i == scale_item0 + wi * 4 + c) {
+                const size_t sslot = slot_of(w);
+                const uint32_t soff = static_cast<uint32_t>(2 * TB * kBufBytes + ((w - tlo) % (2 * TB)) * 512 + c * 128);
+                esimd::simd<uint32_t, 32> kw = esimd::block_load<uint32_t, 32>(ksp + sslot * 2 + c * 32);
+                esimd::slm_block_store<uint32_t, 32>(soff, kw);
+              }
+            }
+          }
         };
         auto prefetch = [&](int w) SYCL_ESIMD_FUNCTION {
           const size_t slot = slot_of(w);
@@ -857,7 +877,6 @@ sycl::event attn_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           const uint32_t boff = static_cast<uint32_t>(((w - tlo) % (2 * TB)) * kBufBytes);
           const int tile = tile_at(w);
           const int t0 = tile * kTile, nt = ntok - t0 < kTile ? ntok - t0 : kTile;
-          const size_t slot = slot_of(w);
           bool open = !TRAINED && t0 + kTile <= (tree_ancm ? tree_p0 : p0);
           if constexpr (FL) open = open && (win <= 0 || t0 > esimd::hmax<int32_t>(wpos) - win);
           bool skip_item = false;
@@ -886,7 +905,8 @@ sycl::event attn_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           // the tile's scales and minima [half][token]; a slot past the block's rows may hold anything: 0
           esimd::simd<float, 2 * kTile> ks, kz;
           {
-            esimd::simd<uint32_t, 128> kw = esimd::block_load<uint32_t, 128>(ksp + slot * 2);
+            const uint32_t sc_off = static_cast<uint32_t>(2 * TB * kBufBytes + ((w - tlo) % (2 * TB)) * 512);
+            esimd::simd<uint32_t, 128> kw = esimd::slm_block_load<uint32_t, 128>(sc_off);
             if constexpr (PL) qk_hi(0), qk_next(q0);  // (issued while the scales are on their way)
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
@@ -1917,8 +1937,10 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
   constexpr float kmul = 0.08838834764831845f;
   constexpr int kVo = 2 * kSubs * 512;                    // K operands [dh][sub]: 4 KB
   constexpr int kHalf = kVo + kSubs * kDc * 512;          // V operands [sub][dc]: 16 KB
+  constexpr int kScales = 512;                            // K scales/zero for all 64 tokens of one tile
+  constexpr int kTileBytes = kHalf + kScales;             // one staged tile including its scales
   constexpr int kPart = 8 * kD + 16;
-  constexpr int kSlm = 2 * kHalf + NI * 2048;             // two tiles + q codes (two 4-bit planes, 16 rows each)
+  constexpr int kSlm = 2 * kTileBytes + NI * 2048;        // two tiles + q codes (two 4-bit planes, 16 rows each)
   static_assert(kSlm <= 128 * 1024);
   const int hq = s.hq(), hkv = s.hkv(), W = (m + QB - 1) / QB * hkv, tail = tp.tail, split = tail ? tp.split : 1, whole = W - tail;
   const int win = FL ? s.window : 0, ring = FL ? c.ring_pages : 0;
@@ -1953,7 +1975,7 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
       return (static_cast<size_t>(pages[FL && ring > 0 ? t % ring : t]) * hkv + kvh) * kPage;
     };
     const int rg16 = i / G, h = i % G;
-    const uint32_t q_at = static_cast<uint32_t>(2 * kHalf + i * 2048);
+    const uint32_t q_at = static_cast<uint32_t>(2 * kTileBytes + i * 2048);
     esimd::simd<float, 16> sq;
     esimd::simd<float, 32> qs2;  // [dim half][row] sums of the q codes
     esimd::simd<int32_t, 16> rpos;
@@ -2004,7 +2026,7 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
       if (w >= ntiles) return;
       const int tile = tile_at(w);
       const size_t slot = slot_of(w);
-      const uint32_t at = static_cast<uint32_t>(((w - tlo) & 1) * kHalf);
+      const uint32_t at = static_cast<uint32_t>(((w - tlo) & 1) * kTileBytes);
       const int nt = ntok - tile * kTile;
       const uint32_t sw = sub_work(w);
 #pragma unroll 1
@@ -2047,9 +2069,16 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
             b.template select<128, 2>(0) = esimd::simd<bf16, 128>(lo * s128 + z128);
             b.template select<128, 2>(1) = esimd::simd<bf16, 128>(hi * s128 + z128);
             if (live < 16) b.merge(esimd::simd<bf16, 256>(0.f), rowi >= live);
-            esimd::slm_block_store<bf16, 256>(at + static_cast<uint32_t>(kVo + (sub * kDc + q32 * 2 + d2) * 512), v_operand(b));
+          esimd::slm_block_store<bf16, 256>(at + static_cast<uint32_t>(kVo + (sub * kDc + q32 * 2 + d2) * 512), v_operand(b));
           }
         }
+      }
+      // Items 24 and 25 would be idle in the data loop; item 24 stages the tile's
+      // complete K scale/zero table so every item reads it from SLM instead of
+      // issuing the same 512-byte VRAM load 32 times per page.
+      if (i == 24) {
+        esimd::simd<uint32_t, 128> kw = esimd::block_load<uint32_t, 128>(ksp + slot * 2);
+        esimd::slm_block_store<uint32_t, 128>(at + static_cast<uint32_t>(kHalf), kw);
       }
     };
     esimd::simd<float, 2 * kDc * 128> oa(0.f);  // [half][16 dims][row]
@@ -2075,9 +2104,8 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
       }
       if (!skip_item) {
       const int tile = tile_at(w);
-      const uint32_t at = static_cast<uint32_t>(((w - tlo) & 1) * kHalf);
+      const uint32_t at = static_cast<uint32_t>(((w - tlo) & 1) * kTileBytes);
       const int t0 = tile * kTile, nt = ntok - t0 < kTile ? ntok - t0 : kTile;
-      const size_t slot = slot_of(w);
       const bool open0 = t0 + kTile <= p0;
       esimd::simd<float, 2 * kSubs * 128> S;  // [half][sub][row][16 tokens]
       S = 0.f;
@@ -2088,7 +2116,7 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
         }
         const esimd::simd<uint8_t, 512> kb0 = esimd::slm_block_load<uint8_t, 512>(at + static_cast<uint32_t>(sub * 512));
         const esimd::simd<uint8_t, 512> kb1 = esimd::slm_block_load<uint8_t, 512>(at + static_cast<uint32_t>((kSubs + sub) * 512));
-        esimd::simd<uint32_t, 32> kw = esimd::block_load<uint32_t, 32>(ksp + (slot + sub * 16) * 2);
+        esimd::simd<uint32_t, 32> kw = esimd::slm_block_load<uint32_t, 32>(at + static_cast<uint32_t>(kHalf + sub * 128));
         esimd::simd<float, 16> ksf[2], kzf[2];
         const int live = nt - sub * 16;
 #pragma unroll

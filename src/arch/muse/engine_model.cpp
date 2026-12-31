@@ -2990,9 +2990,14 @@ struct EngineModel::Impl {
     const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
     static const bool kvqsa_graphs = [] { const char *e = std::getenv("XEN_MUSE_KVQSA_GRAPHS"); return !e || std::string(e) != "0"; }();
     static const bool i4_attn_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return !e || std::string(e) != "0"; }();
-    const int qsa_br = (i4_attn_on && kv_i4 && !kv_i8 && (Hl == KVHl * 8 || Hl == KVHl * 16))
-                           ? (Hl == KVHl * 8 ? 64 : 32)
-                           : 16;
+    static const int qsa_br_env = [] { const char *e = std::getenv("XEN_MUSE_QSA_BR"); return e ? std::atoi(e) : 0; }();
+    int qsa_br = (i4_attn_on && kv_i4 && !kv_i8 && (Hl == KVHl * 8 || Hl == KVHl * 16))
+                     ? (Hl == KVHl * 8 ? 64 : 32)
+                     : 16;
+    if (i4_attn_on && kv_i4 && !kv_i8) {
+      const int def = (Hl == KVHl * 8 ? 64 : (Hl == KVHl * 16 ? 32 : 16));
+      if (qsa_br_env == 16 || qsa_br_env == def) qsa_br = qsa_br_env;
+    }
     const bool use_graph = sp.decode_head && graphs_on &&
                            (!kvqsa || (kvqsa_graphs && rows <= MuseKvQsa::kMaxDecodeRows && sp.n_segs <= MuseKvQsa::kMaxSegments)) &&
                            rows <= head_rows &&

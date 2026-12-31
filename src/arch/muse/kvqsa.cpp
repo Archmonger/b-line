@@ -38,6 +38,8 @@ class MuseQsaPfPackMasksK;
 class MuseQsaPfCompactPagesK;
 class MuseQsaPfSubtilesK;
 class MuseQsaPfSubtilesK32;
+class MuseQsaPlanSubtilesK;
+class MuseQsaPlanSubtilesMultiK;
 class MuseQsaDecodePrepK;
 class MuseQsaDecodeFlushK;
 class MuseQsaCommitAcceptedK;
@@ -120,6 +122,7 @@ MuseKvQsa::~MuseKvQsa() {
     if (cd.plan_pages) sycl::free(cd.plan_pages, q);
     if (cd.plan_counts) sycl::free(cd.plan_counts, q);
     if (cd.plan_masks) sycl::free(cd.plan_masks, q);
+    if (cd.plan_subtiles) sycl::free(cd.plan_subtiles, q);
     if (cd.page_used) sycl::free(cd.page_used, q);
     if (cd.global_hist) sycl::free(cd.global_hist, q);
     if (cd.thresh_cut) sycl::free(cd.thresh_cut, q);
@@ -275,6 +278,7 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
     cd.plan_pages = alloc_dev<int32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(kMaxSegments), vram_c);
     cd.plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(kMaxDecodeRows) * static_cast<size_t>(st->max_pages_), vram_c);
+    cd.plan_subtiles = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.global_hist = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxDecodeRows) * kQsaHistBins, vram_c);
     cd.thresh_cut = alloc_dev<float>(q, static_cast<size_t>(kMaxDecodeRows), vram_c);
@@ -850,6 +854,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   int32_t *plan_pages = cd.plan_pages;
   int32_t *plan_counts = cd.plan_counts;
   uint16_t *plan_masks = cd.plan_masks;
+  uint32_t *plan_subtiles = cd.plan_subtiles;
   uint32_t *page_used = cd.page_used;
   uint32_t *global_hist = cd.global_hist;
   float *thresh_cut = cd.thresh_cut;
@@ -1250,10 +1255,40 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           if (lid == 0) plan_counts[blk] = static_cast<int32_t>(base);
         });
 
+  // Per compacted page, 16-token subtile union masks for the decode/verify
+  // kernel.  Low 4 bits gate staging; bits 4+4*rg gate each 8-row item.
+  if (n_blks_wg > 0) q.parallel_for<MuseQsaPlanSubtilesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        const int r0 = blk * 16;
+        const int rn = sycl::min(r0 + 16, cnt);
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          uint32_t work = 0u;
+          for (int r = r0; r < rn; r += 8) {
+            const int re = sycl::min(r + 8, rn);
+            uint16_t bits = 0u;
+            for (int j = r; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble | (nibble << (4 + 4 * ((r - r0) / 8)));
+          }
+          dst_sub[w] = work;
+        }
+      });
+
   kernels::GqaTrainedPrefill plan;
   plan.pages = plan_pages;
   plan.counts = plan_counts;
   plan.masks = plan_masks;
+  plan.subtiles = plan_subtiles;
   plan.pitch = max_p;
   plan.rows_per_group = 16;
   return plan;
@@ -1281,6 +1316,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
   int32_t *plan_pages = cd.plan_pages;
   int32_t *plan_counts = cd.plan_counts;
   uint16_t *plan_masks = cd.plan_masks;
+  uint32_t *plan_subtiles = cd.plan_subtiles;
   uint32_t *page_used = cd.page_used;
   uint32_t *global_hist = cd.global_hist;
   float *thresh_cut = cd.thresh_cut;
@@ -1654,10 +1690,38 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
           if (lid == 0) plan_counts[s] = static_cast<int32_t>(base);
         });
 
+  if (n_segs > 0) q.parallel_for<MuseQsaPlanSubtilesMultiK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_segs) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        const int r0 = blk * seg_m;
+        const int rn = sycl::min(r0 + seg_m, cnt);
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          uint32_t work = 0u;
+          for (int r = r0; r < rn; r += 8) {
+            const int re = sycl::min(r + 8, rn);
+            uint16_t bits = 0u;
+            for (int j = r; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble | (nibble << (4 + 4 * ((r - r0) / 8)));
+          }
+          dst_sub[w] = work;
+        }
+      });
+
   kernels::GqaTrainedPrefill plan;
   plan.pages = plan_pages;
   plan.counts = plan_counts;
   plan.masks = plan_masks;
+  plan.subtiles = plan_subtiles;
   plan.pitch = max_p;
   plan.rows_per_group = seg_m;
   return plan;

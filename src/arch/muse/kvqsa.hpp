@@ -134,6 +134,7 @@ class MuseKvQsa {
     int32_t *plan_pages = nullptr;    // [kMaxSegments * max_pages] int32
     int32_t *plan_counts = nullptr;   // [kMaxSegments] int32
     uint16_t *plan_masks = nullptr;   // [32 * max_pages] uint16
+    uint32_t *plan_subtiles = nullptr; // [kMaxSegments * max_pages] uint32, compacted page subtile masks
     uint32_t *page_used = nullptr;    // [kMaxSegments * max_pages] uint32
     uint32_t *global_hist = nullptr;  // [32 * kQsaHistBins] uint32 fused 10-bit score histogram
     float *thresh_cut = nullptr;      // [32] deterministic FP32 score cutoff per row
