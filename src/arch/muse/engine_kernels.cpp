@@ -126,7 +126,7 @@ class PostNormAddBf16VecK;
 class PostNormAddRmsBf16K;
 class PostNormAddRmsBf16VecK;
 class GateApplyStridedK;
-class GateApplyStridedQatPrequantK;
+template <class T> class GateApplyStridedQatPrequantK;
 template <class T> class SwiGluQatPrequantK;
 class SwiGluQatPrequantCorrK;
 }
@@ -718,6 +718,7 @@ void qk_prep_i8_impl(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in
         if (tid == 0) *ks = kv;
         kdst[tid] = static_cast<int8_t>(sycl::rint(sycl::fmin(sycl::fmax(k0 * ks_inv, -127.0f), 127.0f)));
         kdst[tid + half] = static_cast<int8_t>(sycl::rint(sycl::fmin(sycl::fmax(k1 * ks_inv, -127.0f), 127.0f)));
+        // V: the same over the bf16-rounded value row
         const T *vsrc = v_in + static_cast<int64_t>(row) * stride_v + static_cast<int64_t>(kh) * head_dim;
         const float v0 = bf16_round(static_cast<float>(vsrc[tid])), v1 = bf16_round(static_cast<float>(vsrc[tid + half]));
         sycl::group_barrier(it.get_group());
@@ -1523,10 +1524,12 @@ void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *k
   });
 }
 
-class KvCompactI4LayersK;
-void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+template <int kBytes, int kScales> class KvCompactLayersK;
+// kBytes: a row's K (or V) codes per kv head; kScales: its 32-bit scales
+template <int kBytes, int kScales>
+static void kv_compact_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
   if (keep <= 1 || layers < 1) return;
-  q.parallel_for<KvCompactI4LayersK>(sycl::nd_range<1>(static_cast<size_t>(layers) * kv_heads * 64, 64), [=](sycl::nd_item<1> it) {
+  q.parallel_for<KvCompactLayersK<kBytes, kScales>>(sycl::nd_range<1>(static_cast<size_t>(layers) * kv_heads * kBytes, kBytes), [=](sycl::nd_item<1> it) {
     const int gi = static_cast<int>(it.get_group(0)), kh = gi % kv_heads;
     const int tid = static_cast<int>(it.get_local_id(0));
     const KvCompactLayer t = tab[gi / kv_heads];
@@ -1539,44 +1542,22 @@ void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers,
         const int64_t dpg = t.page_table && t.ring_pages == 0 ? static_cast<int64_t>(t.page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(t.slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (t.ring_pages > 0 ? ((dp >> 6) % t.ring_pages) : (dp >> 6));
         const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
         const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
-        t.k[ds * 64 + tid] = t.k[ss * 64 + tid];
-        t.v[ds * 64 + tid] = t.v[ss * 64 + tid];
-        if (tid < 2) {
-          t.ks[ds * 2 + tid] = t.ks[ss * 2 + tid];
-          t.vs[ds * 2 + tid] = t.vs[ss * 2 + tid];
+        t.k[ds * kBytes + tid] = t.k[ss * kBytes + tid];
+        t.v[ds * kBytes + tid] = t.v[ss * kBytes + tid];
+        if (tid < kScales) {
+          t.ks[ds * kScales + tid] = t.ks[ss * kScales + tid];
+          t.vs[ds * kScales + tid] = t.vs[ss * kScales + tid];
         }
       }
       sycl::group_barrier(it.get_group());
     }
   });
 }
-
-class KvCompactI8LayersK;
-void kv_compact_i8_layers(sycl::queue &q, const KvCompactI8Layer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
-  if (keep <= 1 || layers < 1) return;
-  q.parallel_for<KvCompactI8LayersK>(sycl::nd_range<1>(static_cast<size_t>(layers) * kv_heads * 128, 128), [=](sycl::nd_item<1> it) {
-    const int gi = static_cast<int>(it.get_group(0)), kh = gi % kv_heads;
-    const int tid = static_cast<int>(it.get_local_id(0));
-    const KvCompactI8Layer t = tab[gi / kv_heads];
-    const int64_t page_base = static_cast<int64_t>(slot_id) * t.slot_pages;
-    for (int r = 0; r < keep; ++r) {
-      const int src_r = path_d[r];
-      if (src_r != r) {
-        const int64_t sp = pos0 + src_r, dp = pos0 + r;
-        const int64_t spg = t.page_table && t.ring_pages == 0 ? static_cast<int64_t>(t.page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(t.slot_pages) + static_cast<size_t>(sp >> 6)]) : page_base + (t.ring_pages > 0 ? ((sp >> 6) % t.ring_pages) : (sp >> 6));
-        const int64_t dpg = t.page_table && t.ring_pages == 0 ? static_cast<int64_t>(t.page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(t.slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (t.ring_pages > 0 ? ((dp >> 6) % t.ring_pages) : (dp >> 6));
-        const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
-        const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
-        t.k[ds * 128 + tid] = t.k[ss * 128 + tid];
-        t.v[ds * 128 + tid] = t.v[ss * 128 + tid];
-        if (tid == 0) {
-          t.ks[ds] = t.ks[ss];
-          t.vs[ds] = t.vs[ss];
-        }
-      }
-      sycl::group_barrier(it.get_group());
-    }
-  });
+void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+  kv_compact_layers<64, 2>(q, tab, layers, kv_heads, pos0, path_d, keep, slot_id);
+}
+void kv_compact_i8_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+  kv_compact_layers<128, 1>(q, tab, layers, kv_heads, pos0, path_d, keep, slot_id);
 }
 
 // ---- gated output (the gqa merge's rounding points) -----------------------------------------------------------------
@@ -1618,10 +1599,10 @@ void gate_apply_strided_qat_prequant_impl(sycl::queue &q, const bf16 *attn, cons
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 64;
   q.parallel_for<GateApplyStridedQatPrequantTK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
-    const size_t grp = it.get_group(0);
+    const uint32_t grp = static_cast<uint32_t>(it.get_group(0));  // 32-bit: 64-bit divisions are emulated
     const int lid = static_cast<int>(it.get_local_id(0));
-    const int r = static_cast<int>(grp / ng);
-    const int g = static_cast<int>(grp % ng);
+    const int r = static_cast<int>(grp / static_cast<uint32_t>(ng));
+    const int g = static_cast<int>(grp % static_cast<uint32_t>(ng));
     const int col0 = g * 256 + lid * 4;
     bf16 atmp[4];
     T gtmp[4];
@@ -1824,10 +1805,10 @@ static void swiglu_qat_prequant_t(sycl::queue &q, const T *gu, int inter, int ro
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 64;
   q.parallel_for<SwiGluQatPrequantK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
-    const size_t grp = it.get_group(0);
+    const uint32_t grp = static_cast<uint32_t>(it.get_group(0));  // 32-bit: 64-bit divisions are emulated
     const int lid = static_cast<int>(it.get_local_id(0));
-    const int r = static_cast<int>(grp / ng);
-    const int g = static_cast<int>(grp % ng);
+    const int r = static_cast<int>(grp / static_cast<uint32_t>(ng));
+    const int g = static_cast<int>(grp % static_cast<uint32_t>(ng));
     const int col0 = g * 256 + lid * 4;
     const size_t row_off2 = static_cast<size_t>(r) * (static_cast<size_t>(2) * inter);
     T gtmp[4], utmp[4];

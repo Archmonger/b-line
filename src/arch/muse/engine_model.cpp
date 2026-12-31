@@ -12,6 +12,7 @@
 // partials are summed on the two-card wire (kernels/comm/wire.hpp pair_reduce_rows); attention splits the q / kv heads
 // (16 q + 1 kv head per card), the residual and the norms are replicated on both cards.
 #include "xenithium/arch/muse/engine_model.hpp"
+#include "xenithium/arch/muse/host_exchange.hpp"
 #include "engram_graft/graft_adapter.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/arch/muse/vision.hpp"
@@ -116,6 +117,7 @@ struct EngineModel::Impl {
   // ---- TP4 prefill lane exchange: the o / down all-reduce as quantise -> copy-engine hop -> pair sum -> copy-engine hop -> fused tail,
   // software-pipelined over row lanes so the copies run under the next lane's GEMM (XEN_MUSE_PF_LANES=N, 0 = the in-kernel mailbox).
   int lane_n = 0;
+  bool host_lanes = false;  // TP2 only: wait for D2H on the host, then copy to local VRAM
   bool lanes_ran = false;  // this run() used the lanes: lane_check() before its result is read
   size_t lane_stride_b = 0;
   uint32_t lane_use = 0;
@@ -130,6 +132,7 @@ struct EngineModel::Impl {
     }
   }
   void lane_flags_refresh() {
+    if (host_lanes) return;  // no peer flags on this path
     if (static_cast<int32_t>(lane_use - lane_clear_at) < 0) return;
     for (size_t c = 0; c < lx.size(); ++c) {
       if (lx[c].bcs_on) bcs_drain(lx[c].bcs_list, lx[c].bcs_sync_ev);
@@ -143,6 +146,7 @@ struct EngineModel::Impl {
     static constexpr int kBcsEvRing = 8;
     uint8_t *send1 = nullptr, *send2 = nullptr;
     uint8_t *send1_b[2] = {nullptr, nullptr};
+    uint8_t *local_peer = nullptr;
     uint8_t *recv1[2] = {nullptr, nullptr}, *recv2[2] = {nullptr, nullptr};
     uint32_t *flags = nullptr;  // peer-written: [hop 2][par 2][lane 8] x 4 words
     uint32_t *tab = nullptr;    // tab[v * 4 + k] = v
@@ -373,6 +377,7 @@ struct EngineModel::Impl {
   };
   struct PrefillCall {
     int slot = -1, layer = 0;
+    int32_t next = -1;
     int64_t pos0 = 0;
     std::vector<int32_t> tokens;
     std::vector<ImageEmbedSpan> images;
@@ -410,8 +415,10 @@ struct EngineModel::Impl {
   int step_rows = 16;
   int head_rows = 16;
   // Up to four sequences keep 16 rows: measured on 4x B60, 4 x 8 rows (27.5 ms) yields no more than 4 x 4 (21.7 ms).
-  static constexpr int kWideFrom = 5;
-  int step_rows_for(int sequences) const { return sequences >= kWideFrom ? step_rows : 16; }
+  // XEN_MUSE_WIDE_FROM (2..16) moves the switch.
+  int wide_from = 5;
+  int tree_seqs = 1;  // XEN_MUSE_TREE_SEQS (1..8): steps of up to this many sequences verify trees
+  int step_rows_for(int sequences) const { return sequences >= wide_from ? step_rows : 16; }
   bool step_graph_new = false;  // the last run recorded its step graph (step_recorded: not a step time), step_rows > 16 only
   double cost_c0 = 16.0, cost_c1 = 0.36;  // spec_cost: ms = c0 + c1 x rows (XEN_MUSE_STEP_COST="c0,c1")
   int copy_max_rows = 16;
@@ -435,8 +442,8 @@ struct EngineModel::Impl {
     uint64_t used = 0;  // step_graph_use at its last replay: a full cache gives up the least recently used one
   };
   uint64_t step_graph_use = 0;
-  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify)
-  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool>;
+  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify, dec_i8)
+  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool, bool>;
   kernels::L2AheadPool ahead_pool;  // XEN_MUSE_AHEAD's lists: before the graphs that read them, so freed after
   std::map<StepGraphKey, StepGraphEntry> step_graphs;
   bool graphs_on = true;
@@ -1129,7 +1136,6 @@ struct EngineModel::Impl {
   };
   mutable ProfAcc p_dec{}, p_ver{};
   std::array<gpu::KvCompactLayer *, 4> compact_tab{};       // per card: every layer's KV of kv_compact_i4_layers (fixed after load)
-  std::array<gpu::KvCompactI8Layer *, 4> compact_tab_i8{};  // per card: every layer's KV of kv_compact_i8_layers (fixed after load)
 
   Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)), model_dir(dir) {
     cfg = Config::load(dir);
@@ -1152,6 +1158,11 @@ struct EngineModel::Impl {
       double a = 0, b = 0;
       if (std::sscanf(ce, "%lf,%lf", &a, &b) == 2 && a > 0 && b >= 0) cost_c0 = a, cost_c1 = b;
     }
+    if (const char *we = std::getenv("XEN_MUSE_WIDE_FROM"); we && *we) {
+      wide_from = std::atoi(we);
+      if (wide_from < 2 || wide_from > 16) fail("XEN_MUSE_WIDE_FROM: 2..16");
+    }
+    if (const char *ts = std::getenv("XEN_MUSE_TREE_SEQS"); ts && *ts) tree_seqs = std::clamp(std::atoi(ts), 1, 8);
     const int slots_lim = step_rows > 16 ? 16 : 8;
     if (opts.slots < 1 || opts.slots > slots_lim) fail("slots must be in 1.." + std::to_string(slots_lim) + " (got " + std::to_string(opts.slots) + ")");
     num_slots = opts.slots;
@@ -2026,7 +2037,7 @@ struct EngineModel::Impl {
     dop.conf_cut = opts.drafter_cut;
     dop.tree = opts.drafter_tree;
     dop.tree_cut = 0.0;
-    dop.tree_seqs = 1;
+    dop.tree_seqs = tree_seqs;
     dop.tree_temp = (wide_tree_rows > 16) ? 1.4 : 1.0;
     if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
       const double tv = std::atof(te);
@@ -2371,25 +2382,26 @@ struct EngineModel::Impl {
   }
 
   void lane_init() {
-    // (host-staged: the lanes' flags would be polled in host RAM: the wait timed out there on 4x B60)
-    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0 && !fab.host_staged();
+    const bool eligible = !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0;
     const char *e = std::getenv("XEN_MUSE_PF_LANES");
-    lane_n = (e && *e) ? std::atoi(e) : (lane_elig ? (C == 2 ? 2 : 4) : 0);
-    if (lane_n < 1) { lane_n = 0; return; }
-    if (!lane_elig) {
-      if (e && *e)
-        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN, direct-peer cards)\n");
-      lane_n = 0;
+    lane_n = prefill_lane_count(C, fab.host_staged(), eligible, e);
+    if (!lane_n) {
+      if (e && std::atoi(e) > 0)
+        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2 or direct-peer TP4, column split, int8 wire, QAT oneDNN)\n");
       return;
     }
     lane_n = std::min(lane_n, 8);
+    host_lanes = fab.host_staged();
     if (C == 2 || C == 4) {
       const char *w = std::getenv("XEN_MUSE_PF_WAVE");
       wave_n = (w && *w) ? std::min(8, std::max(0, std::atoi(w))) : (C == 2 ? 2 : 0);
       const char *k = std::getenv("XEN_MUSE_PF_SKEW"); wave_skew = k ? std::max(1, std::atoi(k)) : 1;
     } else {
       wave_n = 0;
-      wave_skew = 1;
+    }
+    if (host_lanes && wave_n > 0) {  // the wave waits on the peer-written flags, which this path does not have
+      std::fprintf(stderr, "muse: XEN_MUSE_PF_WAVE ignored (needs direct-peer cards)\n");
+      wave_n = 0;
     }
     lane_stride_b = kernels::muse_lane_stride(cfg.hidden);
     const size_t R = static_cast<size_t>(rows_max), B = lane_stride_b;
@@ -2407,12 +2419,16 @@ struct EngineModel::Impl {
         L.recv1[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
         if (C == 4) L.recv2[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
       }
-      L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kLaneFlagWords * 4));
-      L.tab = alloc<uint32_t>(c, tab.size());
-      L.pos = alloc<int32_t>(c, 8);
-      sycl::queue &qc = fab.compute(static_cast<size_t>(c));
-      qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
-      qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
+      if (host_lanes) {
+        L.local_peer = alloc<uint8_t>(c, R * B);
+      } else {
+        L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kLaneFlagWords * 4));
+        L.tab = alloc<uint32_t>(c, tab.size());
+        L.pos = alloc<int32_t>(c, 8);
+        sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+        qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
+        qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
+      }
       L.side = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
       if (want_bcs_lane && C == 2 && !fab.host_staged() && fab.copy(static_cast<size_t>(c)).handle()) {
         ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(c));
@@ -2473,6 +2489,7 @@ struct EngineModel::Impl {
     if (bcs_cards != C) {
       for (int c = 0; c < C; ++c) lx[static_cast<size_t>(c)].bcs_on = false;
     }
+    if (host_lanes) std::fprintf(stderr, "muse: TP2 prefill host staging (D2H + local H2D, rows > 32)\n");
     std::fprintf(stderr, "muse: TP%d prefill lane exchange on: %d lanes, blob %zu B/row, bcs=%d (XEN_MUSE_PF_LANES=0 disables)\n",
                  C, lane_n, B, static_cast<int>(bcs_cards == C && C == 2));
   }
@@ -2542,7 +2559,8 @@ struct EngineModel::Impl {
                   : kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D,
                                              L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr, corr_of(c, r0));
               L.ev1[t] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
-              L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
+              if (!host_lanes)
+                L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
               L.have1[t] = true;
             }
           }
@@ -2574,7 +2592,13 @@ struct EngineModel::Impl {
             const LaneTail tl = tail_of(c);
             const uint8_t *own_b = (C == 4 ? L.send2 : (L.bcs_on ? L.send1_b[par] : L.send1)) + static_cast<size_t>(r0) * B;
             const uint8_t *peer_b = (C == 4 ? L.recv2[par] : L.recv1[par]) + static_cast<size_t>(r0) * B;
-            kernels::muse_lane_wait(q, L.flags + lane_flag_off(wait_hop, par, i), val, lane_err(c));
+            if (host_lanes) {
+              auto *local = L.local_peer + static_cast<size_t>(r0) * B;
+              stage_prefill_lane(q, lx[static_cast<size_t>(c ^ 1)].ev1[i], peer_b, local, static_cast<size_t>(m) * B);
+              peer_b = local;
+            } else {
+              kernels::muse_lane_wait(q, L.flags + lane_flag_off(wait_hop, par, i), val, lane_err(c));
+            }
             kernels::muse_lane_post_norm_rmsnorm_qat(
                 q, own_b, peer_b, S.res + static_cast<size_t>(r0) * D, tl.post,
                 tl.next, D, cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
@@ -2713,7 +2737,7 @@ struct EngineModel::Impl {
   //   g: gate | up, during the exchange before it (256 of every s bytes, default 1024)
   //   r: the rate of the exchanges' prefetches in GB/s (default 300; 0: at once)
   //   ga: the next bytes of gate | up, during window attention after o; ra: the rate there (default 250)
-  // Four cards with the int4 KV and the reduce-scatter wire. Hints only: the results are the same bits.
+  // Four cards with the int4 KV and the reduce-scatter wire, or two cards with the int8 wire (q and g only). Hints only: the results are the same bits.
   std::array<int, 7> ahead_b = [] {
     std::array<int, 7> v{0, 0, 0, 1024, 300, 0, 250};
     const char *e = std::getenv("XEN_MUSE_AHEAD");
@@ -2785,7 +2809,15 @@ struct EngineModel::Impl {
     static const bool on = [] { const char *e = std::getenv("XEN_MUSE_PF_BF16"); return !e || std::string(e) != "0"; }();
     return on && (C != 4 || pf_rs()) && (kv_i4 || kv_i8);
   }
-  bool parts_or_wave_possible() { return C == 4 && !row_split && lane_n > 0 && wave_n > 0 && wave_layers_ready(); }
+  // A prompt call that more prompt follows (next >= 0) leaves three things behind: every layer's K / V, the drafter's taps
+  // and its place. The last layer's output is none of them, so its attention, both its MLP matmuls, its two exchanges and the
+  // head are left out; on the wave path a prompt's last call runs them for the lane that holds the row to sample alone.
+  // The K / V and the sampled row are the same bits. XEN_MUSE_PF_SKIP_TAIL=0 runs everything.
+  bool skip_tail() const {
+    static const bool on = [] { const char *e = std::getenv("XEN_MUSE_PF_SKIP_TAIL"); return !e || std::string(e) != "0"; }();
+    return on && !cap_on && !debug && !prof && !(dflash && feat_of[static_cast<size_t>(cfg.layers - 1)] >= 0);
+  }
+  bool parts_or_wave_possible() { return (C == 2 || C == 4) && !row_split && lane_n > 0 && wave_n > 0 && wave_layers_ready(); }
 
   // The wave path's per-layer requirements (run()'s wave_ok over every layer and card), checked once.
   bool wave_layers_ready() {
@@ -2913,6 +2945,7 @@ struct EngineModel::Impl {
     const int32_t *row_rope_pos = nullptr;  // [n_segs * seg_m] (when multi_slot && is_tree)
     const std::vector<ImageEmbedSpan> *img_spans = nullptr;  // host bf16 image embeddings injected into S.res after embed_norm
     int layer_begin = 0, layer_end = -1;  // [begin, end); -1 = the last layer
+    bool row_read = true;                 // false = a prompt call that more prompt follows: nobody reads its last row (skip_tail)
     PrefillCall *part = nullptr;          // split prompt's saved fused-QAT readiness and private draft features
   };
 
@@ -2926,6 +2959,8 @@ struct EngineModel::Impl {
     const int Vl = tp_col ? V / C : V;
     // XEN_MUSE_PARTS: a part of a split call runs layers [pl0, pl1) on the wave path (the embedding in the first part, the head in the last)
     const bool parted = sp.part_l1 >= 0;
+    const bool tail_skips = !sp.decode_head && !sp.multi_slot && !sp.is_tree && skip_tail();
+    const bool tail_unread = tail_skips && !sp.row_read;
     const int pl0 = parted ? sp.part_l0 : 0, pl1 = parted ? sp.part_l1 : cfg.layers;
     const bool part_more = parted && pl1 < cfg.layers;
     if (parted && (sp.multi_slot || sp.decode_head || pl0 < 0 || pl1 <= pl0 || pl1 > cfg.layers))
@@ -2940,6 +2975,7 @@ struct EngineModel::Impl {
     if (sp.multi_slot && (sp.n_segs < 1 || sp.n_segs > (step_rows > 16 ? 16 : 8) || sp.seg_m < 1 || sp.seg_m > 16 || rows > step_rows))
       fail("run: invalid multi_slot shape " + std::to_string(sp.n_segs) + "x" + std::to_string(sp.seg_m));
     const int64_t pos0_single = sp.multi_slot ? 0 : pos[static_cast<size_t>(sp.slot0)];
+    const bool dec_i8 = sp.decode_head && !sp.multi_slot && kv_i8 && kernels::gqa_muse_dec_i8(rows, pos0_single);
     const bool rs = row_split && rows > 1;
     const bool do_p = prof && !rs && (rows <= 32 || std::getenv("XEN_MUSE_PROF_PF") != nullptr);  // XEN_MUSE_PROF_PF: phase-profile prefill chunks too (sync per phase)
     const bool tap0 = debug && !sp.multi_slot && pos0_single == 0;
@@ -3149,8 +3185,10 @@ struct EngineModel::Impl {
     };
 
     // ---- wavefront prefill (XEN_MUSE_PF_WAVE=N): N row lanes each advance through every layer on their own; lane i's stage runs `skew`
-    // stages behind lane i-1, so one lane's PCIe exchange hides under the other lanes' GEMM / attention.
-    // TP4: 9 stages/layer (2 hops); TP2: 7 stages/layer (1 hop, skipping stages 3 and 7).
+    // stages behind lane i-1, so one lane's PCIe exchange hides under the other lanes' GEMM / attention. Per layer, 9 stages:
+    //   0 qkvg GEMM   1 qk_prep + attention + gate   2 o GEMM + quant + send1   3 wait1 + pair requant + send2   4 wait2 + tail (post-norm, rmsnorm, prequant)
+    //   5 gate/up GEMM + swiglu   6 down GEMM + quant + send1   7 wait1 + requant + send2   8 wait2 + tail
+    // Two cards need one hop: stages 3 and 7 are empty and the tail waits for the first hop's rows.
     // Each lane owns a private qat_aq/sa/rs region (row r0 at r0 * maxK) so no lane's prequant aliases another lane's GEMM input.
     const bool wave_ok = !graft_on && (C == 2 || C == 4) && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
         !sp.multi_slot && !sp.is_tree && qat_used(rows) && [&] {
@@ -3265,6 +3303,7 @@ struct EngineModel::Impl {
         L.have1[i] = true;
       };
       auto mid = [&](int c, int i, int r0, int m, uint32_t use) {
+        if (C == 2) return;
         CardState &S = cs[static_cast<size_t>(c)];
         LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
@@ -3315,7 +3354,9 @@ struct EngineModel::Impl {
         const int r0 = cut[static_cast<size_t>(i)], m = cut[static_cast<size_t>(i) + 1] - r0;
         if (m <= 0) return;
         const bool last_kv_only = sp.skip_head && !cap_on && l == cfg.layers - 1 && (!dflash || feat_of[static_cast<size_t>(l)] < 0);
-        if (last_kv_only && k >= 2) return;
+        // skip_tail: this lane's last layer stops at its K / V (the cards agree on it: no lane sends what another does not wait for)
+        const bool kv_only = tail_skips && l + 1 == cfg.layers && !muse_prefill_tail_needed(!sp.row_read, r0 + m, rows);
+        if ((last_kv_only || kv_only) && k >= 2) return;
         const bool local = cfg.local[static_cast<size_t>(l)] != 0;
         const uint32_t use = ubase + 2u * static_cast<uint32_t>(l) + (k >= 5 ? 1u : 0u);
         const bool lay_i4 = layer_is_i4(l);
@@ -3369,8 +3410,8 @@ struct EngineModel::Impl {
                 gpu::qk_prep(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k[static_cast<size_t>(l)], S.kv_v[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl,
                              HD, cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], nullptr, nullptr, posw, nullptr, QKVGl_w, QKVGl_w,
                              QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
-              if (last_kv_only) {
-                if (!local && kvqsa) {
+              if (kv_only || last_kv_only) {
+                if (!local && kvqsa && (last_kv_only || !rs)) {
                   const int gi = kvqsa->global_index(l);
                   if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
                 }
@@ -3532,7 +3573,7 @@ struct EngineModel::Impl {
     if (!wave_ok && use_kv_async) start_kv_prefetch(next_global_layer(l_lo), nullptr);
     for (int l = l_lo; l < (wave_ok ? 0 : l_hi); ++l) {
       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
-      const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
+      const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= (host_lanes ? 33 : 256) && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
           [&] { for (int c = 0; c < C; ++c) { const LayerW &w = cs[static_cast<size_t>(c)].layers[static_cast<size_t>(l)];
                   if (!(w.o4.w && w.o4.corr && !w.o_m.valid() && w.down4.w && w.down4.corr && !w.mlp_down_m.valid())) return false; } return true; }();
       // res holds layer l - 1's output here: one of the drafter's taps (feature layers 1, 13, 25, 37, 49)
@@ -3689,6 +3730,13 @@ struct EngineModel::Impl {
       }
       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.qkprep_ms += ms(t0, t1); t0 = t1; }
       barrier();  // TP2 row split: both cards' KV rows (own + peer writes) before either attention reads them
+      if (tail_unread && l + 1 == cfg.layers) {
+        if (!last_kv_only && !local && kvqsa && !rs)
+          if (const int gi = kvqsa->global_index(l); gi >= 0)
+            for (int c = 0; c < C; ++c)
+              kvqsa->prefill_keys(c, fab.compute(static_cast<size_t>(c)), gi, sp.slot0, pos0_single, cs[static_cast<size_t>(c)].rows_c, cs[static_cast<size_t>(c)].xn);
+        break;
+      }
       if (last_kv_only) break;
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
@@ -3761,6 +3809,7 @@ struct EngineModel::Impl {
           } else {
             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
             gc.slot_pages = 0;
+            gc.dec_i8 = dec_i8;
             // XEN_MUSE_PF_KV_STAGE: a prompt chunk's query blocks each re-read the slot's whole global KV prefix. From
             // host RAM that is PCIe-bound and grows with depth; copy the used pages once per layer into VRAM scratch
             // (contiguous, identity page table) and attend there. Host RAM stays the canonical copy.
@@ -4249,7 +4298,7 @@ struct EngineModel::Impl {
     }
     };
     if (use_graph) {
-      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on, sp.is_verify};
+      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on, sp.is_verify, dec_i8};
       auto git = step_graphs.find(gkey);
       step_graph_new = git == step_graphs.end();
       bool replayed = false;
@@ -4337,6 +4386,15 @@ struct EngineModel::Impl {
       return;
     }
     if (part_more) return;  // a split call's part before the last: its rows stay in the part buffers, no head yet
+    if (tail_unread) {
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+      lane_check();
+      last_pick = -1;
+      picks_n = 0;
+      logits_on_device = false;
+      verify_logits_in_gu = false;
+      return;
+    }
     if (sp.decode_head) {
       const int fT = fetch_arm;
       fetch_arm = -1;
@@ -4434,11 +4492,12 @@ struct EngineModel::Impl {
     verify_logits_in_gu = false;
   }
 
-  PrefillCall make_prefill(int slot, const int32_t *tokens, int n) {
+  PrefillCall make_prefill(int slot, const int32_t *tokens, int n, int32_t next) {
     if (slot < 0 || slot >= num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(num_slots - 1));
     if (n < 1 || n > rows_max || !tokens) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(rows_max));
     PrefillCall call;
     call.slot = slot;
+    call.next = next;
     call.pos0 = pos[static_cast<size_t>(slot)];
     check_context(call.pos0, n, max_ctx);
     if (!image_rows(tokens, n, call.tokens, call.images)) call.tokens.assign(tokens, tokens + n);
@@ -4477,6 +4536,7 @@ struct EngineModel::Impl {
     sp.layer_begin = call.layer;
     sp.layer_end = call.layer + std::min(std::max(1, layers), cfg.layers - call.layer);
     sp.part = &call;
+    sp.row_read = call.next < 0;
     swap_prefill_scratch();
     try {
       run(sp);
@@ -4777,6 +4837,7 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   sp.slot0 = slot;
   sp.tokens = has_img ? clean_toks.data() : tokens;
   sp.img_spans = has_img ? &img_spans : nullptr;
+  sp.row_read = next < 0;
   static const bool ctime = std::getenv("XEN_MUSE_PF_WAVE_TIME") != nullptr;
   const auto tc0 = std::chrono::steady_clock::now();
   impl_->run(sp);
@@ -4821,7 +4882,7 @@ void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t 
   Impl &m = *impl_;
   if (m.pending_prefill || m.part.active) fail("prefill_begin while a split prefill call is pending");
   if (m.tp1_parts_available()) {
-    m.pending_prefill = m.make_prefill(slot, tokens, n);
+    m.pending_prefill = m.make_prefill(slot, tokens, n, next);
     return;
   }
   if (!m.parts_available()) fail("prefill_begin: split prefill unavailable");
@@ -4873,6 +4934,7 @@ bool EngineModel::prefill_advance(int layers) {
   sp.slot0 = m.part.slot;
   sp.tokens = m.part.toks.data();
   sp.img_spans = m.part.spans.empty() ? nullptr : &m.part.spans;
+  sp.row_read = m.part.next < 0;
   try {
     m.run(sp);
     // A part before the last drains here: its device time lands in its wall time (the engine's cost model times the parts), its send
@@ -4998,7 +5060,7 @@ std::vector<int32_t> EngineModel::first_drafts(int slot, int32_t first, int dept
 // Both known only with XEN_MUSE_STEP_ROWS > 16: at 16 the depth stays draft_depth(n), as before.
 bool EngineModel::step_recorded() const { return impl_->step_rows > 16 && impl_->step_graph_new; }
 double EngineModel::spec_cost(int sequences, int rows) const {
-  return impl_->step_rows > 16 && sequences >= Impl::kWideFrom ? impl_->cost_c0 + impl_->cost_c1 * sequences * rows : 0.0;
+  return impl_->step_rows > 16 && sequences >= impl_->wide_from ? impl_->cost_c0 + impl_->cost_c1 * sequences * rows : 0.0;
 }
 
 void EngineModel::verify(const std::vector<SpecSeg> &segs) {
@@ -5197,30 +5259,19 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
           for (int r = 0; r < x.n; ++r) ph[r] = static_cast<int32_t>(x.path[r]);
           qc.memcpy(pd, ph, static_cast<size_t>(x.n) * sizeof(int32_t));
           static const bool one_launch = [] { const char *e = std::getenv("XEN_MUSE_COMPACT1"); return !e || std::string(e) != "0"; }();
-          if (impl_->kv_i4 && !impl_->kv_swa_i8 && impl_->cfg.head_dim == 128 && one_launch) {
+          if (((impl_->kv_i4 && !impl_->kv_swa_i8) || impl_->kv_i8) && impl_->cfg.head_dim == 128 && one_launch) {
             auto &tab = impl_->compact_tab[static_cast<size_t>(c)];
             if (!tab) {
               const size_t NL = static_cast<size_t>(impl_->cfg.layers);
               std::vector<gpu::KvCompactLayer> t(NL);
               for (size_t l = 0; l < NL; ++l)
-                t[l] = {S.kv_k4[l], S.kv_v4[l], S.kv_ks4[l], S.kv_vs4[l], S.ring_pages[l], S.slot_pages[l],
-                        S.ring_pages[l] == 0 ? S.page_table_glob : nullptr};
+                t[l] = {impl_->kv_i8 ? reinterpret_cast<uint8_t *>(S.kv_k8[l]) : S.kv_k4[l], impl_->kv_i8 ? reinterpret_cast<uint8_t *>(S.kv_v8[l]) : S.kv_v4[l],
+                        impl_->kv_i8 ? reinterpret_cast<uint32_t *>(S.kv_ks[l]) : S.kv_ks4[l], impl_->kv_i8 ? reinterpret_cast<uint32_t *>(S.kv_vs[l]) : S.kv_vs4[l],
+                        S.ring_pages[l], S.slot_pages[l], S.ring_pages[l] == 0 ? S.page_table_glob : nullptr};
               tab = impl_->alloc<gpu::KvCompactLayer>(c, NL);
               qc.memcpy(tab, t.data(), NL * sizeof(t[0])).wait();
             }
-            gpu::kv_compact_i4_layers(qc, tab, impl_->cfg.layers, KVHl, p0, pd, x.n, slot);
-          } else if (impl_->kv_i8 && !impl_->kv_i4 && impl_->cfg.head_dim == 128 && one_launch) {
-            auto &tab = impl_->compact_tab_i8[static_cast<size_t>(c)];
-            if (!tab) {
-              const size_t NL = static_cast<size_t>(impl_->cfg.layers);
-              std::vector<gpu::KvCompactI8Layer> t(NL);
-              for (size_t l = 0; l < NL; ++l)
-                t[l] = {S.kv_k8[l], S.kv_v8[l], S.kv_ks[l], S.kv_vs[l], S.ring_pages[l], S.slot_pages[l],
-                        S.ring_pages[l] == 0 ? S.page_table_glob : nullptr};
-              tab = impl_->alloc<gpu::KvCompactI8Layer>(c, NL);
-              qc.memcpy(tab, t.data(), NL * sizeof(t[0])).wait();
-            }
-            gpu::kv_compact_i8_layers(qc, tab, impl_->cfg.layers, KVHl, p0, pd, x.n, slot);
+            (impl_->kv_i8 ? gpu::kv_compact_i8_layers : gpu::kv_compact_i4_layers)(qc, tab, impl_->cfg.layers, KVHl, p0, pd, x.n, slot);
           } else
           for (int l = 0; l < impl_->cfg.layers; ++l) {
             const int spg = S.slot_pages[static_cast<size_t>(l)];
@@ -5342,7 +5393,7 @@ void EngineModel::warm_up_done() {
 }
 
 bool EngineModel::verifies_trees(std::span<const int> slots, std::span<const int>) const {
-  return impl_->dflash != nullptr && impl_->opts.drafter_tree > 0 && slots.size() == 1;
+  return impl_->dflash != nullptr && impl_->opts.drafter_tree > 0 && static_cast<int>(slots.size()) <= impl_->tree_seqs;
 }
 
 bool EngineModel::device_sample() const {
