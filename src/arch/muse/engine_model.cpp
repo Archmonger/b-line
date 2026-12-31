@@ -3620,8 +3620,10 @@ struct EngineModel::Impl {
         }
         if (do_p && ran_pq) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.prequant_ms += ms(t0, t1); t0 = t1; }
       }
-      const bool dec_ahead = sp.decode_head && rows <= 32 && kv_i4 && fuse_pair_norm && !lane_here && qat_onednn && D % 128 == 0 &&
-                             (C == 1 || (C == 2 && cs[0].wire.i8 && !row_split) || (C == 4 && cs[0].wire.i8 && cs[0].wire.rs));
+      const bool dec_ahead = sp.decode_head && rows <= 32 && fuse_pair_norm && !lane_here && qat_onednn && D % 128 == 0 &&
+                             ((C == 1 && kv_i4) ||
+                              (C == 2 && cs[0].wire.i8 && !row_split && (tp_col || kv_i4)) ||
+                              (C == 4 && kv_i4 && cs[0].wire.i8 && cs[0].wire.rs));
       const int QKVGl = 2 * QDl + 2 * KVDl;
       const bool last_kv_only = sp.skip_head && !sp.decode_head && !debug && !cap_on && l == cfg.layers - 1 && (!dflash || feat_of[static_cast<size_t>(l)] < 0);
       const bool all_qat_layer = [&] {
