@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -237,11 +239,26 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
   const int C = static_cast<int>(fab.size());
   st->cards_.resize(static_cast<size_t>(C));
   size_t vram0 = 0;
+  // QSA sells its [Q|K] projection to dense_gemm at the 1-8-row decode shapes. The
+  // shared Qwen4 streamed_for policy is opt-in here: the Muse TP1/TP2 A/B did not
+  // show a gain from streaming these weights (TP2 deep-decode was slower), so keep
+  // the previous cache behaviour by default. XEN_MUSE_QSA_DENSE_STREAM=1 uses the
+  // card policy, 2 forces streaming, and 0 (the default) disables it.
+  int qsa_stream_mode = 0;
+  if (const char *env = std::getenv("XEN_MUSE_QSA_DENSE_STREAM"); env && *env) {
+    qsa_stream_mode = std::atoi(env);
+  }
   for (int c = 0; c < C; ++c) {
     sycl::queue &q = fab.compute(static_cast<size_t>(c));
     CardData &cd = st->cards_[static_cast<size_t>(c)];
     cd.q = &q;
     size_t vram_c = 0;
+    const bool integrated = arch::card_integrated(fab.ze_device(static_cast<size_t>(c)));
+    const auto l2_weights = [&](kernels::DenseWeights w) {
+      if (qsa_stream_mode == 0) return w;
+      if (qsa_stream_mode == 2) return kernels::streamed(w);
+      return arch::streamed_for(w, integrated);
+    };
     cd.w_qk_buf.resize(static_cast<size_t>(st->n_global_), nullptr);
     cd.w_k_buf.resize(static_cast<size_t>(st->n_global_), nullptr);
     cd.w_qk.resize(static_cast<size_t>(st->n_global_));
@@ -258,8 +275,8 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
       q.memcpy(dk, host_w_k[static_cast<size_t>(gi)].data(), packed_k_elems * sizeof(uint16_t));
       cd.w_qk_buf[static_cast<size_t>(gi)] = dqk;
       cd.w_k_buf[static_cast<size_t>(gi)] = dk;
-      cd.w_qk[static_cast<size_t>(gi)] = kernels::DenseWeights{dqk, nullptr, kernels::DenseKind::bf16, kQkRows, st->hidden_, kernels::DenseL2::keep};
-      cd.w_k[static_cast<size_t>(gi)] = kernels::DenseWeights{dk, nullptr, kernels::DenseKind::bf16, kKRows, st->hidden_, kernels::DenseL2::keep};
+      cd.w_qk[static_cast<size_t>(gi)] = l2_weights(kernels::DenseWeights{dqk, nullptr, kernels::DenseKind::bf16, kQkRows, st->hidden_, kernels::DenseL2::keep});
+      cd.w_k[static_cast<size_t>(gi)] = l2_weights(kernels::DenseWeights{dk, nullptr, kernels::DenseKind::bf16, kKRows, st->hidden_, kernels::DenseL2::keep});
 
       cd.norms[static_cast<size_t>(gi)] = alloc_dev<float>(q, 3 * kDim, vram_c);
       q.memcpy(cd.norms[static_cast<size_t>(gi)], host_norms[static_cast<size_t>(gi)].data(), 3 * kDim * sizeof(float));

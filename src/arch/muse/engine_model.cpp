@@ -698,6 +698,55 @@ struct EngineModel::Impl {
     return n;
   }
 
+  // Staging scratch is indexed by logical page (identity page table), so every logical
+  // prefix page must be copied from its physical page in the shared KV pool. Coalesce
+  // runs that happen to be physically contiguous; the fixed layout is one long run.
+  template <class Fn>
+  void for_each_staged_page_run(int l, int slot, int p_start, int p_end, Fn &&fn) const {
+    if (p_end <= p_start) return;
+    const int spg = cs[0].slot_pages[static_cast<size_t>(l)];
+    if (!kvp_.shared()) {
+      fn(p_start, slot * spg + p_start, p_end - p_start);
+      return;
+    }
+    const int held = kvp_.held_pages(slot);
+    for (int p = p_start; p < p_end && p < held;) {
+      const int phys = kvp_.page(slot, p);
+      int n = 1;
+      while (p + n < p_end && p + n < held && kvp_.page(slot, p + n) == phys + n) ++n;
+      fn(p, phys, n);
+      p += n;
+    }
+  }
+
+  template <class Copy>
+  void stage_layer_pages(int c, int l, int slot, int p_start, int p_end, Copy &&copy) const {
+    if (p_end <= p_start) return;
+    const CardState &S = cs[static_cast<size_t>(c)];
+    const bool gi4 = layer_is_i4(l);
+    const size_t hd = static_cast<size_t>(cfg.head_dim);
+    const size_t page_elems = static_cast<size_t>(64) * static_cast<size_t>(kv_heads_local()) * (gi4 ? hd / 2 : hd);
+    const size_t scale_elems = static_cast<size_t>(64) * static_cast<size_t>(kv_heads_local()) * (gi4 ? 2 : 1);
+    const uint8_t *src_k = gi4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
+    const uint8_t *src_v = gi4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
+    const uint8_t *src_ks = gi4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
+                                : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
+    const uint8_t *src_vs = gi4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
+                                : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
+    for_each_staged_page_run(l, slot, p_start, p_end, [&](int dst_p, int src_p, int n) {
+      const size_t dst_kv = static_cast<size_t>(dst_p) * page_elems;
+      const size_t src_kv = static_cast<size_t>(src_p) * page_elems;
+      const size_t kv_bytes = static_cast<size_t>(n) * page_elems;
+      const size_t dst_ks = static_cast<size_t>(dst_p) * scale_elems * sizeof(float);
+      const size_t src_ks_b = static_cast<size_t>(src_p) * scale_elems * sizeof(float);
+      const size_t ks_bytes = static_cast<size_t>(n) * scale_elems * sizeof(float);
+      copy(S.kv_pf_k + dst_kv, src_k + src_kv, kv_bytes);
+      copy(S.kv_pf_v + dst_kv, src_v + src_kv, kv_bytes);
+      copy(reinterpret_cast<uint8_t *>(S.kv_pf_ks) + dst_ks, src_ks + src_ks_b, ks_bytes);
+      copy(reinterpret_cast<uint8_t *>(S.kv_pf_vs) + dst_ks, src_vs + src_ks_b, ks_bytes);
+    });
+  }
+
   template <class Fn>
   void for_each_kv_piece(int c, int l, int slot, int n_pages, Fn &&fn) const {
     if (n_pages <= 0) return;
@@ -2224,7 +2273,9 @@ struct EngineModel::Impl {
         pf_q.wait();
         S.kv_copy_q = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
         const bool want_kv_bcs = [] { const char *e = std::getenv("XEN_MUSE_BCS_KV"); return !e || std::string(e) != "0"; }();
-        if (want_kv_bcs && fab.copy(static_cast<size_t>(c)).handle()) {
+        // BCS has a fixed event array: shared-pool pages may be discontiguous, so use
+        // the SYCL copy queue (which can queue each logical run) instead.
+        if (want_kv_bcs && !kvp_.shared() && fab.copy(static_cast<size_t>(c)).handle()) {
           ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(c));
           ze_command_queue_desc_t qd{};
           qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
@@ -3126,25 +3177,8 @@ struct EngineModel::Impl {
         const int spg = S.slot_pages[static_cast<size_t>(gl)];
         if ((!S.kv_bcs_on && !S.kv_copy_q) || !S.kv_pf_k || !S.kv_pf_v || !S.kv_pf_ks || !S.kv_pf_vs || pfx_pages > spg) return;
       }
-      const bool gi4 = layer_is_i4(gl);
-      const size_t page_elems = static_cast<size_t>(64) * KVHl * (gi4 ? HD / 2 : HD);
-      const size_t scale_elems = static_cast<size_t>(64) * KVHl * (gi4 ? 2 : 1);  // floats-equivalent: uint32 words for INT4
-      const size_t kv_bytes = static_cast<size_t>(pfx_pages) * page_elems;
-      const size_t ks_bytes = static_cast<size_t>(pfx_pages) * scale_elems * sizeof(float);
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
-        const int spg = S.slot_pages[static_cast<size_t>(gl)];
-        const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
-        const size_t kv_off = page0 * page_elems;
-        const size_t ks_off = page0 * scale_elems;
-        const uint8_t *src_k = gi4 ? S.kv_k4[static_cast<size_t>(gl)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(gl)]);
-        const uint8_t *src_v = gi4 ? S.kv_v4[static_cast<size_t>(gl)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(gl)]);
-        const uint8_t *src_ks = gi4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(gl)])
-                                    : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(gl)]);
-        const uint8_t *src_vs = gi4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(gl)])
-                                    : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(gl)]);
-        uint8_t *dst_ks = reinterpret_cast<uint8_t *>(S.kv_pf_ks);
-        uint8_t *dst_vs = reinterpret_cast<uint8_t *>(S.kv_pf_vs);
         if (S.kv_bcs_on) {
           const uint32_t u = ++S.kv_bcs_use;
           const uint32_t val = (u % 4094u) + 1u;
@@ -3165,10 +3199,7 @@ struct EngineModel::Impl {
               prev = sig;
             }
           };
-          bcs_copy_chunked(S.kv_pf_k, src_k + kv_off, kv_bytes);
-          bcs_copy_chunked(S.kv_pf_v, src_v + kv_off, kv_bytes);
-          bcs_copy_chunked(dst_ks, src_ks + ks_off, ks_bytes);
-          bcs_copy_chunked(dst_vs, src_vs + ks_off, ks_bytes);
+          stage_layer_pages(c, gl, sp.slot0, 0, pfx_pages, bcs_copy_chunked);
           ze_event_handle_t done = S.kv_bcs_ev[ev_i++];
           zeCommandListAppendMemoryCopy(S.kv_bcs_list, S.kv_bcs_flag, S.kv_bcs_tab + static_cast<size_t>(val) * 4,
                                         16, done, prev ? 1u : 0u, prev ? &prev : nullptr);
@@ -3186,10 +3217,11 @@ struct EngineModel::Impl {
             }
             return last;
           };
-          copy_chunked(S.kv_pf_k, src_k + kv_off, kv_bytes);
-          copy_chunked(S.kv_pf_v, src_v + kv_off, kv_bytes);
-          copy_chunked(dst_ks, src_ks + ks_off, ks_bytes);
-          pf_kv_ev[static_cast<size_t>(c)] = copy_chunked(dst_vs, src_vs + ks_off, ks_bytes);
+          sycl::event last{};
+          stage_layer_pages(c, gl, sp.slot0, 0, pfx_pages, [&](void *dst, const void *src, size_t bytes) {
+            last = copy_chunked(dst, src, bytes);
+          });
+          pf_kv_ev[static_cast<size_t>(c)] = last;
         }
       }
       pf_kv_layer = gl;
@@ -3460,12 +3492,6 @@ struct EngineModel::Impl {
               if (stage_w) {
                 const int p_end = static_cast<int>((pos0_single + r0 + m + 63) / 64);
                 if (p_end > 0 && p_end <= spg) {
-                  const bool si4 = lay_i4;
-                  const size_t page_elems = static_cast<size_t>(64) * KVHl * (si4 ? HD / 2 : HD);
-                  const size_t scale_elems = static_cast<size_t>(64) * KVHl * (si4 ? 2 : 1);  // floats-equivalent: uint32 words for INT4
-                  const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
-                  const size_t kv_off = page0 * page_elems;
-                  const size_t ks_off = page0 * scale_elems;
                   auto stage_copy = [&](void *dst, const void *src, size_t bytes) {
                     constexpr size_t kChunk = 64ull << 20;
                     for (size_t off = 0; off < bytes; off += kChunk) {
@@ -3482,21 +3508,7 @@ struct EngineModel::Impl {
                   }
                   const int n_pg = p_end - p_start;
                   if (n_pg > 0) {
-                    const size_t kv_t_off = static_cast<size_t>(p_start) * page_elems;
-                    const size_t ks_t_off = static_cast<size_t>(p_start) * scale_elems;
-                    const size_t kv_t_bytes = static_cast<size_t>(n_pg) * page_elems;
-                    const size_t ks_t_bytes = static_cast<size_t>(n_pg) * scale_elems * sizeof(float);
-                    const uint8_t *src_k = si4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
-                    const uint8_t *src_v = si4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
-                    const uint8_t *src_ks = si4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
-                                                : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
-                    const uint8_t *src_vs = si4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
-                                                : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
-                    const size_t ks_b_off = ks_off * sizeof(float), ks_b_step = ks_t_off * sizeof(float);
-                    stage_copy(S.kv_pf_k + kv_t_off, src_k + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(S.kv_pf_v + kv_t_off, src_v + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_ks) + ks_b_step, src_ks + ks_b_off + ks_b_step, ks_t_bytes);
-                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_vs) + ks_b_step, src_vs + ks_b_off + ks_b_step, ks_t_bytes);
+                    stage_layer_pages(c, l, sp.slot0, p_start, p_end, stage_copy);
                   }
                   gc.k = S.kv_pf_k;
                   gc.v = S.kv_pf_v;
@@ -3847,12 +3859,6 @@ struct EngineModel::Impl {
             if (stage_this) {
               const int used_pages = static_cast<int>((pos0_single + cnt + 63) / 64);
               if (used_pages > 0 && used_pages <= spg && S.kv_pf_k && S.kv_pf_v && S.kv_pf_ks && S.kv_pf_vs && S.kv_pf_pages) {
-                const bool si4 = lay_i4;
-                const size_t page_elems = static_cast<size_t>(64) * KVHl * (si4 ? HD / 2 : HD);
-                const size_t scale_elems = static_cast<size_t>(64) * KVHl * (si4 ? 2 : 1);  // floats-equivalent: uint32 words for INT4
-                const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
-                const size_t kv_off = page0 * page_elems;
-                const size_t ks_off = page0 * scale_elems;
                 auto stage_copy = [&](void *dst, const void *src, size_t bytes) {
                   constexpr size_t kChunk = 64ull << 20;
                   for (size_t off = 0; off < bytes; off += kChunk) {
@@ -3865,37 +3871,11 @@ struct EngineModel::Impl {
                   const int tail_pages = used_pages - pfx_pages;
                   wait_kv_prefix(c, q);
                   if (tail_pages > 0) {
-                    const size_t kv_t_off = static_cast<size_t>(pfx_pages) * page_elems;
-                    const size_t ks_t_off = static_cast<size_t>(pfx_pages) * scale_elems;
-                    const size_t kv_t_bytes = static_cast<size_t>(tail_pages) * page_elems;
-                    const size_t ks_t_bytes = static_cast<size_t>(tail_pages) * scale_elems * sizeof(float);
-                    const uint8_t *src_k = si4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
-                    const uint8_t *src_v = si4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
-                    const uint8_t *src_ks = si4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
-                                                : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
-                    const uint8_t *src_vs = si4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
-                                                : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
-                    const size_t ks_b_off = ks_off * sizeof(float), ks_b_step = ks_t_off * sizeof(float);
-                    stage_copy(S.kv_pf_k + kv_t_off, src_k + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(S.kv_pf_v + kv_t_off, src_v + kv_off + kv_t_off, kv_t_bytes);
-                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_ks) + ks_b_step, src_ks + ks_b_off + ks_b_step, ks_t_bytes);
-                    stage_copy(reinterpret_cast<uint8_t *>(S.kv_pf_vs) + ks_b_step, src_vs + ks_b_off + ks_b_step, ks_t_bytes);
+                    stage_layer_pages(c, l, sp.slot0, pfx_pages, used_pages, stage_copy);
                   }
                   staged_async = true;
                 } else {
-                  const size_t kv_bytes = static_cast<size_t>(used_pages) * page_elems;
-                  const size_t ks_bytes = static_cast<size_t>(used_pages) * scale_elems * sizeof(float);
-                  const uint8_t *src_k = si4 ? S.kv_k4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
-                  const uint8_t *src_v = si4 ? S.kv_v4[static_cast<size_t>(l)] : reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
-                  const uint8_t *src_ks = si4 ? reinterpret_cast<const uint8_t *>(S.kv_ks4[static_cast<size_t>(l)])
-                                              : reinterpret_cast<const uint8_t *>(S.kv_ks[static_cast<size_t>(l)]);
-                  const uint8_t *src_vs = si4 ? reinterpret_cast<const uint8_t *>(S.kv_vs4[static_cast<size_t>(l)])
-                                              : reinterpret_cast<const uint8_t *>(S.kv_vs[static_cast<size_t>(l)]);
-                  const size_t ks_b_off = ks_off * sizeof(float);
-                  stage_copy(S.kv_pf_k, src_k + kv_off, kv_bytes);
-                  stage_copy(S.kv_pf_v, src_v + kv_off, kv_bytes);
-                  stage_copy(S.kv_pf_ks, src_ks + ks_b_off, ks_bytes);
-                  stage_copy(S.kv_pf_vs, src_vs + ks_b_off, ks_bytes);
+                  stage_layer_pages(c, l, sp.slot0, 0, used_pages, stage_copy);
                 }
                 gc.k = S.kv_pf_k;
                 gc.v = S.kv_pf_v;

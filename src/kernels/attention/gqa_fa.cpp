@@ -2106,7 +2106,7 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
       const int tile = tile_at(w);
       const uint32_t at = static_cast<uint32_t>(((w - tlo) & 1) * kTileBytes);
       const int t0 = tile * kTile, nt = ntok - t0 < kTile ? ntok - t0 : kTile;
-      const bool open0 = t0 + kTile <= p0;
+      const bool open0 = !TRAINED && t0 + kTile <= p0;
       esimd::simd<float, 2 * kSubs * 128> S;  // [half][sub][row][16 tokens]
       S = 0.f;
 #pragma unroll
@@ -2159,7 +2159,8 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
         const esimd::simd<int32_t, 16> at16 = t16 + (t0 + sub * 16);
         esimd::simd_mask<16> d = (at16 > static_cast<int32_t>(rpos[r])) | (at16 >= ntok);
         if constexpr (TRAINED) {
-          const size_t row = static_cast<size_t>(r0) + static_cast<size_t>(rg16 * 16 + r);
+          const int j = rg16 * 16 + r;
+          const size_t row = static_cast<size_t>(r0) + static_cast<size_t>(j < nrows ? j : 0);
           const uint32_t bits = trained.masks[row * static_cast<size_t>(trained.pitch) + static_cast<size_t>(tile)];
           const esimd::simd<int32_t, 16> blk4 = (lane16 >> 2) + sub * 4;
           d |= ((esimd::simd<uint32_t, 16>(bits) >> blk4) & 1u) == 0u;
