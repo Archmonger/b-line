@@ -3928,7 +3928,9 @@ struct EngineModel::Impl {
                   qplan = kvqsa->prefill_plan(c, q, gi, sp.slot0, pos0_single, cnt, S.xn, qsa_br);
                   if (qplan.pages && qplan.counts && qplan.masks) qplan_ptr = &qplan;
                 } else {
-                  qplan = kvqsa->decode_plan(c, q, gi, sp.slot0, S.pos_word_d, cnt, S.xn, sp.is_verify);
+                  static const bool dec_i4_wide = [] { const char *e = std::getenv("XEN_MUSE_DEC_I4_WIDE"); return !e || std::string(e) != "0"; }();
+                  const int dec_br = (dec_i4_wide && i4_attn_on && lay_i4 && Hl == KVHl * 16 && cnt > 16 && cnt <= 32) ? 32 : 16;
+                  qplan = kvqsa->decode_plan(c, q, gi, sp.slot0, S.pos_word_d, cnt, S.xn, sp.is_verify, dec_br);
                   qplan_ptr = &qplan;
                 }
                 if (do_p && c == 0) { q.wait(); PA.kvqsa_ms += ms(tq0, now()); }

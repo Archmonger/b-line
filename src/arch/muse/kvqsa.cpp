@@ -41,6 +41,7 @@ class MuseQsaPfCompactPagesK;
 class MuseQsaPfSubtilesK;
 class MuseQsaPfSubtilesK32;
 class MuseQsaPlanSubtilesK;
+class MuseQsaPlanSubtilesK32;
 class MuseQsaPlanSubtilesMultiK;
 class MuseQsaDecodePrepK;
 class MuseQsaDecodeFlushK;
@@ -853,7 +854,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
 
 kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int gi, int slot,
                                                   const int32_t *pos_word_d, int cnt,
-                                                  const bf16 *xn, bool is_speculative) {
+                                                  const bf16 *xn, bool is_speculative, int block_rows) {
   if (gi < 0 || gi >= n_global_ || cnt < 1 || cnt > kMaxDecodeRows) {
     throw std::invalid_argument("muse kvqsa: invalid decode_plan arguments");
   }
@@ -882,7 +883,8 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   const int sink_p = sink_pages_;
   const int recent_p = recent_pages_;
   const int min_sp = static_cast<int>(min_sparse_pos_);
-  const int n_blks_wg = (cnt + 15) / 16;
+  const int br = (block_rows == 32) ? 32 : 16;
+  const int n_blks_wg = (cnt + br - 1) / br;
 
   // 1. Project [Q0..Q3 | K] via native XMX BF16 dense_gemm (n=640, k=6656)
   kernels::dense_gemm(q, cnt, xn, wqk, proj_f);
@@ -1204,7 +1206,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
         const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
         const int n_total_pages = sycl::min((pos0 + cnt + kPageSize - 1) / kPageSize, max_p);
-        const int blk = r / 16;
+        const int blk = r / br;
         uint16_t *rmask = plan_masks + static_cast<size_t>(r) * max_p;
 
         if (pos0 < min_sp || pr.n_cand <= top_k) {
@@ -1274,7 +1276,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
 
   // Per compacted page, 16-token subtile union masks for the decode/verify
   // kernel.  Low 4 bits gate staging; bits 4+4*rg gate each 8-row item.
-  if (n_blks_wg > 0) q.parallel_for<MuseQsaPlanSubtilesK>(
+  if (n_blks_wg > 0 && br == 16) q.parallel_for<MuseQsaPlanSubtilesK>(
       sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
       [=](sycl::nd_item<1> it) {
         const int blk = static_cast<int>(it.get_group(0));
@@ -1300,6 +1302,34 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           dst_sub[w] = work;
         }
       });
+  else if (n_blks_wg > 0 && br == 32) q.parallel_for<MuseQsaPlanSubtilesK32>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        const int r0 = blk * 32;
+        const int rn = sycl::min(r0 + 32, cnt);
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          uint32_t work = 0u;
+          for (int it16 = 0; it16 < 2; ++it16) {
+            const int rs = r0 + it16 * 16;
+            const int re = sycl::min(rs + 16, rn);
+            uint16_t bits = 0u;
+            for (int j = rs; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble;
+            work |= nibble << (4 + 4 * it16);
+          }
+          dst_sub[w] = work;
+        }
+      });
 
   kernels::GqaTrainedPrefill plan;
   plan.pages = plan_pages;
@@ -1307,7 +1337,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   plan.masks = plan_masks;
   plan.subtiles = plan_subtiles;
   plan.pitch = max_p;
-  plan.rows_per_group = 16;
+  plan.rows_per_group = br;
   return plan;
 }
 

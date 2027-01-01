@@ -94,7 +94,7 @@ class MuseKvQsa {
   kernels::GqaTrainedPrefill decode_plan(int card, sycl::queue &q, int gi, int slot,
                                          const int32_t *pos_word_d, int cnt,
                                          const sycl::ext::oneapi::bfloat16 *xn,
-                                         bool is_speculative);
+                                         bool is_speculative, int block_rows = 16);
 
   // Multi-slot decode / verify path (1 <= n_segs <= 16, 1 <= seg_m <= 16, cnt = n_segs * seg_m <= 32):
   // Batches Q/K projection, per-slot K staging/flushing, Xe2 FP16 XMX DPAS scoring across each segment's
