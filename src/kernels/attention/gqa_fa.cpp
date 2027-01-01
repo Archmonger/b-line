@@ -2573,12 +2573,15 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
     static const bool pipe = [] { const char *e = std::getenv("XEN_MUSE_ATTN_PIPE"); return !e || std::string(e) != "0"; }();
     static const bool i4_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return !e || std::string(e) != "0"; }();
     if (i4_on) {
-      if (!use_trained && g_fa_dec.seg_m == 0 && !g_fa_dec.on && m > kMusePfRows) {
-        constexpr int QB2 = 512 / G;  // 16 rows per item, 32 items, 64 partials: TP2 G16 -> 32 rows, TP1 G8 -> 64 rows
-        const FaTail t = windowed && !loc_split ? FaTail{} : fa_tail_plan<32>(q, ((m + QB2 - 1) / QB2) * s.hkv(), windowed ? kFaSplitMax : full_split);
-        sycl::event e = windowed ? attn_pf_i4<G, true>(q, s, m, c, pos_word, qb, attn, t)
-                                 : attn_pf_i4<G, false>(q, s, m, c, pos_word, qb, attn, t);
-        return t.tail ? attn_fa_merge<G, QB2, 128>(q, s, m, pos_word, nullptr, 0, attn, t) : e;
+      if constexpr (G == 16) {
+        // The 512-row-head prefilled kernel is tuned for G=16 (TP1/TP2). G=8 (TP4) is slower on it and stays on attn_i4.
+        if (!use_trained && g_fa_dec.seg_m == 0 && !g_fa_dec.on && m > kMusePfRows) {
+          constexpr int QB2 = 512 / G;  // 16 rows per item, 32 items, 64 partials: G=16 -> 32 rows
+          const FaTail t = windowed && !loc_split ? FaTail{} : fa_tail_plan<32>(q, ((m + QB2 - 1) / QB2) * s.hkv(), windowed ? kFaSplitMax : full_split);
+          sycl::event e = windowed ? attn_pf_i4<G, true>(q, s, m, c, pos_word, qb, attn, t)
+                                   : attn_pf_i4<G, false>(q, s, m, c, pos_word, qb, attn, t);
+          return t.tail ? attn_fa_merge<G, QB2, 128>(q, s, m, pos_word, nullptr, 0, attn, t) : e;
+        }
       }
       const int seg = g_fa_dec.seg_m;
       static const bool win_fast = [] { const char *e = std::getenv("XEN_MUSE_WIN_FAST"); return !e || std::string(e) != "0"; }();
@@ -2590,12 +2593,14 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         if (win_groups + pad <= cores) return attn_i4_win<G, 32>(q, s, m, c, pos_word, qb, attn, ahead);
         if (win_groups + pad <= 2 * cores) return attn_i4_win<G, 16>(q, s, m, c, pos_word, qb, attn, ahead);
       }
-      if (use_trained && trained->rows_per_group == 512 / G && seg == 0 && m > kMusePfRows) {
-        constexpr int QB2 = 512 / G;
-        const FaTail t = fa_tail_plan<32>(q, ((m + QB2 - 1) / QB2) * s.hkv(), full_split);
-        sycl::event e = attn_pf_i4<G, false, true>(q, s, m, c, pos_word, qb, attn, t, *trained);
-        if (t.tail) e = attn_fa_merge<G, QB2, 128>(q, s, m, pos_word, nullptr, 0, attn, t);
-        return e;
+      if constexpr (G == 16) {
+        if (use_trained && trained->rows_per_group == 512 / G && seg == 0 && m > kMusePfRows) {
+          constexpr int QB2 = 512 / G;
+          const FaTail t = fa_tail_plan<32>(q, ((m + QB2 - 1) / QB2) * s.hkv(), full_split);
+          sycl::event e = attn_pf_i4<G, false, true>(q, s, m, c, pos_word, qb, attn, t, *trained);
+          if (t.tail) e = attn_fa_merge<G, QB2, 128>(q, s, m, pos_word, nullptr, 0, attn, t);
+          return e;
+        }
       }
       if (use_trained) {
         constexpr int QB2 = 16;

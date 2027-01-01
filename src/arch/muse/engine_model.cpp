@@ -79,6 +79,11 @@ using gpu::W4E;
 
 [[noreturn]] void fail(const std::string &what) { throw std::runtime_error("muse engine: " + what); }
 
+inline void bcs_ok(ze_result_t r, const char *what) {
+  if (r != ZE_RESULT_SUCCESS)
+    fail(std::string("Level-Zero BCS ") + what + " failed (" + std::to_string(static_cast<int>(r)) + ")");
+}
+
 void check_context(int64_t pos, int rows, int64_t cap) {
   if (pos + rows > cap) throw util::KvCapacityError(pos, rows, cap);
 }
@@ -157,6 +162,8 @@ struct EngineModel::Impl {
     ze_event_pool_handle_t bcs_epool = nullptr;
     ze_event_handle_t bcs_mid[2][8] = {};
     ze_event_handle_t bcs_done[2][8] = {};
+    // One host-visible completion event per ring/tile keeps the SYCL quantise event alive until the BCS copy has consumed it.
+    ze_event_handle_t bcs_copy_done[kBcsEvRing][8] = {};
     ze_event_handle_t bcs_sync_ev = nullptr;
     sycl::event bcs_q_ev[kBcsEvRing][8] = {};
     bool bcs_q_used[kBcsEvRing][8] = {};
@@ -167,6 +174,12 @@ struct EngineModel::Impl {
     bool have1[8] = {false, false, false, false, false, false, false, false};
     bool have2[8] = {false, false, false, false, false, false, false, false};
   };
+  void bcs_wait_ring(LaneCard &L, int ring, int tile) {
+    if (!L.bcs_q_used[ring][tile]) return;
+    L.bcs_q_ev[ring][tile].wait();
+    bcs_ok(zeEventHostSynchronize(L.bcs_copy_done[ring][tile], UINT64_MAX), "lane copy completion wait");
+    bcs_ok(zeEventHostReset(L.bcs_copy_done[ring][tile]), "lane copy completion reset");
+  }
   std::vector<LaneCard> lx;
   int wave_n = 0, wave_skew = 1;  // XEN_MUSE_PF_WAVE=N: wavefront prefill over N row lanes; XEN_MUSE_PF_SKEW = stages between lanes
   struct LaneTail { const bf16 *post; const bf16 *next; bool centered; bool qat; bool write_xn; };
@@ -178,13 +191,12 @@ struct EngineModel::Impl {
   // the call is used.
   void lane_check() {
     lanes_ran = false;
-    if (C < 2) return;
     std::array<std::array<uint32_t, kLaneErr + 1>, 4> e{};
     for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).memcpy(e[static_cast<size_t>(c)].data(), cs[static_cast<size_t>(c)].error, sizeof(e[0]));
     for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
     for (int c = 0; c < C; ++c) {
       if (e[static_cast<size_t>(c)][kLaneErr] != 0) fail("prefill lane exchange: card " + std::to_string(c) + " timed out waiting for a peer card's rows");
-      if (e[static_cast<size_t>(c)][0] != 0) wire_timeout("a prompt call", c);
+      if (C >= 2 && e[static_cast<size_t>(c)][0] != 0) wire_timeout("a prompt call", c);
     }
   }
   // A mailbox wait of the o / down sums ran into its bound (>= 4 s): the sum is NaN, and the late message stays in the mailbox, so every
@@ -1347,6 +1359,12 @@ struct EngineModel::Impl {
       if (opts.snapshots > 0) snaps.resize(static_cast<size_t>(opts.snapshots));
     }
     if (C > 1) wire_init();
+    else {
+      // TP1 still uses lane_check()/wait_kv_prefix() error words (host-KV BCS prefetch, split prompt checks).
+      CardState &S = cs[0];
+      S.error = alloc<uint32_t>(0, 64);
+      fab.compute(0).memset(S.error, 0, 64).wait();
+    }
     if (C == 2 || C == 4) lane_init();
     for (int c = 0; c < C; ++c) {
       kernels::w4_set_device_integrated(fab.compute(static_cast<size_t>(c)).get_device(),
@@ -1505,6 +1523,9 @@ struct EngineModel::Impl {
           if (L.bcs_mid[p][t]) { zeEventDestroy(L.bcs_mid[p][t]); L.bcs_mid[p][t] = nullptr; }
           if (L.bcs_done[p][t]) { zeEventDestroy(L.bcs_done[p][t]); L.bcs_done[p][t] = nullptr; }
         }
+      for (int r = 0; r < LaneCard::kBcsEvRing; ++r)
+        for (int t = 0; t < 8; ++t)
+          if (L.bcs_copy_done[r][t]) { zeEventDestroy(L.bcs_copy_done[r][t]); L.bcs_copy_done[r][t] = nullptr; }
       if (L.bcs_sync_ev) { zeEventDestroy(L.bcs_sync_ev); L.bcs_sync_ev = nullptr; }
       if (L.bcs_epool) { zeEventPoolDestroy(L.bcs_epool); L.bcs_epool = nullptr; }
       if (L.bcs_list) { zeCommandListDestroy(L.bcs_list); L.bcs_list = nullptr; }
@@ -2495,7 +2516,7 @@ struct EngineModel::Impl {
           ze_event_pool_desc_t epd{};
           epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
           epd.flags = 0;
-          epd.count = 33u;  // 2 * 8 * 2 device events + 1 host drain event
+          epd.count = 33u + static_cast<uint32_t>(LaneCard::kBcsEvRing * 8);  // mid/done + drain + ring copy-completion events
           if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &L.bcs_epool) == ZE_RESULT_SUCCESS) {
             bool ev_ok = true;
             for (int pr = 0; pr < 2 && ev_ok; ++pr) {
@@ -2517,6 +2538,11 @@ struct EngineModel::Impl {
               ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
               ed.index = 32u;
               if (zeEventCreate(L.bcs_epool, &ed, &L.bcs_sync_ev) != ZE_RESULT_SUCCESS) ev_ok = false;
+              for (int r = 0; r < LaneCard::kBcsEvRing && ev_ok; ++r)
+                for (int t = 0; t < 8 && ev_ok; ++t) {
+                  ed.index = 33u + static_cast<uint32_t>(r * 8 + t);
+                  if (zeEventCreate(L.bcs_epool, &ed, &L.bcs_copy_done[r][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+                }
             }
             if (ev_ok) {
               L.send1_b[1] = alloc<uint8_t>(c, R * B);
@@ -2528,6 +2554,9 @@ struct EngineModel::Impl {
                   if (L.bcs_mid[pr][t]) { zeEventDestroy(L.bcs_mid[pr][t]); L.bcs_mid[pr][t] = nullptr; }
                   if (L.bcs_done[pr][t]) { zeEventDestroy(L.bcs_done[pr][t]); L.bcs_done[pr][t] = nullptr; }
                 }
+              for (int r = 0; r < LaneCard::kBcsEvRing; ++r)
+                for (int t = 0; t < 8; ++t)
+                  if (L.bcs_copy_done[r][t]) { zeEventDestroy(L.bcs_copy_done[r][t]); L.bcs_copy_done[r][t] = nullptr; }
               if (L.bcs_sync_ev) { zeEventDestroy(L.bcs_sync_ev); L.bcs_sync_ev = nullptr; }
               zeEventPoolDestroy(L.bcs_epool); L.bcs_epool = nullptr;
               zeCommandListDestroy(L.bcs_list); L.bcs_list = nullptr;
@@ -2585,7 +2614,7 @@ struct EngineModel::Impl {
             gemm_lane(c, r0, m);
             if (L.bcs_on && C == 2) {
               const int ring = static_cast<int>(use % static_cast<uint32_t>(LaneCard::kBcsEvRing));
-              if (L.bcs_q_used[ring][t]) L.bcs_q_ev[ring][t].wait();
+              bcs_wait_ring(L, ring, t);
               uint8_t *sbuf = L.send1_b[par];
               sycl::event e1 = b16
                   ? kernels::muse_lane_quant(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
@@ -2597,13 +2626,13 @@ struct EngineModel::Impl {
               ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(e1);
               ze_event_handle_t mid = L.bcs_mid[par][t];
               ze_event_handle_t done = L.bcs_done[par][t];
-              zeCommandListAppendMemoryCopy(L.bcs_list, P.recv1[par] + static_cast<size_t>(r0) * B, sbuf + static_cast<size_t>(r0) * B,
-                                            static_cast<size_t>(m) * B, mid, 1, &ev_q);
-              zeCommandListAppendMemoryCopy(L.bcs_list, P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4,
-                                            16, done, 1, &mid);
-              zeCommandListAppendBarrier(L.bcs_list, nullptr, 1, &done);
-              zeCommandListAppendEventReset(L.bcs_list, mid);
-              zeCommandListAppendEventReset(L.bcs_list, done);
+              bcs_ok(zeCommandListAppendMemoryCopy(L.bcs_list, P.recv1[par] + static_cast<size_t>(r0) * B, sbuf + static_cast<size_t>(r0) * B,
+                                                   static_cast<size_t>(m) * B, mid, 1, &ev_q), "lane rows copy append");
+              bcs_ok(zeCommandListAppendMemoryCopy(L.bcs_list, P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4,
+                                                   16, done, 1, &mid), "lane flag copy append");
+              bcs_ok(zeCommandListAppendBarrier(L.bcs_list, L.bcs_copy_done[ring][t], 1, &done), "lane barrier append");
+              bcs_ok(zeCommandListAppendEventReset(L.bcs_list, mid), "lane mid reset append");
+              bcs_ok(zeCommandListAppendEventReset(L.bcs_list, done), "lane done reset append");
             } else {
               sycl::event e1 = b16
                   ? kernels::muse_lane_quant(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
@@ -3194,17 +3223,20 @@ struct EngineModel::Impl {
             for (size_t off = 0; off < bytes; off += kChunk) {
               const size_t n = std::min(kChunk, bytes - off);
               ze_event_handle_t sig = S.kv_bcs_ev[ev_i++];
-              zeCommandListAppendMemoryCopy(S.kv_bcs_list, static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off,
-                                            n, sig, prev ? 1u : 0u, prev ? &prev : nullptr);
+              bcs_ok(zeCommandListAppendMemoryCopy(S.kv_bcs_list, static_cast<uint8_t *>(dst) + off,
+                                                   static_cast<const uint8_t *>(src) + off, n, sig, prev ? 1u : 0u,
+                                                   prev ? &prev : nullptr), "KV prefetch chunk copy append");
               prev = sig;
             }
           };
           stage_layer_pages(c, gl, sp.slot0, 0, pfx_pages, bcs_copy_chunked);
           ze_event_handle_t done = S.kv_bcs_ev[ev_i++];
-          zeCommandListAppendMemoryCopy(S.kv_bcs_list, S.kv_bcs_flag, S.kv_bcs_tab + static_cast<size_t>(val) * 4,
-                                        16, done, prev ? 1u : 0u, prev ? &prev : nullptr);
-          zeCommandListAppendBarrier(S.kv_bcs_list, nullptr, 1, &done);
-          for (int j = 0; j < ev_i; ++j) zeCommandListAppendEventReset(S.kv_bcs_list, S.kv_bcs_ev[j]);
+          bcs_ok(zeCommandListAppendMemoryCopy(S.kv_bcs_list, S.kv_bcs_flag, S.kv_bcs_tab + static_cast<size_t>(val) * 4,
+                                               16, done, prev ? 1u : 0u, prev ? &prev : nullptr),
+                 "KV prefetch flag copy append");
+          bcs_ok(zeCommandListAppendBarrier(S.kv_bcs_list, nullptr, 1, &done), "KV prefetch barrier append");
+          for (int j = 0; j < ev_i; ++j)
+            bcs_ok(zeCommandListAppendEventReset(S.kv_bcs_list, S.kv_bcs_ev[j]), "KV prefetch event reset append");
         } else {
           sycl::queue &cq = *S.kv_copy_q;
           if (after) cq.ext_oneapi_submit_barrier({(*after)[static_cast<size_t>(c)]});
@@ -3229,7 +3261,8 @@ struct EngineModel::Impl {
     auto wait_kv_prefix = [&](int c, sycl::queue &q) {
       CardState &S = cs[static_cast<size_t>(c)];
       if (S.kv_bcs_on) {
-        kernels::muse_lane_wait(q, S.kv_bcs_flag, pf_kv_val[static_cast<size_t>(c)], S.kv_bcs_flag + 4);
+        lanes_ran = true;
+        kernels::muse_lane_wait(q, S.kv_bcs_flag, pf_kv_val[static_cast<size_t>(c)], lane_err(c));
       } else {
         q.ext_oneapi_submit_barrier({pf_kv_ev[static_cast<size_t>(c)]});
       }
@@ -3323,7 +3356,7 @@ struct EngineModel::Impl {
         const uint32_t val = use % 4094u + 1u;
         if (L.bcs_on && C == 2) {
           const int ring = static_cast<int>(use % static_cast<uint32_t>(LaneCard::kBcsEvRing));
-          if (L.bcs_q_used[ring][i]) L.bcs_q_ev[ring][i].wait();
+          bcs_wait_ring(L, ring, i);
           uint8_t *sbuf = L.send1_b[par];
           sycl::event e1 = b16
               ? kernels::muse_lane_quant(fab.compute(static_cast<size_t>(c)), reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D,
@@ -3335,13 +3368,13 @@ struct EngineModel::Impl {
           ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(e1);
           ze_event_handle_t mid = L.bcs_mid[par][i];
           ze_event_handle_t done = L.bcs_done[par][i];
-          zeCommandListAppendMemoryCopy(L.bcs_list, P.recv1[par] + static_cast<size_t>(r0) * B, sbuf + static_cast<size_t>(r0) * B,
-                                        static_cast<size_t>(m) * B, mid, 1, &ev_q);
-          zeCommandListAppendMemoryCopy(L.bcs_list, P.flags + lane_flag_off(0, par, i), L.tab + static_cast<size_t>(val) * 4,
-                                        16, done, 1, &mid);
-          zeCommandListAppendBarrier(L.bcs_list, nullptr, 1, &done);
-          zeCommandListAppendEventReset(L.bcs_list, mid);
-          zeCommandListAppendEventReset(L.bcs_list, done);
+          bcs_ok(zeCommandListAppendMemoryCopy(L.bcs_list, P.recv1[par] + static_cast<size_t>(r0) * B, sbuf + static_cast<size_t>(r0) * B,
+                                               static_cast<size_t>(m) * B, mid, 1, &ev_q), "lane rows copy append");
+          bcs_ok(zeCommandListAppendMemoryCopy(L.bcs_list, P.flags + lane_flag_off(0, par, i), L.tab + static_cast<size_t>(val) * 4,
+                                               16, done, 1, &mid), "lane flag copy append");
+          bcs_ok(zeCommandListAppendBarrier(L.bcs_list, L.bcs_copy_done[ring][i], 1, &done), "lane barrier append");
+          bcs_ok(zeCommandListAppendEventReset(L.bcs_list, mid), "lane mid reset append");
+          bcs_ok(zeCommandListAppendEventReset(L.bcs_list, done), "lane done reset append");
           return;
         }
         sycl::event e1 = b16
@@ -4564,6 +4597,7 @@ struct EngineModel::Impl {
     swap_prefill_scratch();
     try {
       run(sp);
+      if (lanes_ran) lane_check();
     } catch (...) {
       drain_prefill();
       swap_prefill_scratch();
@@ -4873,6 +4907,7 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
 // After a prompt call's forward (prefill() / the last part of a split call): the drafter's context, the slot's position.
 void EngineModel::prefill_post(int slot, int n, int64_t p0, const std::chrono::steady_clock::time_point *tc0p, std::chrono::steady_clock::time_point tc1) {
   const bool ctime = tc0p != nullptr;
+  if (impl_->lanes_ran) impl_->lane_check();
   impl_->cap_src = impl_->dflash ? impl_->dflash->prefill_features(0) : nullptr;
   impl_->cap_rows = n;
   if (impl_->dflash) {  // the chunk's prompt rows into the drafter's context rings (its K/V from the 5 taps)
