@@ -1190,8 +1190,8 @@ sycl::event attn_i4_win(sycl::queue &q, const GqaShape &s, int m, const GqaCache
       esimd::prefetch<uint32_t, 32>(ksp + (slot + y) * 2, pfp);
       esimd::prefetch<uint32_t, 32>(vsp + (slot + y) * 2, pfp);
     }
-    // ---- the 8 rows: 8-bit codes in two planes (low unsigned, high signed), positions, tree ancestors (attn_i4's) ----
-    esimd::simd<uint8_t, 512> q0, q1;
+    // ---- the 8 rows: signed 8-bit codes in four 32-dim chunks (u4 x s8 DPAS), positions, tree ancestors ----
+    esimd::simd<int8_t, 1024> q8;
     esimd::simd<float, 8> sq;
     esimd::simd<float, 16> qs;
     esimd::simd<int32_t, 8> rpos, wpos;
@@ -1226,15 +1226,13 @@ sycl::event attn_i4_win(sycl::queue &q, const GqaShape &s, int m, const GqaCache
       esimd::simd<float, D> x = esimd::rnde<float, D>(f * inv);
       x = esimd::max(esimd::min(x, 127.f), -127.f);
       esimd::simd<int16_t, D> v = x;
-      esimd::simd<uint16_t, D> uq = v.template bit_cast_view<uint16_t>();
+      esimd::simd<int8_t, D> qi = v;
 #pragma unroll
-      for (int hf = 0; hf < 2; ++hf) {
-        esimd::simd<uint16_t, 32> a = uq.template select<32, 2>(hf * 64), b = uq.template select<32, 2>(hf * 64 + 1);
-        const int at = hf * 256 + r * 32;
-        q0.template select<32, 1>(at) = esimd::simd<uint8_t, 32>((a & 15) | ((b & 15) << 4));
-        q1.template select<32, 1>(at) = esimd::simd<uint8_t, 32>(((a >> 4) & 15) | (b & 0xf0));
+      for (int sub = 0; sub < 4; ++sub)
+        q8.template select<32, 1>(sub * 256 + r * 32) = qi.template select<32, 1>(sub * 32);
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf)
         qs[hf * 8 + r] = esimd::reduce<float>(esimd::simd<float, 64>(x.template select<64, 1>(hf * 64)), std::plus<>());
-      }
       sq[r] = amax * (kmul / 127.f);
     }
     // ---- q.k of every unit, the thread's row maxima ----
@@ -1249,13 +1247,17 @@ sycl::event attn_i4_win(sycl::queue &q, const GqaShape &s, int m, const GqaCache
       esimd::simd<uint32_t, 32> kw = esimd::block_load<uint32_t, 32>(ksp + (slot + y) * 2, pfp);
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
-        esimd::simd<uint32_t, 128> raw = esimd::load_2d<uint32_t, 8, 16, 1, true, false>(reinterpret_cast<const uint32_t *>(kp + slot * (D / 2)), D / 2 - 1, kPage - 1, D / 2 - 1, hf * 8, y, pfp);
-        esimd::simd<uint8_t, 512> b = raw.template bit_cast_view<uint8_t>();
         esimd::simd<int32_t, 128> ch(0);
-        constexpr auto u4 = xmx::dpas_argument_type::u4, s4 = xmx::dpas_argument_type::s4;
-        ch = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t, u4, s4, 128, 512, 256>(ch, b, esimd::simd<int8_t, 256>(q1.template select<256, 1>(hf * 256).template bit_cast_view<int8_t>()));
-        ch = ch << 4;
-        ch = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, u4, u4, 128, 512, 256>(ch, b, esimd::simd<uint8_t, 256>(q0.template select<256, 1>(hf * 256)));
+        constexpr auto u4 = xmx::dpas_argument_type::u4, s8 = xmx::dpas_argument_type::s8;
+#pragma unroll
+        for (int dh = 0; dh < 2; ++dh) {
+          esimd::simd<uint32_t, 64> raw = esimd::load_2d<uint32_t, 4, 16, 1, true, false>(
+              reinterpret_cast<const uint32_t *>(kp + slot * (D / 2)), D / 2 - 1, kPage - 1, D / 2 - 1,
+              hf * 8 + dh * 4, y, pfp);
+          esimd::simd<uint8_t, 256> b = raw.template bit_cast_view<uint8_t>();
+          ch = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t, u4, s8, 128, 256, 256>(
+              ch, b, q8.template select<256, 1>((hf * 2 + dh) * 256));
+        }
         esimd::simd<float, 128> cf = ch;
         esimd::simd<uint32_t, 16> d = kw.template select<16, 2>(hf), sb = d << 16, zb = d & 0xffff0000u;
         esimd::simd<float, 16> s16 = sb.template bit_cast_view<float>(), z16 = zb.template bit_cast_view<float>();
@@ -1989,14 +1991,15 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
       esimd::simd<float, kD> x = esimd::rnde<float, kD>(f * inv);
       x = esimd::max(esimd::min(x, 127.f), -127.f);
       esimd::simd<int16_t, kD> v = x;
-      esimd::simd<uint16_t, kD> u = v.template bit_cast_view<uint16_t>();
+      esimd::simd<int8_t, kD> qi = v;
       sq[r] = amax * (kmul / 127.f);
 #pragma unroll
+      for (int chunk = 0; chunk < 4; ++chunk) {
+        const uint32_t qo = q_at + static_cast<uint32_t>(((r / 8 * 4 + chunk) * 256) + (r % 8) * 32);
+        esimd::slm_block_store<uint8_t, 32>(qo, esimd::simd<uint8_t, 32>(qi.template select<32, 1>(chunk * 32)));
+      }
+#pragma unroll
       for (int dh = 0; dh < 2; ++dh) {
-        const esimd::simd<uint16_t, 32> a = u.template select<32, 2>(dh * 64), b = u.template select<32, 2>(dh * 64 + 1);
-        const uint32_t qo = q_at + static_cast<uint32_t>(((r / 8 * 2 + dh) * 2) * 256 + (r % 8) * 32);
-        esimd::slm_block_store<uint8_t, 32>(qo, esimd::simd<uint8_t, 32>((a & 15) | ((b & 15) << 4)));
-        esimd::slm_block_store<uint8_t, 32>(qo + 256, esimd::simd<uint8_t, 32>(((a >> 4) & 15) | (b & 0xf0)));
         qs2[dh * 16 + r] = esimd::reduce<float>(esimd::simd<float, 64>(x.template select<64, 1>(dh * 64)), std::plus<>());
       }
     }
@@ -2137,14 +2140,16 @@ sycl::event attn_pf_i4(sycl::queue &q, const GqaShape &s, int m, const GqaCache 
 #pragma unroll
           for (int dh = 0; dh < 2; ++dh) {
             const esimd::simd<uint8_t, 512> &kb = dh ? kb1 : kb0;
-            const uint32_t qo = q_at + static_cast<uint32_t>(((hf * 2 + dh) * 2) * 256);
-            const esimd::simd<uint8_t, 256> q0 = esimd::slm_block_load<uint8_t, 256>(qo);
-            esimd::simd<uint8_t, 256> q1 = esimd::slm_block_load<uint8_t, 256>(qo + 256);
+            esimd::simd<uint8_t, 512> kbt = kb;
             esimd::simd<int32_t, 128> ch(0);
-            ch = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t, xmx::dpas_argument_type::u4, xmx::dpas_argument_type::s4, 128, 512, 256>(
-                ch, kb, esimd::simd<int8_t, 256>(q1.template bit_cast_view<int8_t>()));
-            ch = ch << 4;
-            ch = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::u4, xmx::dpas_argument_type::u4, 128, 512, 256>(ch, kb, q0);
+            constexpr auto u4 = xmx::dpas_argument_type::u4, s8 = xmx::dpas_argument_type::s8;
+#pragma unroll
+            for (int ch32 = 0; ch32 < 2; ++ch32) {
+              const esimd::simd<uint8_t, 256> kbc = kbt.template select<256, 1>(ch32 * 256);
+              const esimd::simd<int8_t, 256> qc = esimd::slm_block_load<int8_t, 256>(
+                  q_at + static_cast<uint32_t>((hf * 4 + dh * 2 + ch32) * 256));
+              ch = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t, u4, s8, 128, 256, 256>(ch, kbc, qc);
+            }
             esimd::simd<float, 128> cf = ch;
 #pragma unroll
             for (int r = 0; r < 8; ++r)
