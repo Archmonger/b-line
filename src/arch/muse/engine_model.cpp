@@ -338,7 +338,7 @@ struct EngineModel::Impl {
     // --kv int8 (TP1 / TP2 weight split): the full KV is int8 codes + one fp32 scale per (token, KV head)
     std::vector<int8_t *> kv_k8, kv_v8;
     std::vector<float *> kv_ks, kv_vs;
-    // XEN_MUSE_PF_KV_STAGE: one-layer VRAM scratch for the active slot's global int8 KV (prefill attention)
+    // XEN_MUSE_PF_KV_STAGE: one-layer VRAM scratch for the active slot's global int8/int4 KV (prefill attention)
     uint8_t *kv_pf_k = nullptr, *kv_pf_v = nullptr;
     float *kv_pf_ks = nullptr, *kv_pf_vs = nullptr;
     int32_t *kv_pf_pages = nullptr;
@@ -1318,7 +1318,7 @@ struct EngineModel::Impl {
     {
       const char *he = std::getenv("XEN_MUSE_KV_HOST");
       kv_host_global = (he && std::string(he) == "1" && !row_split);
-      kv_pf_stage = muse_pf_kv_stage_on(std::getenv("XEN_MUSE_PF_KV_STAGE"), kv_host_global, kv_i8, row_split);
+      kv_pf_stage = muse_pf_kv_stage_on(std::getenv("XEN_MUSE_PF_KV_STAGE"), kv_host_global, kv_i8 || kv_i4, row_split);
     }
     kv_alloc();
     scratch_alloc();
