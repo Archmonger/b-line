@@ -3194,9 +3194,10 @@ struct EngineModel::Impl {
     // Async H2D host-KV prefix DMA prefetch (Basalt-style + L0 hardware BCS): overlap [0..pos0_pages) of the next
     // global layer behind the 3 intervening local layers (works in BOTH wave_ok and standard prefill loops).
     auto next_global_layer = [&](int from) -> int {
-      const int gl_hi = (sp.skip_head && !sp.decode_head && !debug && !cap_on && (!dflash || feat_of[static_cast<size_t>(cfg.layers - 1)] < 0))
-                            ? std::min(l_hi, cfg.layers - 1)
-                            : l_hi;
+      const int gl_lim = parted ? std::min(l_hi, pl1) : l_hi;
+      const bool skip_last_attn = ((sp.skip_head && !sp.decode_head && !debug && !cap_on && (!dflash || feat_of[static_cast<size_t>(cfg.layers - 1)] < 0)) ||
+                                   tail_unread);
+      const int gl_hi = skip_last_attn ? std::min(gl_lim, cfg.layers - 1) : gl_lim;
       for (int gl = from; gl < gl_hi; ++gl)
         if (cfg.local[static_cast<size_t>(gl)] == 0) return gl;
       return -1;
@@ -3535,6 +3536,17 @@ struct EngineModel::Impl {
               if (stage_w) {
                 const int p_end = static_cast<int>((pos0_single + r0 + m + 63) / 64);
                 if (p_end > 0 && p_end <= spg) {
+                  // On the last layer with skip_tail, earlier lanes stop at K/V and never stage; treat the first lane
+                  // that actually attends on this layer like lane 0 so it awaits the prefix and stages earlier lanes' pages.
+                  const bool first_attend = [&]() {
+                    for (int j = 0; j < i; ++j) {
+                      const int m_j = cut[static_cast<size_t>(j) + 1] - cut[static_cast<size_t>(j)];
+                      if (m_j <= 0) continue;
+                      const bool kv_j = tail_skips && l + 1 == cfg.layers && !muse_prefill_tail_needed(!sp.row_read, cut[static_cast<size_t>(j) + 1], rows);
+                      if (!(last_kv_only || kv_j)) return false;
+                    }
+                    return true;
+                  }();
                   auto stage_copy = [&](void *dst, const void *src, size_t bytes) {
                     constexpr size_t kChunk = 64ull << 20;
                     for (size_t off = 0; off < bytes; off += kChunk) {
@@ -3544,9 +3556,13 @@ struct EngineModel::Impl {
                   };
                   int p_start = 0;
                   if (wave_kv_async && pf_kv_layer == l) {
-                    if (i == 0) wait_kv_prefix(c, q);
-                    p_start = static_cast<int>((pos0_single + r0) / 64);
-                  } else if (i > 0) {
+                    if (first_attend) {
+                      wait_kv_prefix(c, q);
+                      p_start = static_cast<int>(pos0_single / 64);
+                    } else {
+                      p_start = static_cast<int>((pos0_single + r0) / 64);
+                    }
+                  } else if (!first_attend) {
                     p_start = static_cast<int>((pos0_single + r0) / 64);
                   }
                   const int n_pg = p_end - p_start;
@@ -3623,7 +3639,7 @@ struct EngineModel::Impl {
             }
           }
         }
-        if (k == 1 && wave_kv_async && !local && !last_kv_only && i == N - 1 && pf_kv_layer == l) {
+        if (k == 1 && wave_kv_async && !local && !last_kv_only && !kv_only && i == N - 1 && pf_kv_layer == l) {
           std::array<sycl::event, 4> attn_ev{};
           for (int c = 0; c < C; ++c) attn_ev[static_cast<size_t>(c)] = fab.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier();
           start_kv_prefetch(next_global_layer(l + 1), &attn_ev);

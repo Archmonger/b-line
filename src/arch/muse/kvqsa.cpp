@@ -249,6 +249,25 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
   if (const char *env = std::getenv("XEN_MUSE_QSA_DENSE_STREAM"); env && *env) {
     qsa_stream_mode = std::atoi(env);
   }
+  const bool pf_qsa_on = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA");
+    return !e || std::string(e) != "0";
+  }();
+  const int64_t pf_min_pos = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_MIN");
+    return (e && *e) ? std::max<int64_t>(4096, std::atoll(e)) : 16384;
+  }();
+  const int pf_topk = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_TOPK");
+    return (e && *e) ? std::max(64, std::atoi(e)) : 512;
+  }();
+  const int pf_stride = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_STRIDE");
+    int s = (e && *e) ? std::atoi(e) : 8;
+    if (s != 1 && s != 2 && s != 4 && s != 8 && s != 16) s = 8;
+    return s;
+  }();
+  size_t vram_pf0 = 0;
   for (int c = 0; c < C; ++c) {
     sycl::queue &q = fab.compute(static_cast<size_t>(c));
     CardData &cd = st->cards_[static_cast<size_t>(c)];
@@ -311,8 +330,24 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
     cd.commit_h = sycl::malloc_host<CommitItem>(static_cast<size_t>(kMaxSegments), q);
     if (!cd.commit_h) throw std::runtime_error("muse kvqsa: host commit_h allocation failed");
     cd.commit_d = alloc_dev<CommitItem>(q, static_cast<size_t>(kMaxSegments), vram_c);
+    if (pf_qsa_on && st->rows_max_ > 32 && max_ctx > pf_min_pos) {
+      const int max_blks_wg = (st->rows_max_ + 15) / 16;
+      size_t vram_pf = 0;
+      cd.pf_q_h = alloc_dev<sycl::half>(q, static_cast<size_t>(st->rows_max_) * kHeads * kDim, vram_pf);
+      cd.pf_plan_pages = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(st->max_pages_), vram_pf);
+      cd.pf_plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg), vram_pf);
+      cd.pf_plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(st->rows_max_) * static_cast<size_t>(st->max_pages_), vram_pf);
+      cd.pf_page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(st->max_pages_), vram_pf);
+      cd.pf_plan_subtiles = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(st->max_pages_), vram_pf);
+      vram_c += vram_pf;
+      if (c == 0) vram_pf0 = vram_pf;
+    }
     q.wait();
     if (c == 0) vram0 = vram_c;
+  }
+  if (vram_pf0 > 0) {
+    std::fprintf(stderr, "muse: KVQSA sparse prefill active (min_pos=%lld, top_k=%d, stride=%d, %.1f MiB/card)\n",
+                 static_cast<long long>(pf_min_pos), pf_topk, pf_stride, static_cast<double>(vram_pf0) / 1048576.0);
   }
   st->vram_bytes_per_card_ = vram0;
   return st;
@@ -442,20 +477,9 @@ kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int
   }
 
   CardData &cd = cards_[static_cast<size_t>(card)];
-  // Size the scratch for the finest (16-row) plan so a later short plan still fits.
-  const int max_blks_wg = (rows_max_ + 15) / 16;
   if (!cd.pf_q_h) {
-    size_t vram_pf = 0;
-    cd.pf_q_h = alloc_dev<sycl::half>(q, static_cast<size_t>(rows_max_) * kHeads * kDim, vram_pf);
-    cd.pf_plan_pages = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(max_pages_), vram_pf);
-    cd.pf_plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg), vram_pf);
-    cd.pf_plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(rows_max_) * static_cast<size_t>(max_pages_), vram_pf);
-    cd.pf_page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(max_pages_), vram_pf);
-    cd.pf_plan_subtiles = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(max_pages_), vram_pf);
-    if (card == 0) {
-      std::fprintf(stderr, "muse: KVQSA sparse prefill active (min_pos=%lld, top_k=%d, stride=%d, %.1f MiB/card)\n",
-                   static_cast<long long>(pf_min_pos), pf_topk, pf_stride, static_cast<double>(vram_pf) / 1048576.0);
-    }
+    prefill_keys(card, q, gi, slot, pos0, cnt, xn);
+    return {};
   }
 
   constexpr int kQkWidth = (kHeads + 1) * kDim;  // 640

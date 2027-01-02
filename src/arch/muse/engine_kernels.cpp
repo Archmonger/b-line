@@ -974,9 +974,18 @@ void swiglu_fast_corr(sycl::queue &q, const float *gu, int inter, int rows, cons
       }
     }
     qat_store_blk(ei::simd<float, 256>(xb0), aq + static_cast<size_t>(r0) * inter, sa + static_cast<size_t>(r0) * ng, rs + static_cast<size_t>(r0) * ng_pad, lid, g0, g, ng, active);
-    if (nr > 1) qat_store_blk(ei::simd<float, 256>(xb1), aq + static_cast<size_t>(r0 + 1) * inter, sa + static_cast<size_t>(r0 + 1) * ng, rs + static_cast<size_t>(r0 + 1) * ng_pad, lid, g0, g, ng, active);
-    if (nr > 2) qat_store_blk(ei::simd<float, 256>(xb2), aq + static_cast<size_t>(r0 + 2) * inter, sa + static_cast<size_t>(r0 + 2) * ng, rs + static_cast<size_t>(r0 + 2) * ng_pad, lid, g0, g, ng, active);
-    if (nr > 3) qat_store_blk(ei::simd<float, 256>(xb3), aq + static_cast<size_t>(r0 + 3) * inter, sa + static_cast<size_t>(r0 + 3) * ng, rs + static_cast<size_t>(r0 + 3) * ng_pad, lid, g0, g, ng, active);
+    if (nr > 1) {
+      ei::barrier();
+      qat_store_blk(ei::simd<float, 256>(xb1), aq + static_cast<size_t>(r0 + 1) * inter, sa + static_cast<size_t>(r0 + 1) * ng, rs + static_cast<size_t>(r0 + 1) * ng_pad, lid, g0, g, ng, active);
+    }
+    if (nr > 2) {
+      ei::barrier();
+      qat_store_blk(ei::simd<float, 256>(xb2), aq + static_cast<size_t>(r0 + 2) * inter, sa + static_cast<size_t>(r0 + 2) * ng, rs + static_cast<size_t>(r0 + 2) * ng_pad, lid, g0, g, ng, active);
+    }
+    if (nr > 3) {
+      ei::barrier();
+      qat_store_blk(ei::simd<float, 256>(xb3), aq + static_cast<size_t>(r0 + 3) * inter, sa + static_cast<size_t>(r0 + 3) * ng, rs + static_cast<size_t>(r0 + 3) * ng_pad, lid, g0, g, ng, active);
+    }
   });
 }
 template <class T>
