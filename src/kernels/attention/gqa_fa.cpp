@@ -2798,6 +2798,10 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
       }
       if (use_trained) {
         constexpr int QB2 = 16;
+        const int expected_br = seg > 0 ? seg : QB2;
+        if (trained->rows_per_group != 0 && trained->rows_per_group != expected_br)
+          throw std::invalid_argument("gqa_attn_fa_muse: trained plan rows_per_group (" + std::to_string(trained->rows_per_group) +
+                                      ") does not match kernel block rows (" + std::to_string(expected_br) + ")");
         const FaTail t = fa_tail_plan<(QB2 / 8) * G>(q, (seg > 0 ? m / seg : (m + QB2 - 1) / QB2) * s.hkv(), full_split);
         sycl::event e = pipe ? attn_i4<G, QB2, false, true, true>(q, s, m, c, pos_word, qb, attn, t, *trained)
                              : attn_i4<G, QB2, false, false, true>(q, s, m, c, pos_word, qb, attn, t, *trained);
@@ -2847,6 +2851,12 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
     }
   }
   const int blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB);
+  if (use_trained) {
+    const int expected_br = seg_m > 0 ? seg_m : QB;
+    if (trained->rows_per_group != 0 && trained->rows_per_group != expected_br)
+      throw std::invalid_argument("gqa_attn_fa_muse: trained plan rows_per_group (" + std::to_string(trained->rows_per_group) +
+                                  ") does not match kernel block rows (" + std::to_string(expected_br) + ")");
+  }
   const FaTail tp = (windowed && !loc_split) ? FaTail{} : fa_tail_plan<(QB / 8) * G>(q, blocks * s.hkv(), windowed ? kFaSplitMax : full_split);
   sycl::event e;
   bool pf_i8 = false;

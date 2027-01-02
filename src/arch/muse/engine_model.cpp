@@ -697,12 +697,17 @@ struct EngineModel::Impl {
   template <class Fn>
   void for_each_global_piece(int c, int l, int slot, int n_pages, Fn &&fn) const {
     if (!kv_shared()) return for_each_kv_piece(c, l, slot, n_pages, fn);
+    if (n_pages <= 0) return;
     for (int want = 0; want < 4; ++want)
       for (int i = 0; i < n_pages;) {
         const int n = kvp_run(slot, i, n_pages);
         global_fields(c, l, kvp_.page(slot, i), n, [&](int f, char *p, size_t len) { if (f == want) fn(p, len); });
         i += n;
       }
+    if (kvqsa && cfg.local[static_cast<size_t>(l)] == 0) {
+      const int gi = kvqsa->global_index(l);
+      if (gi >= 0) fn(kvqsa->block_keys(c, gi, slot), static_cast<size_t>(n_pages) * MuseKvQsa::kKeyBytesPerPage);
+    }
   }
   int kvp_run(int slot, int i, int n_pages) const {
     int n = 1;
@@ -917,6 +922,8 @@ struct EngineModel::Impl {
         off += len;
       });
     }
+    if (off != static_cast<size_t>(n_pages) * glob_page_shard_bytes)
+      fail("collect_glob_spans: byte total mismatch");
   }
 
   void collect_df_spans(int c, int slot, char *host_base, std::vector<DevSpan> &out) const {
@@ -1815,6 +1822,7 @@ struct EngineModel::Impl {
     }
     std::vector<uint8_t *> tmp_w(static_cast<size_t>(C), nullptr);
     std::vector<sycl::half *> tmp_o(static_cast<size_t>(C), nullptr);
+    std::vector<bool> tmp_busy(static_cast<size_t>(C), false);
     if (qat_onednn) {
       for (int c = 0; c < C; ++c) {
         sycl::queue &qc = fab.compute(static_cast<size_t>(c));
@@ -1959,13 +1967,15 @@ struct EngineModel::Impl {
               qm.s = static_cast<const sycl::half *>(static_cast<const void *>(alloc<uint8_t>(c, qkvg_nsb)));
               const size_t ng_pad = ((static_cast<size_t>(D) / 256) + 15) & ~static_cast<size_t>(15);
               bf16 *cb = alloc<bf16>(c, ng_pad * static_cast<size_t>(n_qkvg));
+              sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+              if (tmp_busy[static_cast<size_t>(c)]) qc.wait();  // copy queue is unordered vs compute queue
               upload(c, tmp_w[static_cast<size_t>(c)], qkvg_b[static_cast<size_t>(c)].data(), qkvg_nb);
               upload(c, const_cast<sycl::half *>(qm.s), qkvg_s[static_cast<size_t>(c)].data(), qkvg_nsb);
               upload(c, tmp_o[static_cast<size_t>(c)], qkvg_o[static_cast<size_t>(c)].data(), qkvg_nsb);
-              sycl::queue &qc = fab.compute(static_cast<size_t>(c));
               kernels::onednn_qat_g256_repack(qc, tmp_w[static_cast<size_t>(c)], qm.s, tmp_o[static_cast<size_t>(c)], n_qkvg, D,
                                               const_cast<uint8_t *>(qm.w), cb);
-              qm.corr = cb;  // wait deferred: in-order queue; tmp freed after layer loop
+              tmp_busy[static_cast<size_t>(c)] = true;
+              qm.corr = cb;  // repack runs in parallel across cards; waited before next tmp reuse or free
               qm.o = nullptr;
             }
             continue;
@@ -1977,13 +1987,15 @@ struct EngineModel::Impl {
           if (qat_onednn) {
             const size_t ng_pad = ((static_cast<size_t>(kc) / 256) + 15) & ~static_cast<size_t>(15);
             bf16 *cb = alloc<bf16>(c, ng_pad * static_cast<size_t>(nc));
+            sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+            if (tmp_busy[static_cast<size_t>(c)]) qc.wait();  // copy queue is unordered vs compute queue
             upload(c, tmp_w[static_cast<size_t>(c)], pb, nb_c);
             upload(c, const_cast<sycl::half *>(m.s), ps, nsb_c);
             upload(c, tmp_o[static_cast<size_t>(c)], po, nsb_c);
-            sycl::queue &qc = fab.compute(static_cast<size_t>(c));
             kernels::onednn_qat_g256_repack(qc, tmp_w[static_cast<size_t>(c)], m.s, tmp_o[static_cast<size_t>(c)], nc, kc,
                                             const_cast<uint8_t *>(m.w), cb);
-            m.corr = cb;  // wait deferred: in-order queue; tmp freed after layer loop
+            tmp_busy[static_cast<size_t>(c)] = true;
+            m.corr = cb;  // repack runs in parallel across cards; waited before next tmp reuse or free
             m.o = nullptr;
           } else {
             m.o = static_cast<const sycl::half *>(static_cast<const void *>(alloc<uint8_t>(c, nsb_c)));
@@ -2308,7 +2320,7 @@ struct EngineModel::Impl {
           if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &S.kv_bcs_list) == ZE_RESULT_SUCCESS) {
             ze_event_pool_desc_t epd{};
             epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-            epd.flags = 0;
+            epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
             epd.count = static_cast<uint32_t>(CardState::kKvBcsEvs + 1);
             if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &S.kv_bcs_epool) == ZE_RESULT_SUCCESS) {
               bool ev_ok = true;
@@ -2515,7 +2527,7 @@ struct EngineModel::Impl {
         if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &L.bcs_list) == ZE_RESULT_SUCCESS) {
           ze_event_pool_desc_t epd{};
           epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-          epd.flags = 0;
+          epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
           epd.count = 33u + static_cast<uint32_t>(LaneCard::kBcsEvRing * 8);  // mid/done + drain + ring copy-completion events
           if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &L.bcs_epool) == ZE_RESULT_SUCCESS) {
             bool ev_ok = true;
@@ -3071,12 +3083,10 @@ struct EngineModel::Impl {
     static const bool kvqsa_graphs = [] { const char *e = std::getenv("XEN_MUSE_KVQSA_GRAPHS"); return !e || std::string(e) != "0"; }();
     static const bool i4_attn_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return !e || std::string(e) != "0"; }();
     static const int qsa_br_env = [] { const char *e = std::getenv("XEN_MUSE_QSA_BR"); return e ? std::atoi(e) : 0; }();
-    int qsa_br = (i4_attn_on && kv_i4 && !kv_i8 && (Hl == KVHl * 8 || Hl == KVHl * 16))
-                     ? (Hl == KVHl * 8 ? 64 : 32)
-                     : 16;
-    if (i4_attn_on && kv_i4 && !kv_i8) {
-      const int def = (Hl == KVHl * 8 ? 64 : (Hl == KVHl * 16 ? 32 : 16));
-      if (qsa_br_env == 16 || qsa_br_env == def) qsa_br = qsa_br_env;
+    // attn_pf_i4 (32-row blocks) is dispatched for G=16 (TP1/TP2) only; G=8 (TP4) runs attn_i4 with 16-row blocks.
+    int qsa_br = (i4_attn_on && kv_i4 && !kv_i8 && Hl == KVHl * 16) ? 32 : 16;
+    if (i4_attn_on && kv_i4 && !kv_i8 && Hl == KVHl * 16) {
+      if (qsa_br_env == 16 || qsa_br_env == 32) qsa_br = qsa_br_env;
     }
     const bool use_graph = sp.decode_head && graphs_on &&
                            (!kvqsa || (kvqsa_graphs && rows <= MuseKvQsa::kMaxDecodeRows && sp.n_segs <= MuseKvQsa::kMaxSegments)) &&
